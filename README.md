@@ -38,6 +38,7 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
 
 ```
 tokenize  --grammar G --classification C [--entry E] --input FILE
+semantic-stream --grammar G --classification C [--entry E] --input FILE
 render-html --grammar G --classification C --theme T --input FILE
 css       --theme T --vocabulary V [--profile P]
 ansi      --grammar G --classification C --theme T --vocabulary V --input FILE [--mode M] [--profile P]
@@ -59,6 +60,14 @@ DSL sources are authored in `*.parg` (grammar), `*.smls` (`semalume_semantics`),
 (`semalume_formatting`). `semalume-ruby`'s `semalume build` compiles them into
 `build/artifacts/languages/<id>/{<id>.parg.json,<id>.smls.json,<id>.package.json}`,
 `build/artifacts/themes/<id>.smlt.json`, and `build/artifacts/formatting/<id>.smlf.json`.
+
+## Semantic stream
+
+`semstream` implements the presentation-neutral `semalume.semantic-stream` model
+(SML 6): token spans with source identity (UTF-8 byte length + SHA-256) and
+provenance pins (grammar/semantics checksums and source hashes, vocabulary
+version, engine identity), plus a canonical-JSON `id` digest. The
+`semalume-rs semantic-stream` CLI prints the canonical JSON serialization.
 
 ## Tests and receipts
 
