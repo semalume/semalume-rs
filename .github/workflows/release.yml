@@ -19,7 +19,7 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           ruby -e 's = File.read("Cargo.toml").sub(/^version = "[^"]+"/, "version = \"#{ENV["VERSION"]}\""); File.write("Cargo.toml", s)'
-          cargo build --release --offline
+          cargo build --release
           tar czf "semalume-rs-${{ inputs.version }}-${{ runner.os }}.tar.gz" -C target/release semalume-rs
       - name: Create GitHub release
         env:
