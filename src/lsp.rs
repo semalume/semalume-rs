@@ -1,0 +1,1274 @@
+//! LSP 3.18 stdio adapter over the shared Semalume model engine.
+//!
+//! Every response is derived from model queries (`IncrementalEngine`,
+//! semantic tokens, CST, formatting model); there is no language-specific
+//! logic here. LSP 3.19 extensions are capability-gated behind the client's
+//! `experimental.semalume.lsp319` / `initializationOptions.lspVersion`.
+
+use std::collections::{HashMap, HashSet};
+use std::io::{self, BufRead, Write};
+
+use serde_json::{json, Value};
+
+use crate::format::{format_document, format_on_type, format_range, FormattingModel};
+use crate::incremental::{IncrementalEngine, TextChange};
+use crate::position::{LineIndex, Position, PositionEncoding};
+use crate::semtokens;
+use crate::vocabulary::Vocabulary;
+
+struct LspState {
+    engine: IncrementalEngine,
+    language: String,
+    encoding: PositionEncoding,
+    format_model: Option<FormattingModel>,
+    vocabulary: Option<Vocabulary>,
+    semantic_cache: HashMap<String, (String, Vec<u32>)>,
+    open_docs: Vec<String>,
+    cancelled: HashSet<String>,
+    lsp319: bool,
+    shutdown: bool,
+}
+
+fn parse_pairs(model: &FormattingModel) -> (Vec<String>, Vec<String>) {
+    (
+        model.constructs.pairs.iter().map(|pair| pair.open.clone()).collect(),
+        model.constructs.pairs.iter().map(|pair| pair.close.clone()).collect(),
+    )
+}
+
+impl LspState {
+    fn model_for(&self) -> FormattingModel {
+        self.format_model
+            .clone()
+            .unwrap_or_else(|| FormattingModel::generic(&self.language))
+    }
+
+    fn offset_of(&self, text: &str, position: &Value) -> usize {
+        let line = position.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let character = position.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
+        LineIndex::new(text).offset_of(text, Position { line, character }, self.encoding)
+    }
+
+    fn position_value(&self, text: &str, offset: usize) -> Value {
+        let position = LineIndex::new(text).position_of(text, offset, self.encoding);
+        json!({"line": position.line, "character": position.character})
+    }
+
+    fn range_value(&self, text: &str, start: usize, end: usize) -> Value {
+        json!({
+            "start": self.position_value(text, start),
+            "end": self.position_value(text, end),
+        })
+    }
+
+    fn range_offsets(&self, text: &str, range: &Value) -> (usize, usize) {
+        let start = self.offset_of(text, range.get("start").unwrap_or(&Value::Null));
+        let end = self.offset_of(text, range.get("end").unwrap_or(&Value::Null));
+        (start, end)
+    }
+
+    fn doc_text(&self, uri: &str) -> Option<String> {
+        self.engine.document(uri).map(|document| document.text.clone())
+    }
+
+    fn diagnostics(&self, uri: &str) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let index = LineIndex::new(&document.text);
+        document
+            .stream
+            .diagnostics
+            .iter()
+            .map(|diagnostic| {
+                let offset = diagnostic.offset.unwrap_or(0).min(document.text.len());
+                let position = index.position_of(&document.text, offset, self.encoding);
+                json!({
+                    "range": {
+                        "start": {"line": position.line, "character": position.character},
+                        "end": {"line": position.line, "character": position.character},
+                    },
+                    "severity": if diagnostic.severity == "error" { 1 } else { 2 },
+                    "code": diagnostic.code,
+                    "source": "semalume",
+                    "message": diagnostic.message,
+                    "data": {"offset": offset},
+                })
+            })
+            .collect()
+    }
+
+    fn token_at(&self, uri: &str, offset: usize) -> Option<(crate::Token, String, usize, usize)> {
+        let document = self.engine.document(uri)?;
+        let token = document
+            .stream
+            .tokens
+            .iter()
+            .find(|token| offset >= token.offset && offset < token.offset + token.length)
+            .cloned()?;
+        let text = document
+            .text
+            .get(token.offset..token.offset + token.length)
+            .unwrap_or("")
+            .to_string();
+        let start = token.offset;
+        let end = token.offset + token.length;
+        Some((token, text, start, end))
+    }
+
+    fn occurrences(&self, uri: &str, needle: &str) -> Vec<(usize, usize, String, Vec<String>)> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        document
+            .stream
+            .tokens
+            .iter()
+            .filter_map(|token| {
+                let text = document
+                    .text
+                    .get(token.offset..token.offset + token.length)?;
+                if text == needle {
+                    Some((token.offset, token.offset + token.length, token.role.clone(), token.modifiers.clone()))
+                } else {
+                    None
+                }
+            })
+            .collect()
+    }
+
+    fn symbol_kind(role: &str) -> u32 {
+        let lower = role.to_ascii_lowercase();
+        if lower.contains("function") || lower.contains("method") {
+            12
+        } else if lower.contains("class") || lower.contains("struct") {
+            5
+        } else if lower.contains("namespace") || lower.contains("module") {
+            3
+        } else if lower.contains("constant") {
+            14
+        } else if lower.contains("type") {
+            23
+        } else if lower.contains("property") || lower.contains("label") {
+            7
+        } else {
+            13
+        }
+    }
+
+    fn is_declaration(modifiers: &[String]) -> bool {
+        modifiers
+            .iter()
+            .any(|modifier| modifier == "declaration" || modifier == "definition")
+    }
+
+    fn is_symbol_token(role: &str, modifiers: &[String]) -> bool {
+        Self::is_declaration(modifiers) || role.starts_with("entity.name")
+    }
+
+    fn handle(&mut self, message: &Value) -> Vec<Value> {
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let mut out = Vec::new();
+        let respond = |out: &mut Vec<Value>, result: Value| {
+            if let Some(id) = &id {
+                out.push(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            }
+        };
+        let respond_error = |out: &mut Vec<Value>, code: i64, message: &str| {
+            if let Some(id) = &id {
+                out.push(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": code, "message": message}
+                }));
+            }
+        };
+
+        if method != "$/cancelRequest" {
+            if let Some(id) = &id {
+                let key = id.to_string();
+                if self.cancelled.remove(&key) {
+                    respond_error(&mut out, -32800, "RequestCancelled");
+                    return out;
+                }
+            }
+        }
+
+        match method {
+            "initialize" => {
+                if let Some(encodings) = params
+                    .pointer("/capabilities/general/positionEncodings")
+                    .and_then(Value::as_array)
+                {
+                    for value in encodings {
+                        if let Some(name) = value.as_str() {
+                            if let Some(encoding) = PositionEncoding::parse(name) {
+                                self.encoding = encoding;
+                                break;
+                            }
+                        }
+                    }
+                }
+                self.lsp319 = params
+                    .pointer("/capabilities/experimental/semalume/lsp319")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false)
+                    || params
+                        .pointer("/initializationOptions/lspVersion")
+                        .and_then(Value::as_str)
+                        .map(|value| value.starts_with("3.19"))
+                        .unwrap_or(false);
+                let mut capabilities = json!({
+                    "positionEncoding": self.encoding.name(),
+                    "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}},
+                    "semanticTokensProvider": {
+                        "legend": {"tokenTypes": semtokens::TOKEN_TYPES, "tokenModifiers": semtokens::TOKEN_MODIFIERS},
+                        "full": {"delta": true},
+                        "range": true,
+                    },
+                    "diagnosticProvider": {"identifier": "semalume", "interFileDependencies": false, "workspaceDiagnostics": true},
+                    "hoverProvider": true,
+                    "completionProvider": {"resolveProvider": true, "triggerCharacters": [".", ":", "\"", "'", "("]},
+                    "definitionProvider": true,
+                    "declarationProvider": true,
+                    "typeDefinitionProvider": true,
+                    "implementationProvider": true,
+                    "referencesProvider": true,
+                    "renameProvider": {"prepareProvider": true},
+                    "documentHighlightProvider": true,
+                    "documentSymbolProvider": true,
+                    "workspaceSymbolProvider": true,
+                    "foldingRangeProvider": true,
+                    "selectionRangeProvider": true,
+                    "inlayHintProvider": {"resolveProvider": true},
+                    "codeActionProvider": {"codeActionKinds": ["quickfix", "source.fixAll.semalume"], "resolveProvider": true},
+                    "documentLinkProvider": {"resolveProvider": true},
+                    "codeLensProvider": {"resolveProvider": true},
+                    "documentFormattingProvider": true,
+                    "documentRangeFormattingProvider": true,
+                    "documentOnTypeFormattingProvider": {"firstTriggerCharacter": "\n", "moreTriggerCharacter": ["}", "]", ")", ";"]},
+                    "callHierarchyProvider": false,
+                    "workspace": {"workspaceFolders": {"supported": true, "changeNotifications": false}},
+                });
+                if self.lsp319 {
+                    capabilities["experimental"] = json!({
+                        "semalume": {
+                            "lsp319": {
+                                "semanticTokensLanguageMetadata": true,
+                                "augmentedSemanticTokens": true,
+                                "multiRangeFormatting": true,
+                            }
+                        }
+                    });
+                }
+                respond(&mut out, json!({
+                    "capabilities": capabilities,
+                    "serverInfo": {"name": "semalume-rs", "version": env!("CARGO_PKG_VERSION")},
+                }));
+            }
+            "initialized" => {}
+            "shutdown" => {
+                self.shutdown = true;
+                respond(&mut out, Value::Null);
+            }
+            "exit" => {}
+            "$/cancelRequest" => {
+                if let Some(cancel_id) = params.get("id") {
+                    self.cancelled.insert(cancel_id.to_string());
+                }
+            }
+            "$/setTrace" => {}
+            "textDocument/didOpen" => {
+                if let Some(doc) = params.get("textDocument") {
+                    let uri = doc.get("uri").and_then(Value::as_str).unwrap_or("").to_string();
+                    let text = doc.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    let version = doc.get("version").and_then(Value::as_i64).unwrap_or(1);
+                    let _ = self.engine.open(&uri, version, &text);
+                    self.semantic_cache.remove(&uri);
+                    if !self.open_docs.contains(&uri) {
+                        self.open_docs.push(uri.clone());
+                    }
+                    out.push(json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {"uri": uri, "diagnostics": self.diagnostics(&uri)}
+                    }));
+                }
+            }
+            "textDocument/didChange" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let version = params
+                    .pointer("/textDocument/version")
+                    .and_then(Value::as_i64)
+                    .unwrap_or(0);
+                let mut text = self.doc_text(&uri).unwrap_or_default();
+                let mut changes: Vec<TextChange> = Vec::new();
+                if let Some(items) = params.get("contentChanges").and_then(Value::as_array) {
+                    for item in items {
+                        let new_text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                        if let Some(range) = item.get("range") {
+                            let (start, end) = self.range_offsets(&text, range);
+                            if start <= end && end <= text.len() {
+                                text.replace_range(start..end, new_text);
+                                changes.push(TextChange {
+                                    start,
+                                    end,
+                                    text: new_text.to_string(),
+                                });
+                            }
+                        } else {
+                            let old_len = text.len();
+                            text = new_text.to_string();
+                            changes.push(TextChange {
+                                start: 0,
+                                end: old_len,
+                                text: new_text.to_string(),
+                            });
+                        }
+                    }
+                }
+                let _ = self.engine.change(&uri, version, &changes);
+                let _ = text;
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": self.diagnostics(&uri)}
+                }));
+            }
+            "textDocument/didSave" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": self.diagnostics(uri)}
+                }));
+            }
+            "textDocument/didClose" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                self.engine.close(uri);
+                self.semantic_cache.remove(uri);
+                self.open_docs.retain(|open| open != uri);
+                out.push(json!({
+                    "jsonrpc": "2.0",
+                    "method": "textDocument/publishDiagnostics",
+                    "params": {"uri": uri, "diagnostics": []}
+                }));
+            }
+            "textDocument/semanticTokens/full" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match self.engine.semantic_tokens_full(uri, self.encoding) {
+                    Ok(data) => {
+                        let document = self.engine.document(uri);
+                        let hash = document.map(|doc| doc.text_hash.clone()).unwrap_or_default();
+                        let result_id = semtokens::result_id(&hash, self.encoding);
+                        self.semantic_cache
+                            .insert(uri.to_string(), (result_id.clone(), data.clone()));
+                        respond(&mut out, json!({"resultId": result_id, "data": data}));
+                    }
+                    Err(error) => respond_error(&mut out, -32602, &error.to_string()),
+                }
+            }
+            "textDocument/semanticTokens/full/delta" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let previous_id = params
+                    .get("previousResultId")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                match self.engine.semantic_tokens_full(uri, self.encoding) {
+                    Ok(data) => {
+                        let document = self.engine.document(uri);
+                        let hash = document.map(|doc| doc.text_hash.clone()).unwrap_or_default();
+                        let result_id = semtokens::result_id(&hash, self.encoding);
+                        let cached = self.semantic_cache.get(uri).cloned();
+                        let response = match cached {
+                            Some((cached_id, cached_data)) if cached_id == previous_id => {
+                                let edits = semtokens::delta(&cached_data, &data);
+                                json!({"resultId": result_id, "edits": edits})
+                            }
+                            _ => json!({"resultId": result_id, "data": data}),
+                        };
+                        self.semantic_cache
+                            .insert(uri.to_string(), (result_id, data));
+                        respond(&mut out, response);
+                    }
+                    Err(error) => respond_error(&mut out, -32602, &error.to_string()),
+                }
+            }
+            "textDocument/semanticTokens/range" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let (start, end) = match params.get("range") {
+                    Some(range) => self.range_offsets(&text, range),
+                    None => (0, text.len()),
+                };
+                match self.engine.semantic_tokens_range(uri, self.encoding, start, end) {
+                    Ok(data) => respond(&mut out, json!({"data": data})),
+                    Err(error) => respond_error(&mut out, -32602, &error.to_string()),
+                }
+            }
+            "semalume/experimental/augmentedSemanticTokens" if self.lsp319 => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(document) = self.engine.document(uri) else {
+                    respond_error(&mut out, -32602, "unknown document");
+                    return out;
+                };
+                let index = LineIndex::new(&document.text);
+                let tokens: Vec<Value> = document
+                    .stream
+                    .tokens
+                    .iter()
+                    .map(|token| {
+                        let position = index.position_of(&document.text, token.offset, self.encoding);
+                        let end = index.position_of(
+                            &document.text,
+                            token.offset + token.length,
+                            self.encoding,
+                        );
+                        json!({
+                            "line": position.line,
+                            "start": position.character,
+                            "length": if end.line == position.line {
+                                end.character.saturating_sub(position.character)
+                            } else { 1 },
+                            "tokenType": semtokens::token_type_name(&token.role),
+                            "modifiers": token.modifiers,
+                            "language": token.language,
+                        })
+                    })
+                    .collect();
+                respond(&mut out, json!({"tokens": tokens}));
+            }
+            "textDocument/diagnostic" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let items = self.diagnostics(uri);
+                let hash = self
+                    .engine
+                    .document(uri)
+                    .map(|document| document.text_hash.clone())
+                    .unwrap_or_default();
+                respond(
+                    &mut out,
+                    json!({"kind": "full", "resultId": hash, "items": items}),
+                );
+            }
+            "workspace/diagnostic" => {
+                let mut items = Vec::new();
+                for uri in self.document_uris() {
+                    let version = self
+                        .engine
+                        .document(&uri)
+                        .map(|document| document.version)
+                        .unwrap_or(0);
+                    let diagnostics = self.diagnostics(&uri);
+                    if !diagnostics.is_empty() {
+                        items.push(json!({
+                            "uri": uri,
+                            "version": version,
+                            "kind": "full",
+                            "items": diagnostics,
+                        }));
+                    }
+                }
+                respond(&mut out, json!({"items": items}));
+            }
+            "textDocument/hover" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                match self.token_at(uri, offset) {
+                    Some((token, value, start, end)) => {
+                        let modifiers = if token.modifiers.is_empty() {
+                            String::new()
+                        } else {
+                            format!(" +{}", token.modifiers.join(" +"))
+                        };
+                        respond(
+                            &mut out,
+                            json!({
+                                "contents": {
+                                    "kind": "markdown",
+                                    "value": format!(
+                                        "```text\n{}\n```\nSemalume role: **{}{}**{}",
+                                        value,
+                                        token.role,
+                                        modifiers,
+                                        token.language.as_ref().map(|lang| format!("\nEmbedded language: `{lang}`")).unwrap_or_default(),
+                                    )
+                                },
+                                "range": self.range_value(&text, start, end),
+                            }),
+                        );
+                    }
+                    None => respond(&mut out, Value::Null),
+                }
+            }
+            "textDocument/completion" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let mut items: Vec<Value> = Vec::new();
+                let mut seen: HashSet<String> = HashSet::new();
+                if let Some(vocabulary) = &self.vocabulary {
+                    for role in vocabulary.role_names() {
+                        seen.insert(role.clone());
+                        items.push(json!({
+                            "label": role,
+                            "kind": 14,
+                            "detail": "semalume role",
+                            "data": {"role": role, "kind": "role"},
+                        }));
+                    }
+                }
+                if let Some(document) = self.engine.document(uri) {
+                    let mut words: Vec<(String, String)> = document
+                        .stream
+                        .tokens
+                        .iter()
+                        .filter_map(|token| {
+                            let text = document
+                                .text
+                                .get(token.offset..token.offset + token.length)?;
+                            if text.chars().all(|character| character.is_alphanumeric() || character == '_')
+                                && text.chars().next().map(|character| character.is_alphabetic()).unwrap_or(false)
+                            {
+                                Some((text.to_string(), token.role.clone()))
+                            } else {
+                                None
+                            }
+                        })
+                        .collect();
+                    words.sort();
+                    words.dedup();
+                    for (word, role) in words {
+                        if seen.insert(format!("word:{word}")) {
+                            items.push(json!({
+                                "label": word,
+                                "kind": 1,
+                                "detail": role,
+                                "data": {"word": word, "role": role, "kind": "word"},
+                            }));
+                        }
+                    }
+                }
+                respond(&mut out, json!({"isIncomplete": false, "items": items}));
+            }
+            "completionItem/resolve" => {
+                let mut item = params.clone();
+                if let Some(data) = params.get("data").cloned() {
+                    if let Some(role) = data.get("role").and_then(Value::as_str) {
+                        item["documentation"] = json!({
+                            "kind": "markdown",
+                            "value": format!("Semalume role `{role}` (resolved from the semantic model)."),
+                        });
+                    }
+                }
+                respond(&mut out, item);
+            }
+            "textDocument/definition" | "textDocument/declaration" | "textDocument/typeDefinition" | "textDocument/implementation" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                match self.token_at(uri, offset) {
+                    Some((_, value, _, _)) => {
+                        let occurrences = self.occurrences(uri, &value);
+                        let mut locations: Vec<Value> = occurrences
+                            .iter()
+                            .filter(|(_, _, _, modifiers)| Self::is_declaration(modifiers))
+                            .map(|(start, end, _, _)| {
+                                json!({"uri": uri, "range": self.range_value(&text, *start, *end)})
+                            })
+                            .collect();
+                        if locations.is_empty() {
+                            locations = occurrences
+                                .iter()
+                                .map(|(start, end, _, _)| {
+                                    json!({"uri": uri, "range": self.range_value(&text, *start, *end)})
+                                })
+                                .collect();
+                        }
+                        if locations.is_empty() {
+                            respond(&mut out, Value::Null);
+                        } else {
+                            respond(&mut out, Value::Array(locations));
+                        }
+                    }
+                    None => respond(&mut out, Value::Null),
+                }
+            }
+            "textDocument/references" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                let include_declaration = params
+                    .pointer("/context/includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let mut locations = Vec::new();
+                if let Some((_, value, _, _)) = self.token_at(uri, offset) {
+                    for (start, end, _, modifiers) in self.occurrences(uri, &value) {
+                        if !include_declaration && Self::is_declaration(&modifiers) {
+                            continue;
+                        }
+                        locations.push(json!({"uri": uri, "range": self.range_value(&text, start, end)}));
+                    }
+                }
+                respond(&mut out, Value::Array(locations));
+            }
+            "textDocument/prepareRename" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                match self.token_at(uri, offset) {
+                    Some((_, value, start, end)) => respond(
+                        &mut out,
+                        json!({"range": self.range_value(&text, start, end), "placeholder": value}),
+                    ),
+                    None => respond(&mut out, Value::Null),
+                }
+            }
+            "textDocument/rename" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                let new_name = params.get("newName").and_then(Value::as_str).unwrap_or("");
+                match self.token_at(uri, offset) {
+                    Some((_, value, _, _)) => {
+                        let edits: Vec<Value> = self
+                            .occurrences(uri, &value)
+                            .into_iter()
+                            .map(|(start, end, _, _)| {
+                                json!({"range": self.range_value(&text, start, end), "newText": new_name})
+                            })
+                            .collect();
+                        respond(
+                            &mut out,
+                            json!({"changes": {uri: edits}}),
+                        );
+                    }
+                    None => respond(&mut out, Value::Null),
+                }
+            }
+            "textDocument/documentHighlight" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                let mut highlights = Vec::new();
+                if let Some((_, value, _, _)) = self.token_at(uri, offset) {
+                    for (start, end, _, modifiers) in self.occurrences(uri, &value) {
+                        highlights.push(json!({
+                            "range": self.range_value(&text, start, end),
+                            "kind": if Self::is_declaration(&modifiers) { 3 } else { 2 },
+                        }));
+                    }
+                }
+                respond(&mut out, Value::Array(highlights));
+            }
+            "textDocument/documentSymbol" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                respond(&mut out, Value::Array(self.document_symbols(uri)));
+            }
+            "workspace/symbol" => {
+                let query = params
+                    .get("query")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let mut symbols = Vec::new();
+                for uri in self.document_uris() {
+                    let text = self.doc_text(&uri).unwrap_or_default();
+                    let Some(document) = self.engine.document(&uri).cloned() else {
+                        continue;
+                    };
+                    for token in &document.stream.tokens {
+                        let Some(value) = document
+                            .text
+                            .get(token.offset..token.offset + token.length)
+                        else {
+                            continue;
+                        };
+                        if !Self::is_declaration(&token.modifiers)
+                            && !matches!(
+                                token.role.as_str(),
+                                _ if token.role.starts_with("entity.name") || token.role.starts_with("entity.name.")
+                            )
+                        {
+                            continue;
+                        }
+                        if !query.is_empty() && !value.to_ascii_lowercase().contains(&query) {
+                            continue;
+                        }
+                        symbols.push(json!({
+                            "name": value,
+                            "kind": Self::symbol_kind(&token.role),
+                            "location": {
+                                "uri": uri,
+                                "range": self.range_value(&text, token.offset, token.offset + token.length),
+                            },
+                        }));
+                    }
+                }
+                respond(&mut out, Value::Array(symbols));
+            }
+            "textDocument/foldingRange" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                respond(&mut out, Value::Array(self.folding_ranges(uri)));
+            }
+            "textDocument/selectionRange" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let positions = params
+                    .get("positions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let ranges: Vec<Value> = positions
+                    .iter()
+                    .map(|position| self.selection_range(uri, position))
+                    .collect();
+                respond(&mut out, Value::Array(ranges));
+            }
+            "textDocument/inlayHint" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                respond(&mut out, Value::Array(self.inlay_hints(uri)));
+            }
+            "inlayHint/resolve" | "codeAction/resolve" | "documentLink/resolve" => {
+                respond(&mut out, params);
+            }
+            "codeLens/resolve" => {
+                let mut lens = params.clone();
+                if let Some(data) = params.get("data") {
+                    let role = data.get("role").and_then(Value::as_str).unwrap_or("");
+                    lens["command"] = json!({
+                        "title": format!("Semalume role: {role}"),
+                        "command": "semalume.showRole",
+                        "arguments": [data.get("uri").cloned().unwrap_or(Value::Null), data.get("offset").cloned().unwrap_or(Value::Null)],
+                    });
+                }
+                respond(&mut out, lens);
+            }
+            "textDocument/codeAction" => {
+                respond(&mut out, Value::Array(self.code_actions(&params)));
+            }
+            "textDocument/documentLink" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(document) = self.engine.document(uri) else {
+                    respond(&mut out, Value::Array(Vec::new()));
+                    return out;
+                };
+                let mut links = Vec::new();
+                for token in &document.stream.tokens {
+                    let Some(value) = document
+                        .text
+                        .get(token.offset..token.offset + token.length)
+                    else {
+                        continue;
+                    };
+                    let mut rest = value;
+                    let mut base = 0usize;
+                    for scheme in ["https://", "http://"] {
+                        if let Some(start) = rest.find(scheme) {
+                            let target_end = rest[start..]
+                                .find(|character: char| character.is_whitespace() || matches!(character, '"' | '\'' | ')' | '>' | '<'))
+                                .map(|index| start + index)
+                                .unwrap_or(rest.len());
+                            let target = &rest[start..target_end];
+                            links.push(json!({
+                                "range": self.range_value(&document.text, token.offset + base + start, token.offset + base + target_end),
+                                "target": target,
+                            }));
+                            base += target_end;
+                            rest = &rest[target_end..];
+                        }
+                    }
+                }
+                respond(&mut out, Value::Array(links));
+            }
+            "textDocument/codeLens" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let Some(document) = self.engine.document(uri) else {
+                    respond(&mut out, Value::Array(Vec::new()));
+                    return out;
+                };
+                let mut lenses = Vec::new();
+                for token in &document.stream.tokens {
+                    if Self::is_symbol_token(&token.role, &token.modifiers) {
+                        lenses.push(json!({
+                            "range": self.range_value(&document.text, token.offset, token.offset + token.length),
+                            "data": {"uri": uri, "offset": token.offset, "role": token.role},
+                        }));
+                    }
+                }
+                respond(&mut out, Value::Array(lenses));
+            }
+            "textDocument/formatting" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                respond(&mut out, Value::Array(self.format_document_edits(uri, &params)));
+            }
+            "textDocument/rangeFormatting" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                respond(&mut out, Value::Array(self.format_range_edits(uri, &params)));
+            }
+            "textDocument/rangesFormatting" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let ranges = params
+                    .get("ranges")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                let mut all: Vec<Value> = Vec::new();
+                for range in ranges {
+                    let mut sub = params.clone();
+                    sub["range"] = range;
+                    all.extend(self.format_range_edits(uri, &sub));
+                }
+                respond(&mut out, Value::Array(all));
+            }
+            "textDocument/onTypeFormatting" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                respond(&mut out, Value::Array(self.on_type_edits(uri, &params)));
+            }
+            "workspace/didChangeConfiguration" | "workspace/didChangeWatchedFiles" | "workspace/didChangeWorkspaceFolders" | "textDocument/willSave" => {}
+            _ => {
+                respond_error(&mut out, -32601, &format!("method not found: {method}"));
+            }
+        }
+        out
+    }
+
+    fn document_uris(&self) -> Vec<String> {
+        let mut uris = self.open_docs.clone();
+        uris.sort();
+        uris.dedup();
+        uris
+    }
+
+    fn document_symbols(&self, uri: &str) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let mut symbols = Vec::new();
+        for token in &document.stream.tokens {
+            let Some(value) = document
+                .text
+                .get(token.offset..token.offset + token.length)
+            else {
+                continue;
+            };
+            let entity = token.role.starts_with("entity.name");
+            if !Self::is_declaration(&token.modifiers) && !entity {
+                continue;
+            }
+            let range = self.range_value(&document.text, token.offset, token.offset + token.length);
+            symbols.push(json!({
+                "name": value,
+                "kind": Self::symbol_kind(&token.role),
+                "range": range,
+                "selectionRange": range,
+                "detail": token.role,
+                "children": [],
+            }));
+        }
+        symbols
+    }
+
+    fn folding_ranges(&self, uri: &str) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let model = self.model_for();
+        let (openers, closers) = parse_pairs(&model);
+        let index = LineIndex::new(&document.text);
+        let line_of = |offset: usize| -> usize {
+            index
+                .position_of(&document.text, offset, PositionEncoding::Utf32)
+                .line as usize
+        };
+        let mut ranges = Vec::new();
+        let mut stack: Vec<(usize, usize)> = Vec::new();
+        for token in &document.stream.tokens {
+            let Some(value) = document
+                .text
+                .get(token.offset..token.offset + token.length)
+            else {
+                continue;
+            };
+            if openers.iter().any(|opener| opener == value) {
+                stack.push((openers.iter().position(|opener| opener == value).unwrap_or(0), line_of(token.offset)));
+            } else if let Some(close_index) = closers.iter().position(|closer| closer == value) {
+                if let Some((open_index, start_line)) = stack.pop() {
+                    let _ = open_index;
+                    let _ = close_index;
+                    let end_line = line_of(token.offset);
+                    if end_line > start_line {
+                        ranges.push(json!({
+                            "startLine": start_line,
+                            "endLine": end_line,
+                            "kind": "region",
+                        }));
+                    }
+                }
+            }
+        }
+        for token in &document.stream.tokens {
+            let start_line = line_of(token.offset);
+            let end_line = line_of(token.offset + token.length);
+            if end_line > start_line {
+                let kind = if token.role.starts_with("comment") {
+                    "comment"
+                } else {
+                    "region"
+                };
+                ranges.push(json!({
+                    "startLine": start_line,
+                    "endLine": end_line,
+                    "kind": kind,
+                }));
+            }
+        }
+        ranges.sort_by_key(|range| {
+            (
+                range.get("startLine").and_then(Value::as_u64).unwrap_or(0),
+                range.get("endLine").and_then(Value::as_u64).unwrap_or(0),
+            )
+        });
+        ranges
+    }
+
+    fn selection_range(&self, uri: &str, position: &Value) -> Value {
+        let text = self.doc_text(uri).unwrap_or_default();
+        let offset = self.offset_of(&text, position);
+        let model = self.model_for();
+        let (openers, closers) = parse_pairs(&model);
+        let mut chain: Vec<Value> = Vec::new();
+        if let Some((_, _, start, end)) = self.token_at(uri, offset) {
+            chain.push(self.range_value(&text, start, end));
+        }
+        let index = LineIndex::new(&text);
+        let line = index.position_of(&text, offset, self.encoding).line as usize;
+        if let (Some(line_start), Some(next_start)) = (index.line_start(line), index.line_start(line + 1)) {
+            let end = next_start.saturating_sub(1);
+            chain.push(self.range_value(&text, line_start, end.max(line_start)));
+        } else if let Some(line_start) = index.line_start(line) {
+            chain.push(self.range_value(&text, line_start, text.len()));
+        }
+        // Enclosing balanced group, if any.
+        if let Some(document) = self.engine.document(uri) {
+            let mut stack: Vec<usize> = Vec::new();
+            for token in &document.stream.tokens {
+                if token.offset + token.length <= offset {
+                    let Some(value) = document.text.get(token.offset..token.offset + token.length) else {
+                        continue;
+                    };
+                    if openers.iter().any(|opener| opener == value) {
+                        stack.push(token.offset);
+                    } else if closers.iter().any(|closer| closer == value) {
+                        stack.pop();
+                    }
+                    continue;
+                }
+                if token.offset >= offset {
+                    break;
+                }
+            }
+            if let Some(open_offset) = stack.last().copied() {
+                // Find the matching close token's end.
+                let mut depth = 0usize;
+                for token in &document.stream.tokens {
+                    if token.offset < open_offset {
+                        continue;
+                    }
+                    let Some(value) = document.text.get(token.offset..token.offset + token.length) else {
+                        continue;
+                    };
+                    if openers.iter().any(|opener| opener == value) {
+                        depth += 1;
+                    } else if closers.iter().any(|closer| closer == value) {
+                        depth = depth.saturating_sub(1);
+                        if depth == 0 {
+                            chain.push(self.range_value(&text, open_offset, token.offset + token.length));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if chain.is_empty() || chain.last() != Some(&self.range_value(&text, 0, text.len())) {
+            chain.push(self.range_value(&text, 0, text.len()));
+        }
+        // Build nested SelectionRange from outermost to innermost.
+        let mut current: Option<Value> = None;
+        for range in chain.into_iter().rev() {
+            current = Some(match current {
+                Some(parent) => json!({"range": range, "parent": parent}),
+                None => json!({"range": range}),
+            });
+        }
+        current.unwrap_or(json!({"range": self.range_value(&text, 0, 0)}))
+    }
+
+    fn inlay_hints(&self, uri: &str) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let mut hints = Vec::new();
+        for token in &document.stream.tokens {
+            if Self::is_symbol_token(&token.role, &token.modifiers) {
+                let end = token.offset + token.length;
+                hints.push(json!({
+                    "position": self.position_value(&document.text, end),
+                    "label": format!(": {}", token.role),
+                    "kind": 1,
+                    "paddingLeft": true,
+                    "data": {"uri": uri, "offset": token.offset},
+                }));
+            }
+        }
+        hints
+    }
+
+    fn code_actions(&self, params: &Value) -> Vec<Value> {
+        let uri = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let mut actions = Vec::new();
+        let edits = self.format_document_edits(uri, params);
+        if !edits.is_empty() {
+            actions.push(json!({
+                "title": "Format document with Semalume",
+                "kind": "source.fixAll.semalume",
+                "isPreferred": true,
+                "edit": {"changes": {uri: edits}},
+            }));
+        }
+        // Quickfix for recovery diagnostics: replace the diagnostic's span with
+        // its recovered text unchanged is a no-op, so offer a model inspection
+        // command instead.
+        if let Some(range) = params.get("range") {
+            let _ = range;
+            if let Some(document) = self.engine.document(uri) {
+                let diagnostics = self.diagnostics(uri);
+                for diagnostic in diagnostics {
+                    if diagnostic.get("severity").and_then(Value::as_u64) == Some(1) {
+                        actions.push(json!({
+                            "title": format!("Inspect Semalume diagnostic {}", diagnostic.get("code").and_then(Value::as_str).unwrap_or("")),
+                            "kind": "quickfix",
+                            "diagnostic": diagnostic,
+                            "command": {
+                                "title": "Inspect diagnostic",
+                                "command": "semalume.showDiagnostic",
+                                "arguments": [document.uri, diagnostic.get("code")],
+                            },
+                        }));
+                    }
+                }
+            }
+        }
+        actions
+    }
+
+    fn format_document_edits(&self, uri: &str, params: &Value) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let mut model = self.model_for();
+        if let Some(options) = params.get("options") {
+            if options.get("insertSpaces").and_then(Value::as_bool) == Some(true) {
+                if let Some(tab_size) = options.get("tabSize").and_then(Value::as_u64) {
+                    model.options.indent_width = tab_size as usize;
+                }
+            }
+        }
+        let edits = format_document(&document.stream, &document.text, &model).unwrap_or_default();
+        edits
+            .into_iter()
+            .map(|edit| {
+                json!({
+                    "range": self.range_value(&document.text, edit.start, edit.end),
+                    "newText": edit.new_text,
+                })
+            })
+            .collect()
+    }
+
+    fn format_range_edits(&self, uri: &str, params: &Value) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let model = self.model_for();
+        let Some(range) = params.get("range") else {
+            return Vec::new();
+        };
+        let (start, end) = self.range_offsets(&document.text, range);
+        let edits = format_range(&document.stream, &document.text, &model, start, end).unwrap_or_default();
+        edits
+            .into_iter()
+            .map(|edit| {
+                json!({
+                    "range": self.range_value(&document.text, edit.start, edit.end),
+                    "newText": edit.new_text,
+                })
+            })
+            .collect()
+    }
+
+    fn on_type_edits(&self, uri: &str, params: &Value) -> Vec<Value> {
+        let Some(document) = self.engine.document(uri) else {
+            return Vec::new();
+        };
+        let model = self.model_for();
+        let position = params.get("position").unwrap_or(&Value::Null);
+        let offset = self.offset_of(&document.text, position);
+        let typed = params.get("ch").and_then(Value::as_str).unwrap_or("");
+        let edits = format_on_type(&document.stream, &document.text, &model, offset, typed).unwrap_or_default();
+        edits
+            .into_iter()
+            .map(|edit| {
+                json!({
+                    "range": self.range_value(&document.text, edit.start, edit.end),
+                    "newText": edit.new_text,
+                })
+            })
+            .collect()
+    }
+}
+
+fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
+    let mut length: Option<usize> = None;
+    loop {
+        let mut line = String::new();
+        if reader.read_line(&mut line)? == 0 {
+            return Ok(None);
+        }
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+        if trimmed.is_empty() {
+            break;
+        }
+        if let Some(rest) = trimmed.strip_prefix("Content-Length:") {
+            length = rest.trim().parse().ok();
+        }
+    }
+    let Some(length) = length else { return Ok(None) };
+    let mut buffer = vec![0u8; length];
+    reader.read_exact(&mut buffer)?;
+    serde_json::from_slice(&buffer)
+        .map(Some)
+        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+}
+
+fn write_message(writer: &mut impl Write, value: &Value) -> io::Result<()> {
+    let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
+    write!(writer, "Content-Length: {}\r\n\r\n{}", text.len(), text)?;
+    writer.flush()
+}
+
+pub fn serve(
+    lexicon: crate::Lexicon,
+    language: &str,
+    entry: Option<&str>,
+    format_model: Option<FormattingModel>,
+    vocabulary: Option<Vocabulary>,
+) -> io::Result<()> {
+    let engine = IncrementalEngine::new(lexicon, language, entry);
+    let mut state = LspState {
+        engine,
+        language: language.to_string(),
+        encoding: PositionEncoding::Utf16,
+        format_model,
+        vocabulary,
+        semantic_cache: HashMap::new(),
+        open_docs: Vec::new(),
+        cancelled: HashSet::new(),
+        lsp319: false,
+        shutdown: false,
+    };
+    let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(io::stdout());
+    while let Some(message) = read_message(&mut reader)? {
+        let is_exit = message.get("method").and_then(Value::as_str) == Some("exit");
+        let responses = state.handle(&message);
+        for response in responses {
+            write_message(&mut writer, &response)?;
+        }
+        if is_exit {
+            break;
+        }
+    }
+    let _ = state.shutdown;
+    Ok(())
+}

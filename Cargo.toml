@@ -1,0 +1,25 @@
+[package]
+name = "semalume"
+version = "0.1.0"
+edition = "2021"
+description = "Semalume Rust engine: sealed PARG/classification artifact loading, semantic tokenization, theme resolution, and serializers"
+license = "BSD-2-Clause"
+repository = "https://github.com/semalume/semalume-rs"
+
+[lib]
+name = "semalume"
+path = "src/lib.rs"
+
+[[bin]]
+name = "semalume-rs"
+path = "src/main.rs"
+
+[dependencies]
+parsanol = "1.8"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+
+[dev-dependencies]
+tree-sitter = "0.25"
+tree-sitter-json = "0.24"
