@@ -1,0 +1,610 @@
+//! Incremental model engine: versioned documents, content-addressed memoized
+//! queries (Salsa-style invalidation), edit application with UTF-8 boundary
+//! validation, and conservative windowed incremental tokenization that falls
+//! back to full re-tokenization unless the window is proven stable.
+
+use std::collections::HashMap;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::cst::{self, Cst};
+use crate::error::{Result, SemalumeError};
+use crate::position::{LineIndex, PositionEncoding};
+use crate::semtokens;
+use crate::tokenize::{Diagnostic, Lexicon, Token, TokenStream};
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TextChange {
+    /// Byte offset in the pre-change text.
+    pub start: usize,
+    /// Byte offset (exclusive) in the pre-change text.
+    pub end: usize,
+    #[serde(default)]
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+pub struct EngineStats {
+    pub queries: u64,
+    pub memo_hits: u64,
+    pub memo_misses: u64,
+    pub invalidations: u64,
+    pub edits_applied: u64,
+    pub incremental_updates: u64,
+    pub memo_reuse_updates: u64,
+    pub full_fallbacks: u64,
+    pub expanded_windows: u64,
+    pub window_verifications: u64,
+}
+
+#[derive(Debug, Clone)]
+struct MemoEntry {
+    stream: TokenStream,
+    cst: Option<Cst>,
+    revision: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct DocumentSnapshot {
+    pub uri: String,
+    pub language: String,
+    pub version: i64,
+    pub text: String,
+    pub text_hash: String,
+    pub revision: u64,
+    pub stream: TokenStream,
+    pub last_update: String,
+    pub cst: Option<Cst>,
+}
+
+/// Content-addressed incremental engine for one language pair.
+/// Queries are keyed by `(language, entry, text_hash)`; artifact changes bump
+/// the revision and invalidate every dependent memo entry.
+pub struct IncrementalEngine {
+    lexicon: Lexicon,
+    language: String,
+    entry: Option<String>,
+    documents: HashMap<String, DocumentSnapshot>,
+    memo: HashMap<String, MemoEntry>,
+    revision: u64,
+    stats: EngineStats,
+}
+
+impl IncrementalEngine {
+    pub fn new(lexicon: Lexicon, language: &str, entry: Option<&str>) -> Self {
+        Self {
+            lexicon,
+            language: language.to_string(),
+            entry: entry.map(str::to_string),
+            documents: HashMap::new(),
+            memo: HashMap::new(),
+            revision: 1,
+            stats: EngineStats::default(),
+        }
+    }
+
+    pub fn language(&self) -> &str {
+        &self.language
+    }
+
+    pub fn revision(&self) -> u64 {
+        self.revision
+    }
+
+    pub fn stats(&self) -> &EngineStats {
+        &self.stats
+    }
+
+    pub fn lexicon(&self) -> &Lexicon {
+        &self.lexicon
+    }
+
+    pub fn entry(&self) -> Option<&str> {
+        self.entry.as_deref()
+    }
+
+    /// Restores a previously captured snapshot (used by SMP transactions).
+    pub fn restore_document(&mut self, snapshot: DocumentSnapshot) {
+        self.documents.insert(snapshot.uri.clone(), snapshot);
+    }
+
+    pub fn drop_document(&mut self, uri: &str) -> Option<DocumentSnapshot> {
+        self.documents.remove(uri)
+    }
+
+    pub fn document(&self, uri: &str) -> Option<&DocumentSnapshot> {
+        self.documents.get(uri)
+    }
+
+    pub fn memo_size(&self) -> usize {
+        self.memo.len()
+    }
+
+    /// Salsa-style invalidation: a changed grammar/classification (or other
+    /// artifact revision) bumps the revision and drops every memoized query so
+    /// the next request re-derives from the current artifacts.
+    pub fn invalidate_artifacts(&mut self) {
+        self.revision += 1;
+        self.stats.invalidations += 1;
+        self.memo.clear();
+        for document in self.documents.values_mut() {
+            document.cst = None;
+        }
+    }
+
+    fn compute(&mut self, text: &str) -> Result<(TokenStream, Option<Cst>)> {
+        let hash = cst::text_hash(text);
+        if let Some(entry) = self.memo.get_mut(&hash) {
+            if entry.revision == self.revision {
+                self.stats.memo_hits += 1;
+                self.stats.queries += 1;
+                return Ok((entry.stream.clone(), entry.cst.clone()));
+            }
+        }
+        self.stats.memo_misses += 1;
+        self.stats.queries += 1;
+        let stream = self
+            .lexicon
+            .tokenize(&self.language, self.entry.as_deref(), text)?;
+        let built = self.build_cst(&stream, text);
+        self.memo.insert(
+            hash,
+            MemoEntry {
+                stream: stream.clone(),
+                cst: built.clone(),
+                revision: self.revision,
+            },
+        );
+        Ok((stream, built))
+    }
+
+    fn build_cst(&self, stream: &TokenStream, text: &str) -> Option<Cst> {
+        let language = self.lexicon.language(&self.language)?;
+        let entry = stream.entry.clone();
+        let (shape, complete) = match language.grammar.artifact.parse_shape(&entry, text) {
+            Ok(shape) => (Some(shape), true),
+            Err(_) => match language.grammar.artifact.parse_shape_recovering(&entry, text) {
+                Ok(envelope) => {
+                    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+                        (envelope.get("shape").cloned(), true)
+                    } else {
+                        (
+                            envelope
+                                .get("shape")
+                                .cloned()
+                                .or_else(|| envelope.get("partial").cloned()),
+                            false,
+                        )
+                    }
+                }
+                Err(_) => (None, false),
+            },
+        };
+        Some(cst::build(
+            stream,
+            text,
+            shape.as_ref(),
+            complete,
+            Some(&language.classification),
+        ))
+    }
+
+    pub fn open(&mut self, uri: &str, version: i64, text: &str) -> Result<DocumentSnapshot> {
+        let (stream, built) = self.compute(text)?;
+        let snapshot = DocumentSnapshot {
+            uri: uri.to_string(),
+            language: self.language.clone(),
+            version,
+            text: text.to_string(),
+            text_hash: cst::text_hash(text),
+            revision: self.revision,
+            stream,
+            last_update: "full".to_string(),
+            cst: built,
+        };
+        self.documents.insert(uri.to_string(), snapshot.clone());
+        Ok(snapshot)
+    }
+
+    pub fn close(&mut self, uri: &str) -> bool {
+        self.documents.remove(uri).is_some()
+    }
+
+    /// Applies edits sequentially (each edit's offsets refer to the text
+    /// produced by the previous edit, matching LSP `contentChanges`).
+    pub fn change(
+        &mut self,
+        uri: &str,
+        version: i64,
+        changes: &[TextChange],
+    ) -> Result<DocumentSnapshot> {
+        let Some(previous) = self.documents.get(uri).cloned() else {
+            return Err(SemalumeError::UnknownDocument {
+                uri: uri.to_string(),
+            });
+        };
+        let old_text = previous.text.clone();
+        let mut new_text = old_text.clone();
+        for change in changes {
+            if change.start > change.end
+                || change.end > new_text.len()
+                || !new_text.is_char_boundary(change.start)
+                || !new_text.is_char_boundary(change.end)
+            {
+                return Err(SemalumeError::InvalidEdit {
+                    detail: format!(
+                        "edit {}..{} is not a valid UTF-8 byte range in {} bytes",
+                        change.start,
+                        change.end,
+                        new_text.len()
+                    ),
+                });
+            }
+            new_text.replace_range(change.start..change.end, &change.text);
+            self.stats.edits_applied += 1;
+        }
+        let new_hash = cst::text_hash(&new_text);
+        if new_text == old_text {
+            let mut snapshot = previous.clone();
+            snapshot.version = version;
+            self.documents.insert(uri.to_string(), snapshot.clone());
+            return Ok(snapshot);
+        }
+
+        if let Some(entry) = self.memo.get(&new_hash) {
+            if entry.revision == self.revision {
+                self.stats.memo_hits += 1;
+                self.stats.queries += 1;
+                self.stats.memo_reuse_updates += 1;
+                let snapshot = DocumentSnapshot {
+                    uri: uri.to_string(),
+                    language: self.language.clone(),
+                    version,
+                    text: new_text,
+                    text_hash: new_hash,
+                    revision: self.revision,
+                    stream: entry.stream.clone(),
+                    last_update: "memo-hit".to_string(),
+                    cst: entry.cst.clone(),
+                };
+                self.documents.insert(uri.to_string(), snapshot.clone());
+                return Ok(snapshot);
+            }
+        }
+
+        let (changed_start, changed_old_end, changed_new_end) =
+            diff_span(&old_text, &new_text);
+        let outcome = self.try_incremental(
+            &previous,
+            &new_text,
+            changed_start,
+            changed_old_end,
+            changed_new_end,
+        );
+        let (stream, cst, last_update) = match outcome {
+            Some(stream) => {
+                self.stats.incremental_updates += 1;
+                (stream, None, "incremental".to_string())
+            }
+            None => {
+                self.stats.full_fallbacks += 1;
+                let (stream, built) = self.compute(&new_text)?;
+                (stream, built, "full-fallback".to_string())
+            }
+        };
+        if last_update != "full-fallback" {
+            self.memo.insert(
+                new_hash.clone(),
+                MemoEntry {
+                    stream: stream.clone(),
+                    cst: None,
+                    revision: self.revision,
+                },
+            );
+        }
+        let snapshot = DocumentSnapshot {
+            uri: uri.to_string(),
+            language: self.language.clone(),
+            version,
+            text: new_text,
+            text_hash: new_hash,
+            revision: self.revision,
+            stream,
+            last_update,
+            cst,
+        };
+        self.documents.insert(uri.to_string(), snapshot.clone());
+        Ok(snapshot)
+    }
+
+    /// Returns the CST for the document, deriving and caching it lazily after
+    /// an incremental update.
+    pub fn ensure_cst(&mut self, uri: &str) -> Result<Cst> {
+        let Some(document) = self.documents.get(uri).cloned() else {
+            return Err(SemalumeError::UnknownDocument {
+                uri: uri.to_string(),
+            });
+        };
+        if let Some(cst) = &document.cst {
+            return Ok(cst.clone());
+        }
+        let built = self
+            .build_cst(&document.stream, &document.text)
+            .ok_or_else(|| SemalumeError::UnknownLanguage {
+                language: self.language.clone(),
+            })?;
+        if let Some(entry) = self.memo.get_mut(&document.text_hash) {
+            entry.cst = Some(built.clone());
+        }
+        if let Some(snapshot) = self.documents.get_mut(uri) {
+            snapshot.cst = Some(built.clone());
+        }
+        Ok(built)
+    }
+
+    pub fn semantic_tokens_full(&self, uri: &str, encoding: PositionEncoding) -> Result<Vec<u32>> {
+        let document = self
+            .documents
+            .get(uri)
+            .ok_or_else(|| SemalumeError::UnknownDocument { uri: uri.to_string() })?;
+        Ok(semtokens::encode_full(&document.stream.tokens, &document.text, encoding))
+    }
+
+    pub fn semantic_tokens_range(
+        &self,
+        uri: &str,
+        encoding: PositionEncoding,
+        start_offset: usize,
+        end_offset: usize,
+    ) -> Result<Vec<u32>> {
+        let document = self
+            .documents
+            .get(uri)
+            .ok_or_else(|| SemalumeError::UnknownDocument { uri: uri.to_string() })?;
+        Ok(semtokens::encode_range(
+            &document.stream.tokens,
+            &document.text,
+            encoding,
+            start_offset,
+            end_offset,
+        ))
+    }
+
+    pub fn semantic_tokens_delta(
+        &self,
+        uri: &str,
+        encoding: PositionEncoding,
+        previous: &[u32],
+    ) -> Result<Vec<semtokens::SemanticTokensEdit>> {
+        let current = self.semantic_tokens_full(uri, encoding)?;
+        Ok(semtokens::delta(previous, &current))
+    }
+
+    /// Conservative windowed incremental tokenization. Returns `None` when a
+    /// safe splice cannot be proven (caller falls back to a full tokenize).
+    fn try_incremental(
+        &mut self,
+        previous: &DocumentSnapshot,
+        new_text: &str,
+        changed_start: usize,
+        changed_old_end: usize,
+        _changed_new_end: usize,
+    ) -> Option<TokenStream> {
+        let old_text = &previous.text;
+        if old_text.is_empty() || new_text.is_empty() {
+            return None;
+        }
+        let old_index = LineIndex::new(old_text);
+        let new_index = LineIndex::new(new_text);
+        let delta: isize = new_text.len() as isize - old_text.len() as isize;
+        let anchor = changed_start.min(old_text.len());
+        let mut window_start = old_index.line_start(old_index.line_of_offset(anchor)).unwrap_or(0);
+        let old_end_anchor = changed_old_end.min(old_text.len());
+        let mut window_old_end = old_index.line_end(old_text, old_index.line_of_offset(old_end_anchor));
+
+        // Expand until no old token crosses either window boundary.
+        let mut expansions = 0usize;
+        loop {
+            let crossing_start = previous
+                .stream
+                .tokens
+                .iter()
+                .filter(|token| token.offset < window_start && token.offset + token.length > window_start)
+                .map(|token| token.offset)
+                .min();
+            let crossing_end = previous
+                .stream
+                .tokens
+                .iter()
+                .filter(|token| token.offset < window_old_end && token.offset + token.length > window_old_end)
+                .map(|token| token.offset + token.length)
+                .max();
+            let mut changed = false;
+            if let Some(start) = crossing_start {
+                let line = old_index.line_of_offset(start);
+                window_start = old_index.line_start(line).unwrap_or(0);
+                changed = true;
+            }
+            if let Some(end) = crossing_end {
+                let line = old_index.line_of_offset(end.saturating_sub(1));
+                window_old_end = old_index.line_end(old_text, line);
+                changed = true;
+            }
+            if !changed {
+                break;
+            }
+            expansions += 1;
+            if expansions > 64 {
+                return None;
+            }
+        }
+        if window_start == 0 && window_old_end == old_text.len() {
+            // Whole-document window: no incremental win, use the full path.
+            return None;
+        }
+        let window_new_end = (window_old_end as isize + delta).clamp(0, new_text.len() as isize) as usize;
+        if !old_text.is_char_boundary(window_start)
+            || !old_text.is_char_boundary(window_old_end)
+            || !new_text.is_char_boundary(window_start)
+            || !new_text.is_char_boundary(window_new_end)
+        {
+            return None;
+        }
+        let old_window = old_text.get(window_start..window_old_end)?;
+        let new_window = new_text.get(window_start..window_new_end)?;
+        if old_window == new_window {
+            return None;
+        }
+
+        // Prove boundary stability: tokenizing the old window standalone must
+        // reproduce the old tokens restricted to the window.
+        let expected: Vec<&Token> = previous
+            .stream
+            .tokens
+            .iter()
+            .filter(|token| token.offset >= window_start && token.offset + token.length <= window_old_end)
+            .collect();
+        let verify = self
+            .lexicon
+            .tokenize(&self.language, self.entry.as_deref(), old_window)
+            .ok()?;
+        self.stats.window_verifications += 1;
+        if verify.tokens.len() != expected.len() {
+            self.stats.expanded_windows += 1;
+            return None;
+        }
+        for (local, original) in verify.tokens.iter().zip(expected.iter()) {
+            if local.offset + window_start != original.offset
+                || local.length != original.length
+                || local.role != original.role
+                || local.modifiers != original.modifiers
+            {
+                self.stats.expanded_windows += 1;
+                return None;
+            }
+        }
+
+        let new_tokens = self
+            .lexicon
+            .tokenize(&self.language, self.entry.as_deref(), new_window)
+            .ok()?;
+        // Splice: unchanged prefix tokens, re-tokenized window, shifted suffix.
+        let mut tokens: Vec<Token> = Vec::new();
+        for token in &previous.stream.tokens {
+            if token.offset + token.length <= window_start {
+                tokens.push(token.clone());
+            }
+        }
+        for token in &new_tokens.tokens {
+            let mut shifted = token.clone();
+            shifted.offset += window_start;
+            tokens.push(shifted);
+        }
+        for token in &previous.stream.tokens {
+            if token.offset >= window_old_end {
+                let mut shifted = token.clone();
+                shifted.offset = (token.offset as isize + delta) as usize;
+                tokens.push(shifted);
+            }
+        }
+        // Diagnostics: prefix + window + suffix, offsets shifted.
+        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        for diagnostic in &previous.stream.diagnostics {
+            if let Some(offset) = diagnostic.offset {
+                if offset + 0 < window_start {
+                    diagnostics.push(diagnostic.clone());
+                }
+            } else {
+                diagnostics.push(diagnostic.clone());
+            }
+        }
+        for diagnostic in &new_tokens.diagnostics {
+            let mut copy = diagnostic.clone();
+            if let Some(offset) = copy.offset {
+                copy.offset = Some(offset + window_start);
+            }
+            diagnostics.push(copy);
+        }
+        for diagnostic in &previous.stream.diagnostics {
+            if let Some(offset) = diagnostic.offset {
+                if offset >= window_old_end {
+                    let mut copy = diagnostic.clone();
+                    copy.offset = Some((offset as isize + delta) as usize);
+                    diagnostics.push(copy);
+                }
+            }
+        }
+        let mut stream = TokenStream {
+            language: previous.language.clone(),
+            entry: previous.stream.entry.clone(),
+            tokens,
+            diagnostics,
+        };
+        refresh_positions(&mut stream, new_text);
+        // A splice is only valid if the resulting stream covers the new text.
+        if !stream.reconstructs(new_text) {
+            return None;
+        }
+        let _ = new_index;
+        Some(stream)
+    }
+
+    pub fn memo_json(&self) -> Value {
+        json!({
+            "revision": self.revision,
+            "entries": self.memo.len(),
+            "documents": self.documents.len(),
+            "stats": self.stats,
+        })
+    }
+}
+
+/// Common prefix/suffix diff: returns (start, old_end, new_end) where the
+/// changed span lives in old/new text.
+pub fn diff_span(old_text: &str, new_text: &str) -> (usize, usize, usize) {
+    let old_bytes = old_text.as_bytes();
+    let new_bytes = new_text.as_bytes();
+    let limit = old_bytes.len().min(new_bytes.len());
+    let mut prefix = 0usize;
+    while prefix < limit && old_bytes[prefix] == new_bytes[prefix] {
+        prefix += 1;
+    }
+    while prefix > 0 && (!old_text.is_char_boundary(prefix) || !new_text.is_char_boundary(prefix)) {
+        prefix -= 1;
+    }
+    let mut suffix = 0usize;
+    while suffix < old_bytes.len() - prefix
+        && suffix < new_bytes.len() - prefix
+        && old_bytes[old_bytes.len() - 1 - suffix] == new_bytes[new_bytes.len() - 1 - suffix]
+    {
+        suffix += 1;
+    }
+    while suffix > 0
+        && (!old_text.is_char_boundary(old_bytes.len() - suffix)
+            || !new_text.is_char_boundary(new_bytes.len() - suffix))
+    {
+        suffix -= 1;
+    }
+    (
+        prefix,
+        old_bytes.len() - suffix,
+        new_bytes.len() - suffix,
+    )
+}
+
+fn refresh_positions(stream: &mut TokenStream, text: &str) {
+    let index = LineIndex::new(text);
+    for token in &mut stream.tokens {
+        let position = index.position_of(text, token.offset, PositionEncoding::Utf32);
+        token.line = position.line as usize + 1;
+        token.column = position.character as usize + 1;
+    }
+    for diagnostic in &mut stream.diagnostics {
+        if let Some(offset) = diagnostic.offset {
+            let position = index.position_of(text, offset, PositionEncoding::Utf32);
+            diagnostic.line = Some(position.line as usize + 1);
+            diagnostic.column = Some(position.character as usize + 1);
+        }
+    }
+}

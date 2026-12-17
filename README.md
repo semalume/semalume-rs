@@ -1,2 +1,72 @@
 # semalume-rs
-Semalume Rust engine — PARG-backed code grammars, semantic token streams, and wasm/FFI bindings for the Sema syntax-highlighting language
+Semalume Rust engine — PARG-backed grammars, compiled semantics packages, semantic token
+streams, lossless CST/incremental model, formatting, presentation backends, LSP/SMP adapters, and
+native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs (`semalume build`).
+
+## Library
+
+- `artifact` — compiled packages (`*.parg.json` grammar, `*.smls.json` semantics,
+  `*.smlt.json` theme, `*.smlf.json` formatting; kinds `semalume.semantics` / `semalume.theme` /
+  `semalume.formatting`), checksum/pairing verification, theme resolution (full text style
+  property set, named styles, derived themes compiled from `extends`).
+- `tokenize` — total-coverage semantic token streams over PARG parse trees, embedded-language
+  delegation (`.smls` `embed ... with grammar ...`), recovery gap policy, line/column service.
+- `fastparse` — direct parsanol portable-parse path + in-arena AST walk (avoids quadratic shape
+  JSON materialization); byte-identical to the shape path (verified on all corpora).
+- `cst` — lossless concrete syntax tree (grammar node kinds/paths, roles/modifiers, trivia,
+  recovery, stable content-addressed ids).
+- `incremental` — `IncrementalEngine`: versioned documents, UTF-8-validated edits, Salsa-style
+  revision invalidation over a content-addressed memo table, conservative windowed incremental
+  tokenization with full-fallback reporting, semantic-token full/range/delta.
+- `semtokens` / `position` — semantic-token legends, line-split relative encoding, minimal delta
+  edits, UTF-8/UTF-16/UTF-32 position conversion (astral, combining, CRLF, EOF tested).
+- `format` — typed layout IR (Wadler/Prettier-style `Doc` algebra + renderer) and declarative
+  `semalume.formatting` full/range/on-type formatters (idempotent, token-preserving,
+  trivial-preserving, malformed-safe).
+- `present` — medium-neutral `semalume.presentation` expression + HTML/CSS, ANSI, LaTeX, PDF
+  (deterministic PDF 1.4, Courier family, decorations, pagination), DOCX (OOXML WordprocessingML
+  and stored-ZIP `.docx`), editor semantic-token descriptor.
+- `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
+  semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
+  highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,
+  formatting/range/ranges/on-type, cancellation, UTF-8/16/32, capability-gated LSP 3.19).
+- `smp` — Semalume Model Protocol: native stdio NDJSON JSON-RPC surface (model graph queries,
+  documents, CST queries, semantic tokens, diagnostics, hover/symbols, format, diff, subscribe
+  push streams, transactional batch, cancellation, invalidation).
+
+## CLI (`semalume-rs`)
+
+```
+tokenize  --grammar G --classification C [--entry E] --input FILE
+render-html --grammar G --classification C --theme T --input FILE
+css       --theme T --vocabulary V [--profile P]
+ansi      --grammar G --classification C --theme T --vocabulary V --input FILE [--mode M] [--profile P]
+present   --grammar G --classification C --theme T --vocabulary V --input FILE [--profile P]
+latex | pdf | docx ... [--profile P]
+editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]
+format    --grammar G --classification C --input FILE [--model FILE] [--range A:B] [--on-type CH --offset N]
+incremental --grammar G --classification C --input FILE --edits FILE
+lsp       --grammar G --classification C [--vocabulary V] [--model FILE]
+smp       --grammar G --classification C [--vocabulary V] [--theme T] [--profile P] [--model FILE]
+validate  --classification C --grammar G [--theme T]
+```
+
+Embedded languages declared in a compiled semantics package are auto-loaded from sibling language
+directories next to `--classification` (the compiled `*.smls.json` semantics package).
+
+DSL sources are authored in `*.parg` (grammar), `*.smls` (`semalume_semantics`), `*.slt`
+(`semalume_theme`, including derived flavor themes with `extends "<base>"`), and `*.smlf`
+(`semalume_formatting`). `semalume-ruby`'s `semalume build` compiles them into
+`build/artifacts/languages/<id>/{<id>.parg.json,<id>.smls.json,<id>.package.json}`,
+`build/artifacts/themes/<id>.smlt.json`, and `build/artifacts/formatting/<id>.smlf.json`.
+
+## Tests and receipts
+
+```sh
+cargo test --offline            # unit + platform integration tests
+cargo build --release
+ruby ../grammars/tools/lsp_conformance.rb   # LSP 3.18/3.19 conformance (72 checks)
+ruby ../grammars/tools/smp_conformance.rb   # SMP conformance (39 checks)
+```
+
+Benchmark and conformance receipts live in `../grammars/receipts/`.

@@ -1,0 +1,28 @@
+//! Semalume core engine: sealed artifact loading, semantic tokenization,
+//! theme resolution, and presentation serializers.
+
+pub mod artifact;
+pub mod canonical;
+pub mod cst;
+pub mod error;
+pub mod fastparse;
+pub mod format;
+pub mod incremental;
+pub mod lsp;
+pub mod position;
+pub mod present;
+pub mod semtokens;
+pub mod serialize;
+pub mod smp;
+pub mod tokenize;
+pub mod vocabulary;
+
+pub use artifact::{
+    AppearanceProfile, ClassificationArtifact, LoadedGrammar, ResolvedStyle, ThemeArtifact,
+};
+pub use cst::Cst;
+pub use error::{Result, SemalumeError};
+pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChange};
+pub use position::{LineIndex, Position, PositionEncoding, Range};
+pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream};
+pub use vocabulary::Vocabulary;
