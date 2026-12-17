@@ -121,17 +121,54 @@ pub fn render_css(
             out.push_str(&format!(".{}root{{{}}}\n", prefix, parts.join(";")));
         }
     }
+    let mut modifier_sets: std::collections::BTreeSet<Vec<String>> =
+        std::collections::BTreeSet::new();
+    for selector in &theme.selectors {
+        if !selector.modifiers.is_empty() {
+            let mut modifiers = selector.modifiers.clone();
+            modifiers.sort();
+            modifiers.dedup();
+            modifier_sets.insert(modifiers);
+        }
+    }
+    if let Some(profile) = profile {
+        for selector in &profile.overrides {
+            if !selector.modifiers.is_empty() {
+                let mut modifiers = selector.modifiers.clone();
+                modifiers.sort();
+                modifiers.dedup();
+                modifier_sets.insert(modifiers);
+            }
+        }
+    }
     for role in vocabulary.role_names() {
         let style = theme.resolve_with_profile(profile, &role, &[], vocabulary);
         let declarations = css_declarations(&style);
-        if declarations.is_empty() {
-            continue;
+        let role_class_name = role_class(prefix, &role);
+        if !declarations.is_empty() {
+            out.push_str(&format!(
+                ".{}{{{}}}\n",
+                role_class_name,
+                declarations
+            ));
         }
-        out.push_str(&format!(
-            ".{}{{{}}}\n",
-            role_class(prefix, &role),
-            declarations
-        ));
+        for modifiers in &modifier_sets {
+            let modified = theme.resolve_with_profile(profile, &role, modifiers, vocabulary);
+            let modified_declarations = css_declarations(&modified);
+            if modified_declarations.is_empty()
+                || modified_declarations == declarations
+            {
+                continue;
+            }
+            let modifier_classes: String = modifiers
+                .iter()
+                .map(|modifier| format!(".{prefix}mod-{modifier}"))
+                .collect();
+            out.push_str(&format!(
+                ".{}{}{{{}}}\n",
+                role_class_name, modifier_classes, modified_declarations
+            ));
+        }
     }
     out
 }

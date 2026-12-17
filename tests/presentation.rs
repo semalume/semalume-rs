@@ -194,3 +194,28 @@ fn editor_tokens_encodings_and_astral_lengths() {
     assert_eq!(data8[7], 6); // 1 + 4 + 1
     assert_eq!(utf16["legend"]["tokenTypes"].as_array().unwrap().len(), 16);
 }
+
+#[test]
+fn css_emits_modifier_qualified_rules() {
+    let vocab = vocabulary();
+    let theme = tiny_theme(
+        serde_json::json!([
+            {"role": "string.quoted", "modifiers": [], "style": {"foreground": "#009900"}},
+            {"role": "string.quoted", "modifiers": ["declaration"], "style": {"foreground": "#990000", "underline": true}}
+        ]),
+        serde_json::json!(null),
+    );
+    let css = semalume::serialize::render_css(&theme, &vocab, None);
+    assert!(css.contains(".sl-string-quoted{color:#009900}"), "{css}");
+    assert!(
+        css.contains(".sl-string-quoted.sl-mod-declaration{color:#990000;text-decoration:underline}"),
+        "{css}"
+    );
+    // Modifier class names in HTML match the emitted CSS selector classes.
+    let theme_classes = semalume::serialize::html_class_list(
+        &theme,
+        "string.quoted",
+        &["declaration".to_string()],
+    );
+    assert_eq!(theme_classes, "sl-string-quoted sl-mod-declaration");
+}
