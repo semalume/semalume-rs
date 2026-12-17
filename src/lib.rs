@@ -11,6 +11,7 @@ pub mod incremental;
 pub mod lsp;
 pub mod position;
 pub mod present;
+pub mod semstream;
 pub mod semtokens;
 pub mod serialize;
 pub mod smp;

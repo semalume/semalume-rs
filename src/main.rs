@@ -18,6 +18,7 @@ fn usage() -> ! {
         "usage: semalume-rs <command> [options]\n\
          commands:\n\
            tokenize  --grammar G --classification C [--entry E] --input FILE\n\
+           semantic-stream --grammar G --classification C [--entry E] --input FILE\n\
            render-html --grammar G --classification C --theme T --input FILE\n\
            css       --theme T --vocabulary V [--profile P]\n\
            ansi      --grammar G --classification C --theme T --vocabulary V --input FILE [--mode M] [--profile P]\n\
@@ -138,6 +139,7 @@ fn main() {
     let args = Args::parse(argv);
     let result = match command.as_str() {
         "tokenize" => cmd_tokenize(&args),
+        "semantic-stream" => cmd_semantic_stream(&args),
         "render-html" => cmd_render_html(&args),
         "css" => cmd_css(&args),
         "ansi" => cmd_ansi(&args),
@@ -167,6 +169,28 @@ fn cmd_tokenize(args: &Args) -> Result<(), String> {
         .tokenize(&language, args.get("entry"), &input)
         .map_err(|error| error.to_string())?;
     println!("{}", stream.canonical_json());
+    Ok(())
+}
+
+fn cmd_semantic_stream(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let input = read_input(args)?;
+    let stream = lexicon
+        .tokenize(&language, args.get("entry"), &input)
+        .map_err(|error| error.to_string())?;
+    let loaded = lexicon
+        .language(&language)
+        .ok_or_else(|| format!("unknown language: {language}"))?;
+    println!(
+        "{}",
+        semalume::semstream::semantic_stream_canonical_json(
+            &stream,
+            &input,
+            &loaded.classification,
+            &loaded.grammar,
+        )
+    );
     Ok(())
 }
 
