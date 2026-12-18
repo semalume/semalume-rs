@@ -11,6 +11,7 @@ pub mod fastparse;
 pub mod format;
 pub mod incremental;
 pub mod lsp;
+pub mod mcp;
 pub mod position;
 pub mod present;
 pub mod semantic_lint;
