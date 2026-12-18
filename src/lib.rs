@@ -2,6 +2,8 @@
 //! theme resolution, and presentation serializers.
 
 pub mod artifact;
+pub mod bundle;
+pub mod cache;
 pub mod canonical;
 pub mod cst;
 pub mod error;
@@ -21,6 +23,11 @@ pub mod vocabulary;
 pub use artifact::{
     AppearanceProfile, ClassificationArtifact, LoadedGrammar, ResolvedStyle, ThemeArtifact,
 };
+pub use bundle::{
+    ArtifactRef, Bundle, CollectionManifest, CollectionResolution, Lockfile, ResolvedCollection,
+    RuntimeCompat, Version as SemverVersion, VersionConstraint,
+};
+pub use cache::{Cache, ResolvedArtifact};
 pub use cst::Cst;
 pub use error::{Result, SemalumeError};
 pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChange};

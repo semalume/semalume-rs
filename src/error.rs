@@ -16,6 +16,31 @@ pub enum SemalumeError {
     InvalidTheme { detail: String },
     UnknownDocument { uri: String },
     InvalidEdit { detail: String },
+    /// An artifact the caller needs is not installed locally. Carries the
+    /// artifact identity plus a suggested install command (`semalume data
+    /// install <id>`).
+    ArtifactNotInstalled { kind: String, id: String, version: Option<String>, command: String },
+    /// A blob's byte-level sha256 does not match the digest recorded in the
+    /// shared cache index (or bundle/lock file_sha256).
+    BlobChecksumMismatch { path: String, expected: String, actual: String },
+    /// A verified artifact's canonical checksum does not match the identity
+    /// recorded by the cache index / bundle entry / lock pin.
+    ArtifactChecksumMismatch { kind: String, id: String, expected: String, actual: String },
+    /// A manifest (cache index, bundle, collection, lock) is malformed or
+    /// internally inconsistent.
+    InvalidManifest { kind: String, detail: String },
+    /// A manifest declares a schema major this runtime does not know.
+    UnsupportedManifestSchema { kind: String, got: String, supported: String },
+    /// The running engine version is outside a bundle's `runtime_compat`
+    /// range.
+    RuntimeIncompatible { runtime: String, min: Option<String>, max: Option<String> },
+    /// The vocabulary a manifest declares differs from the vocabulary that
+    /// would be loaded.
+    VocabularyVersionMismatch { expected: String, actual: String },
+    /// A version string or version constraint could not be parsed.
+    VersionConstraint { constraint: String, detail: String },
+    /// Lock pins disagree with what resolution finds.
+    LockMismatch { detail: String },
 }
 
 impl fmt::Display for SemalumeError {
@@ -44,6 +69,54 @@ impl fmt::Display for SemalumeError {
             SemalumeError::InvalidTheme { detail } => write!(f, "invalid theme: {detail}"),
             SemalumeError::UnknownDocument { uri } => write!(f, "unknown document: {uri}"),
             SemalumeError::InvalidEdit { detail } => write!(f, "invalid edit: {detail}"),
+            SemalumeError::ArtifactNotInstalled { kind, id, version, command } => match version {
+                Some(version) => {
+                    write!(f, "{kind} `{id}` version {version} is not installed; run `{command}`")
+                }
+                None => write!(f, "{kind} `{id}` is not installed; run `{command}`"),
+            },
+            SemalumeError::BlobChecksumMismatch { path, expected, actual } => write!(
+                f,
+                "blob checksum mismatch for {path}: expected {expected}, computed {actual}"
+            ),
+            SemalumeError::ArtifactChecksumMismatch { kind, id, expected, actual } => write!(
+                f,
+                "{kind} `{id}` checksum mismatch: expected {expected}, computed {actual}"
+            ),
+            SemalumeError::InvalidManifest { kind, detail } => {
+                write!(f, "invalid {kind} manifest: {detail}")
+            }
+            SemalumeError::UnsupportedManifestSchema { kind, got, supported } => write!(
+                f,
+                "unsupported {kind} schema_version {got} (this runtime supports {supported})"
+            ),
+            SemalumeError::RuntimeIncompatible { runtime, min, max } => {
+                let mut range = String::new();
+                if let Some(min) = min {
+                    range.push_str(&format!(">={min}"));
+                }
+                if let Some(max) = max {
+                    if !range.is_empty() {
+                        range.push_str(", ");
+                    }
+                    range.push_str(&format!("<{max}"));
+                }
+                if range.is_empty() {
+                    range.push_str("(any)");
+                }
+                write!(
+                    f,
+                    "runtime version {runtime} is outside the bundle runtime_compat range ({range}); install a Semalume runtime in this range"
+                )
+            }
+            SemalumeError::VocabularyVersionMismatch { expected, actual } => write!(
+                f,
+                "vocabulary_version mismatch: manifest requires {expected}, loaded vocabulary is {actual}"
+            ),
+            SemalumeError::VersionConstraint { constraint, detail } => {
+                write!(f, "invalid version constraint `{constraint}`: {detail}")
+            }
+            SemalumeError::LockMismatch { detail } => write!(f, "lockfile mismatch: {detail}"),
         }
     }
 }
