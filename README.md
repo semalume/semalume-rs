@@ -9,6 +9,11 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   `*.smlt.json` theme, `*.smlf.json` formatting; kinds `semalume.semantics` / `semalume.theme` /
   `semalume.formatting`), checksum/pairing verification, theme resolution (full text style
   property set, named styles, derived themes compiled from `extends`).
+- `cache` / `bundle` — shared data cache and bundle resolution (`semalume.bundle`,
+  `semalume.collection`, `semalume.lock`): local-only (never network), verifies blob byte sha256
+  and canonical artifact checksums, evaluates semver constraints (`*`, exact, `>= <= > < = !=`,
+  `^`, `~`), validates `runtime_compat` / `schema_version` / `vocabulary_version`, and reports
+  actionable missing-artifact errors suggesting `semalume data install <id>`.
 - `tokenize` — total-coverage semantic token streams over PARG parse trees, embedded-language
   delegation (`.smls` `embed ... with grammar ...`), recovery gap policy, line/column service.
 - `fastparse` — direct parsanol portable-parse path + in-arena AST walk (avoids quadratic shape
@@ -51,6 +56,12 @@ lsp       --grammar G --classification C [--vocabulary V] [--model FILE]
 smp       --grammar G --classification C [--vocabulary V] [--theme T] [--profile P] [--model FILE]
 validate  --classification C --grammar G [--theme T]
 ```
+
+Commands that take `--grammar G --classification C` also accept
+`--bundle <semalume.bundle.json> --language <id>` or
+`--cache <cache-dir> --language <id>` (with optional `--collection <file> [--lockfile <file>]`)
+to resolve and verify artifacts from a shared bundle/cache instead of explicit paths. Existing
+`--grammar`/`--classification` invocations are unchanged.
 
 Embedded languages declared in a compiled semantics package are auto-loaded from sibling language
 directories next to `--classification` (the compiled `*.smls.json` semantics package).

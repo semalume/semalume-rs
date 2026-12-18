@@ -4,6 +4,8 @@ use std::path::PathBuf;
 use semalume::format::{
     apply_edits, format_document, format_on_type, format_range, FormattingModel,
 };
+use semalume::bundle::{Bundle, CollectionManifest, Lockfile};
+use semalume::cache::Cache;
 use semalume::present::{
     render_docx, render_docx_xml, render_editor_tokens, render_latex, render_pdf,
     render_presentation_json, StyleContext,
@@ -32,7 +34,10 @@ fn usage() -> ! {
            validate  --classification C --grammar G [--theme T]\n\
            lsp       --grammar G --classification C [--language L] [--entry E] [--model FILE]\n\
            smp       --grammar G --classification C [--language L] [--entry E] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
-           version"
+           version\n\
+         artifact resolution (instead of explicit --grammar/--classification):\n\
+           --bundle <semalume.bundle.json> --language <id>\n\
+           --cache <cache-dir> --language <id> [--collection <file> [--lockfile <file>]]"
     );
     std::process::exit(64);
 }
@@ -96,13 +101,179 @@ fn load_profile(args: &Args) -> Result<Option<AppearanceProfile>, String> {
 }
 
 fn load_language(args: &Args) -> Result<Lexicon, String> {
-    let grammar_path = PathBuf::from(args.require("grammar"));
-    let classification_path = PathBuf::from(args.require("classification"));
-    let language_id = language_id(args);
+    if args.get("grammar").is_some() || args.get("classification").is_some() {
+        let grammar_path = PathBuf::from(args.require("grammar"));
+        let classification_path = PathBuf::from(args.require("classification"));
+        let language_id = language_id(args);
+        let mut lexicon = Lexicon::new();
+        lexicon
+            .load_language_with_embedded(&language_id, &grammar_path, &classification_path)
+            .map_err(|error| error.to_string())?;
+        return Ok(lexicon);
+    }
+    if args.get("bundle").is_some() {
+        return load_language_from_bundle(args);
+    }
+    if args.get("cache").is_some()
+        || args.get("collection").is_some()
+        || args.get("lockfile").is_some()
+    {
+        return load_language_from_cache(args);
+    }
+    eprintln!("missing --grammar");
+    usage();
+}
+
+fn required_language(args: &Args) -> String {
+    match args.get("language") {
+        Some(value) => value.to_string(),
+        None => {
+            eprintln!("missing --language <id> (required with --bundle/--cache resolution)");
+            usage();
+        }
+    }
+}
+
+fn open_bundle(args: &Args) -> Result<Bundle, String> {
+    let path = PathBuf::from(args.require("bundle"));
+    Bundle::load(&path).map_err(|error| error.to_string())
+}
+
+fn load_lockfile(args: &Args) -> Result<Option<Lockfile>, String> {
+    match args.get("lockfile") {
+        Some(path) => Lockfile::load(std::path::Path::new(path))
+            .map(Some)
+            .map_err(|error| error.to_string()),
+        None => Ok(None),
+    }
+}
+
+fn load_bundle_closure(
+    bundle: &Bundle,
+    lexicon: &mut Lexicon,
+    seeds: &[String],
+) -> Result<(), String> {
+    let mut queue: Vec<String> = seeds.to_vec();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(current) = queue.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        if lexicon.language(&current).is_none() {
+            let resolved = bundle
+                .resolve_language(&current, None)
+                .map_err(|error| error.to_string())?;
+            let (grammar, semantics) = resolved
+                .language_paths()
+                .map_err(|error| error.to_string())?;
+            lexicon
+                .load_language(&current, grammar, semantics)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(loaded) = lexicon.language(&current) {
+            for embed in &loaded.classification.embedded {
+                queue.push(embed.language.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_language_from_bundle(args: &Args) -> Result<Lexicon, String> {
+    let bundle = open_bundle(args)?;
+    let requested = required_language(args);
     let mut lexicon = Lexicon::new();
-    lexicon
-        .load_language_with_embedded(&language_id, &grammar_path, &classification_path)
-        .map_err(|error| error.to_string())?;
+    if let Some(collection_path) = args.get("collection") {
+        let collection = CollectionManifest::load(std::path::Path::new(collection_path))
+            .map_err(|error| error.to_string())?;
+        let lock = load_lockfile(args)?;
+        let resolved = bundle
+            .resolve_collection(&collection, lock.as_ref())
+            .map_err(|error| error.to_string())?;
+        if !resolved.languages.contains_key(&requested) {
+            return Err(format!(
+                "language `{requested}` is not part of collection `{}` version {}",
+                collection.id, collection.version
+            ));
+        }
+        for (id, paths) in &resolved.languages {
+            lexicon
+                .load_language(id, &paths.grammar, &paths.semantics)
+                .map_err(|error| error.to_string())?;
+        }
+        let seeds: Vec<String> = resolved.languages.keys().cloned().collect();
+        load_bundle_closure(&bundle, &mut lexicon, &seeds)?;
+    } else {
+        load_bundle_closure(&bundle, &mut lexicon, std::slice::from_ref(&requested))?;
+    }
+    Ok(lexicon)
+}
+
+fn open_cache(args: &Args) -> Result<Cache, String> {
+    match args.get("cache") {
+        Some(path) => Cache::open(path).map_err(|error| error.to_string()),
+        None => Cache::discover().map_err(|error| error.to_string()),
+    }
+}
+
+fn load_cache_closure(
+    cache: &Cache,
+    lexicon: &mut Lexicon,
+    seeds: &[String],
+) -> Result<(), String> {
+    let mut queue: Vec<String> = seeds.to_vec();
+    let mut visited = std::collections::HashSet::new();
+    while let Some(current) = queue.pop() {
+        if !visited.insert(current.clone()) {
+            continue;
+        }
+        if lexicon.language(&current).is_none() {
+            let resolved = cache
+                .resolve_language(&current, None)
+                .map_err(|error| error.to_string())?;
+            let (grammar, semantics) = resolved
+                .language_paths()
+                .map_err(|error| error.to_string())?;
+            lexicon
+                .load_language(&current, grammar, semantics)
+                .map_err(|error| error.to_string())?;
+        }
+        if let Some(loaded) = lexicon.language(&current) {
+            for embed in &loaded.classification.embedded {
+                queue.push(embed.language.clone());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn load_language_from_cache(args: &Args) -> Result<Lexicon, String> {
+    let cache = open_cache(args)?;
+    let requested = required_language(args);
+    let mut lexicon = Lexicon::new();
+    if let Some(collection_path) = args.get("collection") {
+        let collection = CollectionManifest::load(std::path::Path::new(collection_path))
+            .map_err(|error| error.to_string())?;
+        let lock = load_lockfile(args)?;
+        let resolved = cache
+            .resolve_collection(&collection, lock.as_ref())
+            .map_err(|error| error.to_string())?;
+        if !resolved.languages.contains_key(&requested) {
+            return Err(format!(
+                "language `{requested}` is not part of collection `{}` version {}",
+                collection.id, collection.version
+            ));
+        }
+        for (id, paths) in &resolved.languages {
+            lexicon
+                .load_language(id, &paths.grammar, &paths.semantics)
+                .map_err(|error| error.to_string())?;
+        }
+        let seeds: Vec<String> = resolved.languages.keys().cloned().collect();
+        load_cache_closure(&cache, &mut lexicon, &seeds)?;
+    } else {
+        load_cache_closure(&cache, &mut lexicon, std::slice::from_ref(&requested))?;
+    }
     Ok(lexicon)
 }
 
@@ -112,11 +283,61 @@ fn read_input(args: &Args) -> Result<String, String> {
 }
 
 fn load_theme(args: &Args) -> Result<ThemeArtifact, String> {
-    ThemeArtifact::load(&PathBuf::from(args.require("theme"))).map_err(|error| error.to_string())
+    let requested = args.require("theme");
+    let path = PathBuf::from(requested);
+    if path.is_file() {
+        return ThemeArtifact::load(&path).map_err(|error| error.to_string());
+    }
+    if args.get("bundle").is_some() {
+        let bundle = open_bundle(args)?;
+        let resolved = bundle
+            .resolve_theme(requested, None)
+            .map_err(|error| error.to_string())?;
+        let theme_path = resolved.theme_path().ok_or_else(|| {
+            format!("theme `{requested}` has no theme file in the bundle")
+        })?;
+        return ThemeArtifact::load(theme_path).map_err(|error| error.to_string());
+    }
+    if args.get("cache").is_some() {
+        let cache = open_cache(args)?;
+        let resolved = cache
+            .resolve_theme(requested, None)
+            .map_err(|error| error.to_string())?;
+        let theme_path = resolved
+            .theme
+            .as_deref()
+            .ok_or_else(|| format!("theme `{requested}` has no theme file in the cache"))?;
+        return ThemeArtifact::load(theme_path).map_err(|error| error.to_string());
+    }
+    ThemeArtifact::load(&path).map_err(|error| error.to_string())
 }
 
 fn load_vocabulary(args: &Args) -> Result<Vocabulary, String> {
-    Vocabulary::load(&PathBuf::from(args.require("vocabulary"))).map_err(|error| error.to_string())
+    if let Some(path) = args.get("vocabulary") {
+        let vocabulary =
+            Vocabulary::load(&PathBuf::from(path)).map_err(|error| error.to_string())?;
+        if args.get("bundle").is_some() {
+            let bundle = open_bundle(args)?;
+            bundle
+                .check_vocabulary_version(&vocabulary.version)
+                .map_err(|error| error.to_string())?;
+        }
+        return Ok(vocabulary);
+    }
+    if args.get("bundle").is_some() {
+        let bundle = open_bundle(args)?;
+        let path = bundle
+            .vocabulary_path()
+            .ok_or_else(|| "bundle has no vocabulary".to_string())?;
+        return Vocabulary::load(path).map_err(|error| error.to_string());
+    }
+    if args.get("cache").is_some() {
+        let cache = open_cache(args)?;
+        let path = cache.vocabulary_path().map_err(|error| error.to_string())?;
+        return Vocabulary::load(&path).map_err(|error| error.to_string());
+    }
+    Vocabulary::load(&PathBuf::from(args.require("vocabulary")))
+        .map_err(|error| error.to_string())
 }
 
 fn load_format_model(args: &Args, language: &str) -> Result<FormattingModel, String> {
