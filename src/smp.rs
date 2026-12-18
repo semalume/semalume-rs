@@ -20,7 +20,6 @@ use crate::incremental::{diff_span, IncrementalEngine, TextChange};
 use crate::position::{LineIndex, PositionEncoding};
 use crate::present::StyleContext;
 use crate::semtokens;
-use crate::tokenize::TokenStream;
 use crate::vocabulary::Vocabulary;
 use crate::ThemeArtifact;
 
@@ -131,15 +130,21 @@ impl SmpServer {
         let Some(document) = self.engine.document(uri) else {
             return;
         };
+        let version = document.version;
+        let text_hash = document.text_hash.clone();
+        let revision = document.revision;
+        let tokens = document.stream.tokens.len();
+        let mode = document.last_update.clone();
+        let diagnostics = self.engine.diagnostics(uri).len();
         self.seq += 1;
         let data = json!({
             "uri": uri,
-            "version": document.version,
-            "textHash": document.text_hash,
-            "revision": document.revision,
-            "tokens": document.stream.tokens.len(),
-            "diagnostics": document.stream.diagnostics.len(),
-            "mode": document.last_update,
+            "version": version,
+            "textHash": text_hash,
+            "revision": revision,
+            "tokens": tokens,
+            "diagnostics": diagnostics,
+            "mode": mode,
         });
         for subscription in wanted {
             self.pending_events.push(json!({
@@ -166,18 +171,11 @@ impl SmpServer {
         })
     }
 
-    fn markdown_diagnostics(&self, stream: &TokenStream) -> Vec<Value> {
-        stream
-            .diagnostics
+    fn diagnostics_for(&mut self, uri: &str) -> Vec<Value> {
+        self.engine
+            .diagnostics(uri)
             .iter()
-            .map(|diagnostic| json!({
-                "code": diagnostic.code,
-                "severity": diagnostic.severity,
-                "message": diagnostic.message,
-                "offset": diagnostic.offset,
-                "line": diagnostic.line,
-                "column": diagnostic.column,
-            }))
+            .map(|diagnostic| diagnostic.to_value())
             .collect()
     }
 
@@ -196,6 +194,7 @@ impl SmpServer {
                     "tokens": true,
                     "semanticTokens": ["full", "range", "delta"],
                     "diagnostics": true,
+                    "semanticLint": self.engine.lexicon().semantic_lint(&self.language).is_some(),
                     "hover": true,
                     "symbols": true,
                     "formatting": ["full", "range", "on-type"],
@@ -237,11 +236,21 @@ impl SmpServer {
                             "defaults": classification.defaults,
                         })
                     });
+                let semantic_lint = self
+                    .engine
+                    .lexicon()
+                    .semantic_lint(&self.language)
+                    .map(|lint| json!({
+                        "language": lint.language,
+                        "rules": lint.rules.len(),
+                        "checksum": lint.checksum,
+                    }));
                 Ok(json!({
                     "kind": "semalume.model-graph",
                     "schema_version": "1.0.0",
                     "language": self.language,
                     "artifact": artifact,
+                    "semanticLint": semantic_lint,
                     "theme": self.theme.as_ref().map(|theme| json!({
                         "id": theme.id, "version": theme.version, "checksum": theme.checksum
                     })),
@@ -276,6 +285,7 @@ impl SmpServer {
                     .map_err(|error| (-32000, error.to_string()))?;
                 self.record_history(uri, version, text);
                 self.record_events(params);
+                let diagnostics = self.diagnostics_for(uri);
                 Ok(json!({
                     "uri": uri,
                     "version": snapshot.version,
@@ -283,7 +293,7 @@ impl SmpServer {
                     "revision": snapshot.revision,
                     "mode": snapshot.last_update,
                     "tokens": snapshot.stream.tokens.len(),
-                    "diagnostics": self.markdown_diagnostics(&snapshot.stream),
+                    "diagnostics": diagnostics,
                 }))
             }
             "smp/change" => {
@@ -311,6 +321,7 @@ impl SmpServer {
                     semtokens::encode_full(&snapshot.stream.tokens, &snapshot.text, encoding);
                 let edits = semtokens::delta(&before_semantic, &after_semantic);
                 self.record_events(params);
+                let diagnostics = self.diagnostics_for(uri);
                 Ok(json!({
                     "uri": uri,
                     "version": snapshot.version,
@@ -318,7 +329,7 @@ impl SmpServer {
                     "revision": snapshot.revision,
                     "mode": snapshot.last_update,
                     "tokens": snapshot.stream.tokens.len(),
-                    "diagnostics": self.markdown_diagnostics(&snapshot.stream),
+                    "diagnostics": diagnostics,
                     "semanticTokens": {
                         "encoding": encoding.name(),
                         "resultId": semtokens::result_id(&snapshot.text_hash, encoding),
@@ -335,13 +346,14 @@ impl SmpServer {
             "smp/tokens" => {
                 let document = self.document(params)?;
                 let encoding = Self::encoding(params)?;
+                let diagnostics = self.diagnostics_for(&document.uri);
                 let mut result = json!({
                     "uri": document.uri,
                     "textHash": document.text_hash,
                     "tokens": document.stream.tokens.iter()
                         .map(|token| Self::token_value(token, &document.text))
                         .collect::<Vec<_>>(),
-                    "diagnostics": self.markdown_diagnostics(&document.stream),
+                    "diagnostics": diagnostics,
                 });
                 if let Some(range) = params.get("range") {
                     let start = range.get("start").and_then(Value::as_u64).unwrap_or(0) as usize;
@@ -499,7 +511,8 @@ impl SmpServer {
             }
             "smp/diagnostics" => {
                 let document = self.document(params)?;
-                Ok(json!({"uri": document.uri, "diagnostics": self.markdown_diagnostics(&document.stream)}))
+                let diagnostics = self.diagnostics_for(&document.uri);
+                Ok(json!({"uri": document.uri, "diagnostics": diagnostics}))
             }
             "smp/hover" => {
                 let document = self.document(params)?;

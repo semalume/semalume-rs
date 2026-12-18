@@ -9,6 +9,7 @@ use crate::artifact::{
 };
 use crate::canonical;
 use crate::error::{Result, SemalumeError};
+use crate::semantic_lint::SemanticLintArtifact;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
@@ -21,14 +22,21 @@ pub struct Token {
     pub language: Option<String>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Diagnostic {
     pub code: String,
     pub severity: String,
     pub message: String,
     pub offset: Option<usize>,
+    /// Exclusive end byte offset (present for semantic-lint diagnostics).
+    pub end_offset: Option<usize>,
+    /// Stable rule identifier (present for declarative semantic-lint
+    /// diagnostics; equals the profile rule code).
+    pub rule: Option<String>,
     pub line: Option<usize>,
     pub column: Option<usize>,
+    pub end_line: Option<usize>,
+    pub end_column: Option<usize>,
 }
 
 impl Diagnostic {
@@ -37,14 +45,28 @@ impl Diagnostic {
         map.insert("code".to_string(), Value::String(self.code.clone()));
         map.insert("severity".to_string(), Value::String(self.severity.clone()));
         map.insert("message".to_string(), Value::String(self.message.clone()));
+        if let Some(rule) = &self.rule {
+            map.insert("rule".to_string(), Value::String(rule.clone()));
+        }
         if let Some(offset) = self.offset {
             map.insert("offset".to_string(), Value::from(offset as u64));
+            map.insert("start".to_string(), Value::from(offset as u64));
+        }
+        if let Some(end) = self.end_offset {
+            map.insert("endOffset".to_string(), Value::from(end as u64));
+            map.insert("end".to_string(), Value::from(end as u64));
         }
         if let Some(line) = self.line {
             map.insert("line".to_string(), Value::from(line as u64));
         }
         if let Some(column) = self.column {
             map.insert("column".to_string(), Value::from(column as u64));
+        }
+        if let Some(line) = self.end_line {
+            map.insert("endLine".to_string(), Value::from(line as u64));
+        }
+        if let Some(column) = self.end_column {
+            map.insert("endColumn".to_string(), Value::from(column as u64));
         }
         Value::Object(map)
     }
@@ -109,6 +131,7 @@ pub struct LoadedLanguage {
     pub id: String,
     pub classification: ClassificationArtifact,
     pub grammar: LoadedGrammar,
+    pub semantic_lint: Option<SemanticLintArtifact>,
 }
 
 #[derive(Default)]
@@ -141,6 +164,7 @@ impl Lexicon {
                 id: language_id.to_string(),
                 classification,
                 grammar,
+                semantic_lint: None,
             },
         );
         Ok(())
@@ -233,9 +257,56 @@ impl Lexicon {
                 id: language_id.to_string(),
                 classification,
                 grammar,
+                semantic_lint: None,
             },
         );
         Ok(())
+    }
+
+    /// Attaches a declarative semantic-lint profile (`*.smll.json`) to an
+    /// already-loaded language. Rules are evaluated from the artifact data
+    /// only; the profile language must match the loaded language id.
+    pub fn load_semantic_lint(
+        &mut self,
+        language_id: &str,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        let artifact = SemanticLintArtifact::load(path)?;
+        self.attach_semantic_lint(language_id, artifact)
+    }
+
+    pub fn load_semantic_lint_from_json(&mut self, language_id: &str, json: &str) -> Result<()> {
+        let artifact = SemanticLintArtifact::from_json(json)?;
+        self.attach_semantic_lint(language_id, artifact)
+    }
+
+    pub fn attach_semantic_lint(
+        &mut self,
+        language_id: &str,
+        artifact: SemanticLintArtifact,
+    ) -> Result<()> {
+        if artifact.language != language_id {
+            return Err(SemalumeError::InvalidLint {
+                detail: format!(
+                    "semantic-lint profile language {} does not match {}",
+                    artifact.language, language_id
+                ),
+            });
+        }
+        let language = self
+            .languages
+            .get_mut(language_id)
+            .ok_or_else(|| SemalumeError::UnknownLanguage {
+                language: language_id.to_string(),
+            })?;
+        language.semantic_lint = Some(artifact);
+        Ok(())
+    }
+
+    pub fn semantic_lint(&self, language_id: &str) -> Option<&SemanticLintArtifact> {
+        self.languages
+            .get(language_id)
+            .and_then(|language| language.semantic_lint.as_ref())
     }
 
     pub fn language(&self, language_id: &str) -> Option<&LoadedLanguage> {
@@ -371,8 +442,7 @@ impl Lexicon {
                                     severity: "warning".to_string(),
                                     message,
                                     offset: offset.map(|value| value + base_offset),
-                                    line: None,
-                                    column: None,
+                                    ..Diagnostic::default()
                                 });
                             }
                             false
@@ -384,8 +454,7 @@ impl Lexicon {
                             severity: "error".to_string(),
                             message: error.to_string(),
                             offset: None,
-                            line: None,
-                            column: None,
+                            ..Diagnostic::default()
                         });
                         false
                     }
@@ -474,8 +543,7 @@ impl Lexicon {
                     embed.language
                 ),
                 offset: Some(token.offset),
-                line: None,
-                column: None,
+                ..Diagnostic::default()
             });
             return None;
         }
@@ -485,8 +553,7 @@ impl Lexicon {
                 severity: "warning".to_string(),
                 message: format!("embedded language {} is not loaded", embed.language),
                 offset: Some(token.offset),
-                line: None,
-                column: None,
+                ..Diagnostic::default()
             });
             return None;
         }
@@ -521,8 +588,7 @@ impl Lexicon {
                     severity: "warning".to_string(),
                     message: error.to_string(),
                     offset: Some(token.offset),
-                    line: None,
-                    column: None,
+                    ..Diagnostic::default()
                 });
                 None
             }
@@ -707,8 +773,7 @@ fn resolve_overlaps(
                 severity: "warning".to_string(),
                 message: "parser produced a span outside the input".to_string(),
                 offset: Some(leaf.offset + base_offset),
-                line: None,
-                column: None,
+                ..Diagnostic::default()
             });
             continue;
         }
@@ -762,8 +827,7 @@ fn resolve_and_order(
                 severity: "warning".to_string(),
                 message: "overlapping token dropped".to_string(),
                 offset: Some(token.offset),
-                line: None,
-                column: None,
+                ..Diagnostic::default()
             });
             continue;
         }

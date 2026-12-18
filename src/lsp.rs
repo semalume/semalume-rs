@@ -71,28 +71,50 @@ impl LspState {
         self.engine.document(uri).map(|document| document.text.clone())
     }
 
-    fn diagnostics(&self, uri: &str) -> Vec<Value> {
-        let Some(document) = self.engine.document(uri) else {
+    fn diagnostics(&mut self, uri: &str) -> Vec<Value> {
+        let Some(text) = self
+            .engine
+            .document(uri)
+            .map(|document| document.text.clone())
+        else {
             return Vec::new();
         };
-        let index = LineIndex::new(&document.text);
-        document
-            .stream
-            .diagnostics
+        let diagnostics = self.engine.diagnostics(uri);
+        let index = LineIndex::new(&text);
+        let encoding = self.encoding;
+        diagnostics
             .iter()
             .map(|diagnostic| {
-                let offset = diagnostic.offset.unwrap_or(0).min(document.text.len());
-                let position = index.position_of(&document.text, offset, self.encoding);
+                let start = diagnostic.offset.unwrap_or(0).min(text.len());
+                let end = diagnostic
+                    .end_offset
+                    .unwrap_or(start)
+                    .min(text.len())
+                    .max(start);
+                let start_pos = index.position_of(&text, start, encoding);
+                let end_pos = index.position_of(&text, end, encoding);
+                let severity = match diagnostic.severity.as_str() {
+                    "error" => 1,
+                    "info" => 3,
+                    _ => 2,
+                };
+                let mut data = serde_json::Map::new();
+                data.insert("offset".to_string(), json!(start));
+                data.insert("end".to_string(), json!(end));
+                if let Some(rule) = &diagnostic.rule {
+                    data.insert("rule".to_string(), json!(rule));
+                }
                 json!({
                     "range": {
-                        "start": {"line": position.line, "character": position.character},
-                        "end": {"line": position.line, "character": position.character},
+                        "start": {"line": start_pos.line, "character": start_pos.character},
+                        "end": {"line": end_pos.line, "character": end_pos.character},
                     },
-                    "severity": if diagnostic.severity == "error" { 1 } else { 2 },
+                    "severity": severity,
                     "code": diagnostic.code,
+                    "rule": diagnostic.rule,
                     "source": "semalume",
                     "message": diagnostic.message,
-                    "data": {"offset": offset},
+                    "data": Value::Object(data),
                 })
             })
             .collect()
@@ -1100,7 +1122,7 @@ impl LspState {
         hints
     }
 
-    fn code_actions(&self, params: &Value) -> Vec<Value> {
+    fn code_actions(&mut self, params: &Value) -> Vec<Value> {
         let uri = params
             .pointer("/textDocument/uri")
             .and_then(Value::as_str)
@@ -1120,7 +1142,8 @@ impl LspState {
         // command instead.
         if let Some(range) = params.get("range") {
             let _ = range;
-            if let Some(document) = self.engine.document(uri) {
+            let document_uri = self.engine.document(uri).map(|document| document.uri.clone());
+            if let Some(document_uri) = document_uri {
                 let diagnostics = self.diagnostics(uri);
                 for diagnostic in diagnostics {
                     if diagnostic.get("severity").and_then(Value::as_u64) == Some(1) {
@@ -1131,7 +1154,7 @@ impl LspState {
                             "command": {
                                 "title": "Inspect diagnostic",
                                 "command": "semalume.showDiagnostic",
-                                "arguments": [document.uri, diagnostic.get("code")],
+                                "arguments": [document_uri, diagnostic.get("code")],
                             },
                         }));
                     }
