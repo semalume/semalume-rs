@@ -37,6 +37,12 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
 - `present` — medium-neutral `semalume.presentation` expression + HTML/CSS, ANSI, LaTeX, PDF
   (deterministic PDF 1.4, Courier family, decorations, pagination), DOCX (OOXML WordprocessingML
   and stored-ZIP `.docx`), editor semantic-token descriptor.
+- `semantic_index` — workspace semantic index over `uri -> (language, text)` documents
+  tokenized with the shared `Lexicon`: definition symbols from token roles/modifiers
+  (`entity.name.*`, declaration/definition modifiers, `keyword.declaration` paired with the
+  following identifier), identifier occurrences grouped by normalized name (quotes stripped),
+  document-local-first `definition`/`references`, workspace `rename` edits (ranges cover the
+  identifier inside quoted labels), and a SCIP-style JSON export.
 - `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
   semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
   highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,
@@ -45,7 +51,8 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
 - `mcp` — Model Context Protocol stdio NDJSON server: `initialize`, `ping`, `tools/list`, and
   `tools/call` for `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, and `hover`.
 - `smp` — Semalume Model Protocol: native stdio NDJSON JSON-RPC surface (model graph queries,
-  documents, CST queries, semantic tokens, diagnostics, hover/symbols, format, diff, subscribe
+  documents, CST queries, semantic tokens, diagnostics, hover/symbols, workspace semantic-index
+  queries `smp/workspaceSymbols`/`smp/definition`/`smp/references`, format, diff, subscribe
   push streams, transactional batch, cancellation, invalidation).
 
 ## CLI (`semalume-rs`)
@@ -61,6 +68,7 @@ latex | pdf | docx ... [--profile P]
 editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]
 format    --grammar G --classification C --input FILE [--model FILE] [--range A:B] [--on-type CH --offset N]
 incremental --grammar G --classification C --input FILE --edits FILE
+index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE]
 lint      --grammar G --classification C --lint L [--entry E] --input FILE
 lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]
 mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]
@@ -95,6 +103,44 @@ language/theme/formatting sources into
 provenance pins (grammar/semantics checksums and source hashes, vocabulary
 version, engine identity), plus a canonical-JSON `id` digest. The
 `semalume-rs semantic-stream` CLI prints the canonical JSON serialization.
+
+## Semantic index and SCIP-style export
+
+`SemanticIndex` indexes `uri -> (language, text)` documents with the shared
+`Lexicon` (`rebuild`, `document_symbols`, `workspace_symbols`, `definition`,
+`references`, `rename`, `export_scip`). Definitions come from declaration-like
+token roles/modifiers and from `keyword.declaration` (or declaration keyword)
+tokens paired with the following identifier; occurrences are identifier-like
+tokens grouped by normalized name. Lookups are scope-insensitive with
+document-local definitions/references preferred first. Ranges are 0-based
+line/character under UTF-16; quoted labels (e.g. JSON keys) are normalized by
+stripping quotes and their ranges cover the identifier itself so renames keep
+the quotes.
+
+`export_scip()` and `semalume-rs index` emit our SCIP-inspired JSON schema:
+
+```
+{
+  "kind": "semalume.scip",
+  "schema_version": "1.0.0",
+  "metadata": { "tool", "version", "position_encoding", "languages", "documents", "symbols" },
+  "documents": [
+    { "uri", "language",
+      "occurrences": [
+        { "symbol": "semalume:<normalized-name>", "range", "role": "definition" | "reference",
+          "enclosing_range", "syntax_kind": "<token role>" }
+      ] }
+  ],
+  "symbols": [
+    { "symbol", "name", "kind", "language", "definitions": [{"uri", "range"}], "references" }
+  ]
+}
+```
+
+`enclosing_range` is the smallest definition range enclosing the occurrence,
+else the definition's own range, else the whole document range for free
+references. Symbol IDs are name-based; the symbol table aggregates definitions
+and reference counts per normalized name.
 
 ## Tests and receipts
 

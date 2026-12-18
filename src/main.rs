@@ -31,6 +31,7 @@ fn usage() -> ! {
            editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]\n\
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
+           index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE]\n\
            validate  --classification C --grammar G [--theme T] [--lint L]\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
@@ -46,23 +47,37 @@ fn usage() -> ! {
 
 struct Args {
     values: std::collections::HashMap<String, String>,
+    lists: std::collections::HashMap<String, Vec<String>>,
 }
 
 impl Args {
     fn parse(rest: Vec<String>) -> Self {
         let mut values = std::collections::HashMap::new();
+        let mut lists: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
         let mut iter = rest.into_iter();
         while let Some(key) = iter.next() {
             if let Some(name) = key.strip_prefix("--") {
                 let value = iter.next().unwrap_or_default();
+                lists
+                    .entry(name.to_string())
+                    .or_default()
+                    .push(value.clone());
                 values.insert(name.to_string(), value);
             }
         }
-        Self { values }
+        Self { values, lists }
     }
 
     fn get(&self, name: &str) -> Option<&str> {
         self.values.get(name).map(String::as_str)
+    }
+
+    fn all(&self, name: &str) -> Vec<&str> {
+        self.lists
+            .get(name)
+            .map(|values| values.iter().map(String::as_str).collect())
+            .unwrap_or_default()
     }
 
     fn require(&self, name: &str) -> &str {
@@ -387,6 +402,7 @@ fn main() {
         "editor-tokens" => cmd_editor_tokens(&args),
         "format" => cmd_format(&args),
         "incremental" => cmd_incremental(&args),
+        "index" => cmd_index(&args),
         "validate" => cmd_validate(&args),
         "lint" => cmd_lint(&args),
         "lsp" => cmd_lsp(&args),
@@ -656,6 +672,71 @@ fn cmd_incremental(args: &Args) -> Result<(), String> {
     });
     println!("{}", serde_json::to_string_pretty(&receipt).map_err(|error| error.to_string())?);
     Ok(())
+}
+
+fn collect_dir_files(dir: &std::path::Path, out: &mut Vec<PathBuf>) -> Result<(), String> {
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(dir)
+        .map_err(|error| format!("cannot read directory {}: {error}", dir.display()))?
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            collect_dir_files(&path, out)?;
+        } else if path.is_file() {
+            out.push(path);
+        }
+    }
+    Ok(())
+}
+
+fn cmd_index(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let mut docs: std::collections::BTreeMap<String, (String, String)> =
+        std::collections::BTreeMap::new();
+    for spec in args.all("file") {
+        let (uri, path) = match spec.split_once('=') {
+            Some((uri, path)) => (uri.to_string(), path.to_string()),
+            None => (format!("file://{spec}"), spec.to_string()),
+        };
+        let text =
+            std::fs::read_to_string(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        docs.insert(uri, (language.clone(), text));
+    }
+    for path in args.all("input") {
+        let text =
+            std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        let uri = format!("file://{path}");
+        docs.insert(uri, (language.clone(), text));
+    }
+    for directory in args.all("dir") {
+        let mut files = Vec::new();
+        collect_dir_files(std::path::Path::new(directory), &mut files)?;
+        for path in files {
+            let text = std::fs::read_to_string(&path)
+                .map_err(|error| format!("cannot read {}: {error}", path.display()))?;
+            let uri = format!("file://{}", path.display());
+            docs.insert(uri, (language.clone(), text));
+        }
+    }
+    if docs.is_empty() {
+        return Err("missing --file URI=FILE, --input FILE, or --dir DIR".to_string());
+    }
+    let mut index = semalume::SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).map_err(|error| error.to_string())?;
+    let value = index.export_scip();
+    let rendered = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
+    match args.get("output") {
+        Some(path) => {
+            std::fs::write(path, format!("{rendered}\n")).map_err(|error| error.to_string())
+        }
+        None => {
+            println!("{rendered}");
+            Ok(())
+        }
+    }
 }
 
 fn cmd_lsp(args: &Args) -> Result<(), String> {
