@@ -228,6 +228,98 @@ pub struct Constructs {
     pub no_space_after: Vec<String>,
     #[serde(default)]
     pub on_type_triggers: Vec<String>,
+    /// Block-document constructs (SML4 block extension, e.g. Markdown/AsciiDoc).
+    #[serde(default)]
+    pub blocks: BlockConstructs,
+}
+
+// ---------------------------------------------------------------------------
+// SML4 block constructs: block-document formatting vocabulary
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct HeadingBlock {
+    pub marker: String,
+    #[serde(default = "default_heading_max")]
+    pub max_level: usize,
+    #[serde(default = "default_true")]
+    pub space_after: bool,
+    #[serde(default = "default_true")]
+    pub trim_indent: bool,
+}
+
+fn default_heading_max() -> usize {
+    6
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct FenceBlock {
+    pub marker: String,
+    #[serde(default = "default_fence_min")]
+    pub min_length: usize,
+    /// Whether an opening fence line may carry trailing info text (```lang).
+    #[serde(default)]
+    pub allow_info: bool,
+}
+
+fn default_fence_min() -> usize {
+    3
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct ListBlock {
+    #[serde(default)]
+    pub bullets: Vec<String>,
+    #[serde(default)]
+    pub ordered: Vec<String>,
+    /// Repeated markers (AsciiDoc `*`, `**`, `.`, `..`) instead of digits.
+    #[serde(default)]
+    pub repeat: bool,
+    #[serde(default = "default_indent_mode")]
+    pub indent: String,
+}
+
+fn default_indent_mode() -> String {
+    "content".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct TableBlock {
+    pub delimiter: String,
+    #[serde(default)]
+    pub align_columns: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
+pub struct CalloutBlock {
+    pub open: String,
+    pub close: String,
+    #[serde(default)]
+    pub align_columns: bool,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, Default)]
+pub struct BlockConstructs {
+    #[serde(default)]
+    pub headings: Vec<HeadingBlock>,
+    #[serde(default)]
+    pub fences: Vec<FenceBlock>,
+    #[serde(default)]
+    pub lists: Vec<ListBlock>,
+    #[serde(default)]
+    pub tables: Vec<TableBlock>,
+    #[serde(default)]
+    pub callouts: Vec<CalloutBlock>,
+}
+
+impl BlockConstructs {
+    pub fn is_empty(&self) -> bool {
+        self.headings.is_empty()
+            && self.fences.is_empty()
+            && self.lists.is_empty()
+            && self.tables.is_empty()
+            && self.callouts.is_empty()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -280,6 +372,7 @@ impl FormattingModel {
                     "\n".into(),
                     ";".into(),
                 ],
+                blocks: BlockConstructs::default(),
             },
         }
     }
@@ -542,6 +635,609 @@ fn finish(mut text: String, input: &str, options: &FormattingOptions) -> String 
     text
 }
 
+// ---------------------------------------------------------------------------
+// Block-document formatting (SML4 block constructs)
+// ---------------------------------------------------------------------------
+
+/// Malformed-input gate for block formatting: hard invalid tokens and
+/// recovered regions are never rewritten. `unparsed` regions are tolerated
+/// because the block grammars leave block markers unparsed.
+fn has_block_recovery(stream: &TokenStream) -> bool {
+    stream.tokens.iter().any(|token| {
+        token.role == "invalid"
+            || token.modifiers.iter().any(|modifier| modifier == "recovered")
+    })
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BlockLineKind {
+    Normal,
+    FenceOpen,
+    FenceClose,
+    FenceBody,
+}
+
+fn fence_marker_char(spec: &FenceBlock) -> Option<char> {
+    spec.marker.chars().next()
+}
+
+fn fence_open_match(blocks: &BlockConstructs, line: &str) -> Option<(usize, usize)> {
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return None;
+    }
+    for (index, spec) in blocks.fences.iter().enumerate() {
+        let Some(ch) = fence_marker_char(spec) else { continue };
+        let run = trimmed.chars().take_while(|c| *c == ch).count();
+        if run < spec.min_length.max(1) {
+            continue;
+        }
+        let rest: String = trimmed.chars().skip(run).collect();
+        if !rest.trim().is_empty() && !spec.allow_info {
+            continue;
+        }
+        return Some((index, run));
+    }
+    None
+}
+
+fn fence_close_match(blocks: &BlockConstructs, line: &str, index: usize, open_run: usize) -> bool {
+    let Some(spec) = blocks.fences.get(index) else { return false };
+    let Some(ch) = fence_marker_char(spec) else { return false };
+    let trimmed = line.trim_start_matches(' ');
+    if line.len() - trimmed.len() > 3 {
+        return false;
+    }
+    let run = trimmed.chars().take_while(|c| *c == ch).count();
+    if run < open_run {
+        return false;
+    }
+    trimmed.chars().skip(run).all(|c| c == ' ' || c == '\t')
+}
+
+fn classify_block_lines(blocks: &BlockConstructs, lines: &[String]) -> Vec<BlockLineKind> {
+    let mut kinds = vec![BlockLineKind::Normal; lines.len()];
+    let mut open: Option<(usize, usize)> = None;
+    for (i, line) in lines.iter().enumerate() {
+        if let Some((fi, run)) = open {
+            if fence_close_match(blocks, line, fi, run) {
+                kinds[i] = BlockLineKind::FenceClose;
+                open = None;
+            } else {
+                kinds[i] = BlockLineKind::FenceBody;
+            }
+        } else if let Some((fi, run)) = fence_open_match(blocks, line) {
+            kinds[i] = BlockLineKind::FenceOpen;
+            open = Some((fi, run));
+        }
+    }
+    kinds
+}
+
+fn render_heading_line(blocks: &BlockConstructs, line: &str) -> Option<String> {
+    for spec in &blocks.headings {
+        if spec.marker.chars().count() != 1 {
+            continue;
+        }
+        let Some(ch) = spec.marker.chars().next() else { continue };
+        let trimmed = if spec.trim_indent {
+            line.trim_start_matches(' ')
+        } else {
+            line
+        };
+        let run = trimmed.chars().take_while(|c| *c == ch).count();
+        if run == 0 || run > spec.max_level {
+            continue;
+        }
+        let marker: String = trimmed.chars().take(run).collect();
+        let rest: String = trimmed.chars().skip(run).collect();
+        let body = rest.trim();
+        let rendered = if body.is_empty() {
+            marker
+        } else if spec.space_after {
+            format!("{marker} {body}")
+        } else {
+            format!("{marker}{rest}")
+        };
+        return Some(rendered);
+    }
+    None
+}
+
+struct ListMatch {
+    indent: usize,
+    marker: String,
+    rest: String,
+}
+
+fn parse_list_item(blocks: &BlockConstructs, line: &str) -> Option<ListMatch> {
+    for spec in &blocks.lists {
+        let indent = line.chars().take_while(|c| *c == ' ' || *c == '\t').count();
+        let rest_line: String = line.chars().skip(indent).collect();
+        for bullet in &spec.bullets {
+            let Some(ch) = bullet.chars().next() else { continue };
+            let run = rest_line.chars().take_while(|c| *c == ch).count();
+            if run == 0 {
+                continue;
+            }
+            if run > 1 && !spec.repeat {
+                continue;
+            }
+            let after: String = rest_line.chars().skip(run).collect();
+            if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+                continue;
+            }
+            let marker: String = rest_line.chars().take(run).collect();
+            return Some(ListMatch {
+                indent,
+                marker,
+                rest: after.trim().to_string(),
+            });
+        }
+        for delim in &spec.ordered {
+            let Some(d) = delim.chars().next() else { continue };
+            if spec.repeat {
+                let run = rest_line.chars().take_while(|c| *c == d).count();
+                if run == 0 {
+                    continue;
+                }
+                let after: String = rest_line.chars().skip(run).collect();
+                if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+                    continue;
+                }
+                let marker: String = rest_line.chars().take(run).collect();
+                return Some(ListMatch {
+                    indent,
+                    marker,
+                    rest: after.trim().to_string(),
+                });
+            } else {
+                let digits = rest_line.chars().take_while(|c| c.is_ascii_digit()).count();
+                if digits == 0 {
+                    continue;
+                }
+                if rest_line.chars().nth(digits) != Some(d) {
+                    continue;
+                }
+                let after: String = rest_line.chars().skip(digits + 1).collect();
+                if !after.is_empty() && !after.starts_with(' ') && !after.starts_with('\t') {
+                    continue;
+                }
+                let marker: String = rest_line.chars().take(digits + 1).collect();
+                return Some(ListMatch {
+                    indent,
+                    marker,
+                    rest: after.trim().to_string(),
+                });
+            }
+        }
+    }
+    None
+}
+
+fn table_char(table: &TableBlock) -> Option<char> {
+    table.delimiter.chars().next()
+}
+
+fn is_table_row(line: &str, table: &TableBlock) -> bool {
+    let Some(d) = table_char(table) else { return false };
+    let trimmed = line.trim();
+    trimmed.starts_with(d) && trimmed.chars().filter(|c| *c == d).count() >= 2
+}
+
+fn split_table_cells(line: &str, d: char) -> Vec<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix(d).unwrap_or(trimmed);
+    let inner = inner.strip_suffix(d).unwrap_or(inner);
+    let mut cells = Vec::new();
+    let mut cur = String::new();
+    let mut chars = inner.chars();
+    while let Some(ch) = chars.next() {
+        if ch == '\\' {
+            cur.push(ch);
+            if let Some(next) = chars.next() {
+                cur.push(next);
+            }
+            continue;
+        }
+        if ch == d {
+            cells.push(cur.trim().to_string());
+            cur.clear();
+            continue;
+        }
+        cur.push(ch);
+    }
+    cells.push(cur.trim().to_string());
+    cells
+}
+
+fn is_separator_cell(cell: &str) -> bool {
+    !cell.is_empty()
+        && cell.chars().all(|c| c == '-' || c == ':')
+        && cell.contains('-')
+}
+
+fn column_alignment(cell: &str) -> char {
+    let left = cell.starts_with(':');
+    let right = cell.ends_with(':');
+    match (left, right) {
+        (true, true) => 'c',
+        (true, _) => 'l',
+        (_, true) => 'r',
+        _ => 'n',
+    }
+}
+
+fn pad_cell(content: &str, width: usize, align: char) -> String {
+    let len = content.chars().count();
+    if len >= width {
+        return content.to_string();
+    }
+    let pad = width - len;
+    match align {
+        'r' => format!("{}{}", " ".repeat(pad), content),
+        'c' => {
+            let left = pad / 2;
+            let right = pad - left;
+            format!("{}{}{}", " ".repeat(left), content, " ".repeat(right))
+        }
+        _ => format!("{}{}", content, " ".repeat(pad)),
+    }
+}
+
+fn format_table(lines: &[String], table: &TableBlock) -> Option<Vec<String>> {
+    if !table.align_columns {
+        return None;
+    }
+    let d = table_char(table)?;
+    let rows: Vec<Vec<String>> = lines.iter().map(|line| split_table_cells(line, d)).collect();
+    let ncols = rows.first()?.len();
+    if ncols == 0 || rows.iter().any(|row| row.len() != ncols) {
+        return None;
+    }
+    let separator: Vec<usize> = rows
+        .iter()
+        .enumerate()
+        .filter(|(_, row)| row.iter().all(|cell| is_separator_cell(cell)))
+        .map(|(index, _)| index)
+        .collect();
+    if separator.is_empty() {
+        return None;
+    }
+    let aligns: Vec<char> = rows[separator[0]]
+        .iter()
+        .map(|cell| column_alignment(cell))
+        .collect();
+    let mut widths = vec![0usize; ncols];
+    for row in &rows {
+        for (col, cell) in row.iter().enumerate() {
+            widths[col] = widths[col].max(cell.chars().count());
+        }
+    }
+    for width in &mut widths {
+        *width = (*width).max(3);
+    }
+    let mut out = Vec::with_capacity(rows.len());
+    for (index, row) in rows.iter().enumerate() {
+        let mut cells = Vec::with_capacity(ncols);
+        if separator.contains(&index) {
+            // Separator cell text (dashes + alignment colons) is preserved
+            // verbatim so non-whitespace characters are never rewritten.
+            for col in 0..ncols {
+                cells.push(pad_cell(&row[col], widths[col], 'n'));
+            }
+        } else {
+            for col in 0..ncols {
+                let align = aligns.get(col).copied().unwrap_or('n');
+                cells.push(pad_cell(&row[col], widths[col], align));
+            }
+        }
+        out.push(format!("| {} |", cells.join(" | ")));
+    }
+    Some(out)
+}
+
+fn parse_callout_line(line: &str, callouts: &[CalloutBlock]) -> Option<(String, String)> {
+    let trimmed_end = line.trim_end();
+    for callout in callouts {
+        if callout.open.is_empty() || callout.close.is_empty() {
+            continue;
+        }
+        let Some(pos) = trimmed_end.rfind(&callout.open) else { continue };
+        let tail = &trimmed_end[pos..];
+        if !tail.ends_with(&callout.close) {
+            continue;
+        }
+        let end_len = tail.len() - callout.close.len();
+        if end_len < callout.open.len() {
+            continue;
+        }
+        let inner = &tail[callout.open.len()..end_len];
+        if inner.is_empty() || !inner.chars().all(|ch| ch.is_ascii_digit()) {
+            continue;
+        }
+        let prefix = trimmed_end[..pos].trim_end().to_string();
+        if prefix.is_empty() {
+            continue;
+        }
+        return Some((prefix, tail.to_string()));
+    }
+    None
+}
+
+fn align_callouts(lines: &mut [String], callouts: &[CalloutBlock]) {
+    let mut i = 0usize;
+    while i < lines.len() {
+        if parse_callout_line(&lines[i], callouts).is_none() {
+            i += 1;
+            continue;
+        }
+        let mut group: Vec<(usize, String, String)> = Vec::new();
+        let mut j = i;
+        while j < lines.len() {
+            match parse_callout_line(&lines[j], callouts) {
+                Some((prefix, marker)) => {
+                    group.push((j, prefix, marker));
+                    j += 1;
+                }
+                None => break,
+            }
+        }
+        if group.len() >= 2 {
+            let max_width = group
+                .iter()
+                .map(|(_, prefix, _)| prefix.chars().count())
+                .max()
+                .unwrap_or(0);
+            for (index, prefix, marker) in group {
+                let padding = max_width - prefix.chars().count();
+                lines[index] = format!("{prefix}{} {marker}", " ".repeat(padding));
+            }
+        }
+        i = j;
+    }
+}
+
+fn format_block_lines(lines: &[String], model: &FormattingModel) -> Vec<String> {
+    let blocks = &model.constructs.blocks;
+    let kinds = classify_block_lines(blocks, lines);
+    let table_spec = blocks.tables.first();
+    let mut out: Vec<String> = Vec::with_capacity(lines.len());
+    let mut verbatim: Vec<bool> = Vec::with_capacity(lines.len());
+    let mut list_ctx: Option<(usize, usize)> = None;
+    let mut i = 0usize;
+    while i < lines.len() {
+        match kinds[i] {
+            BlockLineKind::FenceOpen | BlockLineKind::FenceClose => {
+                out.push(lines[i].trim_end().to_string());
+                verbatim.push(true);
+                list_ctx = None;
+                i += 1;
+            }
+            BlockLineKind::FenceBody => {
+                let mut j = i;
+                while j < lines.len() && kinds[j] == BlockLineKind::FenceBody {
+                    j += 1;
+                }
+                let mut body: Vec<String> = lines[i..j].to_vec();
+                if blocks.callouts.iter().any(|c| c.align_columns) {
+                    align_callouts(&mut body, &blocks.callouts);
+                }
+                for line in body {
+                    out.push(line);
+                    verbatim.push(true);
+                }
+                i = j;
+            }
+            BlockLineKind::Normal => {
+                let line = &lines[i];
+                if line.trim().is_empty() {
+                    out.push(String::new());
+                    verbatim.push(false);
+                    i += 1;
+                    continue;
+                }
+                if let Some(table) = table_spec {
+                    if table.align_columns && is_table_row(line, table) {
+                        let mut j = i;
+                        while j < lines.len()
+                            && kinds[j] == BlockLineKind::Normal
+                            && is_table_row(&lines[j], table)
+                        {
+                            j += 1;
+                        }
+                        if j - i >= 2 {
+                            if let Some(formatted) = format_table(&lines[i..j], table) {
+                                let count = formatted.len();
+                                out.extend(formatted);
+                                verbatim.extend(std::iter::repeat(false).take(count));
+                                i = j;
+                                list_ctx = None;
+                                continue;
+                            }
+                        }
+                    }
+                }
+                if let Some(rendered) = render_heading_line(blocks, line) {
+                    out.push(rendered);
+                    verbatim.push(false);
+                    list_ctx = None;
+                    i += 1;
+                    continue;
+                }
+                if let Some(item) = parse_list_item(blocks, line) {
+                    let marker_len = item.marker.chars().count();
+                    let content_col = item.indent + marker_len + 1;
+                    out.push(format!(
+                        "{}{} {}",
+                        " ".repeat(item.indent),
+                        item.marker,
+                        item.rest
+                    ));
+                    verbatim.push(false);
+                    list_ctx = Some((item.indent, content_col));
+                    i += 1;
+                    continue;
+                }
+                if let Some((base, content_col)) = list_ctx {
+                    let lead = line
+                        .chars()
+                        .take_while(|c| *c == ' ' || *c == '\t')
+                        .count();
+                    if lead > base {
+                        let body = line.trim();
+                        out.push(format!("{}{}", " ".repeat(content_col), body));
+                        verbatim.push(false);
+                        i += 1;
+                        continue;
+                    }
+                    list_ctx = None;
+                }
+                out.push(line.trim_end().to_string());
+                verbatim.push(false);
+                i += 1;
+            }
+        }
+    }
+    let max_blank = model.options.max_blank_lines;
+    let mut collapsed: Vec<String> = Vec::with_capacity(out.len());
+    let mut blank_run = 0usize;
+    for (index, line) in out.into_iter().enumerate() {
+        let is_blank = !verbatim[index] && line.trim().is_empty();
+        if is_blank {
+            blank_run += 1;
+            if blank_run <= max_blank {
+                collapsed.push(String::new());
+            }
+        } else {
+            blank_run = 0;
+            collapsed.push(line);
+        }
+    }
+    collapsed
+}
+
+fn split_block_lines(input: &str) -> Vec<String> {
+    let normalized = input.replace("\r\n", "\n");
+    let body = normalized.strip_suffix('\n').unwrap_or(&normalized);
+    body.split('\n').map(str::to_string).collect()
+}
+
+fn format_block_document(input: &str, model: &FormattingModel) -> String {
+    if input.is_empty() {
+        return String::new();
+    }
+    let lines = split_block_lines(input);
+    let formatted_lines = format_block_lines(&lines, model);
+    let mut text = formatted_lines.join("\n");
+    if model.options.final_newline {
+        if !text.ends_with('\n') {
+            text.push('\n');
+        }
+    } else {
+        while text.ends_with('\n') {
+            text.pop();
+        }
+    }
+    let crlf = match model.options.line_ending.as_str() {
+        "crlf" => true,
+        "auto" => input.contains("\r\n"),
+        _ => false,
+    };
+    if crlf {
+        text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        text.replace("\r\n", "\n")
+    }
+}
+
+fn block_line_spans(input: &str) -> Vec<(usize, usize, usize)> {
+    let mut spans = Vec::new();
+    let bytes = input.as_bytes();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            let content_end = if i > start && bytes[i - 1] == b'\r' { i - 1 } else { i };
+            spans.push((start, content_end, i + 1));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    if start < bytes.len() {
+        spans.push((start, bytes.len(), bytes.len()));
+    }
+    spans
+}
+
+fn format_range_blocks(
+    input: &str,
+    model: &FormattingModel,
+    range_start: usize,
+    range_end: usize,
+) -> Vec<TextEdit> {
+    if input.is_empty() {
+        return Vec::new();
+    }
+    let spans = block_line_spans(input);
+    if spans.is_empty() {
+        return Vec::new();
+    }
+    let lines: Vec<String> = spans
+        .iter()
+        .map(|(start, content_end, _)| input[*start..*content_end].to_string())
+        .collect();
+    let kinds = classify_block_lines(&model.constructs.blocks, &lines);
+    let selected: Vec<usize> = spans
+        .iter()
+        .enumerate()
+        .filter(|(_, (start, _, end))| *start >= range_start && *end <= range_end)
+        .map(|(index, _)| index)
+        .collect();
+    if selected.is_empty() {
+        return Vec::new();
+    }
+    let mut index = 0usize;
+    while index < spans.len() {
+        if kinds[index] == BlockLineKind::Normal {
+            index += 1;
+            continue;
+        }
+        let mut end = index;
+        while end < spans.len() && kinds[end] != BlockLineKind::Normal {
+            end += 1;
+        }
+        let any_selected = (index..end).any(|i| selected.contains(&i));
+        let all_selected = (index..end).all(|i| selected.contains(&i));
+        if any_selected && !all_selected {
+            return Vec::new();
+        }
+        index = end;
+    }
+    let first = *selected.first().unwrap();
+    let last = *selected.last().unwrap();
+    let slice_start = spans[first].0;
+    let slice_end = spans[last].2;
+    let original = &input[slice_start..slice_end];
+    if original.contains('\r') {
+        return Vec::new();
+    }
+    let slice_lines: Vec<String> = lines[first..=last].to_vec();
+    let formatted_lines = format_block_lines(&slice_lines, model);
+    let mut new_text = formatted_lines.join("\n");
+    if spans[last].2 > spans[last].1 {
+        new_text.push('\n');
+    }
+    if new_text == original {
+        return Vec::new();
+    }
+    vec![TextEdit {
+        start: slice_start,
+        end: slice_end,
+        new_text,
+    }]
+}
+
 /// Full-document formatting: returns a single minimal edit, or no edits when
 /// the document is already formatted. Malformed (unbalanced) input yields an
 /// empty edit list (unsafe regions are left untouched).
@@ -550,6 +1246,21 @@ pub fn format_document(
     input: &str,
     model: &FormattingModel,
 ) -> Result<Vec<TextEdit>, String> {
+    if !model.constructs.blocks.is_empty() {
+        if input.is_empty() || has_block_recovery(stream) {
+            return Ok(Vec::new());
+        }
+        let formatted = format_block_document(input, model);
+        if formatted == input {
+            return Ok(Vec::new());
+        }
+        let (start, old_end, new_end) = diff_span(input, &formatted);
+        return Ok(vec![TextEdit {
+            start,
+            end: old_end,
+            new_text: formatted[start.min(new_end)..new_end].to_string(),
+        }]);
+    }
     let tokens = significant(stream, input);
     if tokens.is_empty() || has_recovery(stream) {
         return Ok(Vec::new());
@@ -599,6 +1310,12 @@ pub fn format_range(
     range_start: usize,
     range_end: usize,
 ) -> Result<Vec<TextEdit>, String> {
+    if !model.constructs.blocks.is_empty() {
+        if has_block_recovery(stream) {
+            return Ok(Vec::new());
+        }
+        return Ok(format_range_blocks(input, model, range_start, range_end));
+    }
     if has_recovery(stream) {
         return Ok(Vec::new());
     }

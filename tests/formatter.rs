@@ -148,3 +148,191 @@ fn on_type_formatting_honours_triggers() {
     let none = format_on_type(&stream, input, &model, offset, "x").unwrap();
     assert!(none.is_empty());
 }
+
+// ---------------------------------------------------------------------------
+// SML4 block formatting (markdown / adoc)
+// ---------------------------------------------------------------------------
+
+fn block_model(language: &str) -> FormattingModel {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("build")
+        .join("artifacts")
+        .join("formatting")
+        .join(format!("{language}.smlf.json"));
+    FormattingModel::load(&path).expect("load block formatting model")
+}
+
+fn block_lexicon(language: &str) -> Lexicon {
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("build")
+        .join("artifacts")
+        .join("languages")
+        .join(language);
+    let mut lexicon = Lexicon::new();
+    lexicon
+        .load_language(
+            language,
+            &dir.join(format!("{language}.parg.json")),
+            &dir.join(format!("{language}.smls.json")),
+        )
+        .expect("load language");
+    lexicon
+}
+
+fn non_whitespace_signature(text: &str) -> String {
+    text.chars().filter(|c| !c.is_whitespace()).collect()
+}
+
+#[test]
+fn markdown_block_formatting_normalizes_blocks() {
+    let lexicon = block_lexicon("markdown");
+    let model = block_model("markdown");
+    let input = "#   Title  \n\n\n\n-    one\n    continued\n- two\n\n| a | bb |\n| --- | :---: |\n| 1 | 222 |\n\n```rust\n  x = 1   \n```\n";
+    let stream = lexicon.tokenize("markdown", None, input).unwrap();
+    let edits = format_document(&stream, input, &model).unwrap();
+    assert_eq!(edits.len(), 1, "expected one minimal edit: {edits:?}");
+    let formatted = apply_edits(input, &edits);
+    let expected = "# Title\n\n- one\n  continued\n- two\n\n| a   |  bb   |\n| --- | :---: |\n| 1   |  222  |\n\n```rust\n  x = 1   \n```\n";
+    assert_eq!(formatted, expected);
+    // token/trivia preservation: only whitespace changed
+    assert_eq!(non_whitespace_signature(input), non_whitespace_signature(&formatted));
+    // idempotent
+    let stream2 = lexicon.tokenize("markdown", None, &formatted).unwrap();
+    assert!(format_document(&stream2, &formatted, &model).unwrap().is_empty());
+}
+
+#[test]
+fn markdown_malformed_input_is_left_untouched() {
+    let lexicon = block_lexicon("markdown");
+    let model = block_model("markdown");
+    let input = "#   Title  \n\n`unclosed code\n\n[a](x\n\n**unclosed bold\n";
+    let stream = lexicon.tokenize("markdown", None, input).unwrap();
+    assert!(stream.tokens.iter().any(|token| token.role == "invalid"));
+    let edits = format_document(&stream, input, &model).unwrap();
+    assert!(edits.is_empty(), "malformed markdown was rewritten: {edits:?}");
+}
+
+#[test]
+fn adoc_block_formatting_normalizes_blocks_and_callouts() {
+    let lexicon = block_lexicon("adoc");
+    let model = block_model("adoc");
+    let input = "=   Title  \n\n* item one\n    continuation\n* item two\n\n----\nx = 1 <1>\nlonger = 22 <2>\n----\n";
+    let stream = lexicon.tokenize("adoc", None, input).unwrap();
+    let edits = format_document(&stream, input, &model).unwrap();
+    assert_eq!(edits.len(), 1, "expected one minimal edit: {edits:?}");
+    let formatted = apply_edits(input, &edits);
+    let expected = format!(
+        "= Title\n\n* item one\n  continuation\n* item two\n\n----\nx = 1{} <1>\nlonger = 22 <2>\n----\n",
+        " ".repeat(6)
+    );
+    assert_eq!(formatted, expected);
+    assert_eq!(non_whitespace_signature(input), non_whitespace_signature(&formatted));
+    let stream2 = lexicon.tokenize("adoc", None, &formatted).unwrap();
+    assert!(format_document(&stream2, &formatted, &model).unwrap().is_empty());
+}
+
+#[test]
+fn block_range_formatting_only_rewrites_selected_lines() {
+    let model = block_model("markdown");
+    let lexicon = block_lexicon("markdown");
+    let input = "#   One  \n#   Two  \n";
+    let stream = lexicon.tokenize("markdown", None, input).unwrap();
+    let first_end = input.find('\n').unwrap() + 1;
+    let edits = format_range(&stream, input, &model, 0, first_end).unwrap();
+    assert_eq!(edits.len(), 1);
+    let formatted = apply_edits(input, &edits);
+    assert_eq!(formatted, "# One\n#   Two  \n");
+
+    let adoc_model = block_model("adoc");
+    let adoc_lexicon = block_lexicon("adoc");
+    let adoc_input = "=   A  \n=   B  \n";
+    let adoc_stream = adoc_lexicon.tokenize("adoc", None, adoc_input).unwrap();
+    let second_start = adoc_input.find('\n').unwrap() + 1;
+    let adoc_edits = format_range(
+        &adoc_stream,
+        adoc_input,
+        &adoc_model,
+        second_start,
+        adoc_input.len(),
+    )
+    .unwrap();
+    assert_eq!(adoc_edits.len(), 1);
+    let adoc_formatted = apply_edits(adoc_input, &adoc_edits);
+    assert_eq!(adoc_formatted, "=   A  \n= B\n");
+}
+
+#[test]
+fn block_on_type_formatting_honours_newline_trigger() {
+    let model = block_model("markdown");
+    let lexicon = block_lexicon("markdown");
+    let input = "intro\n#   Title  \n";
+    let stream = lexicon.tokenize("markdown", None, input).unwrap();
+    let offset = input.find('\n').unwrap() + 1 + "#   Title  ".len() + 1;
+    let edits = format_on_type(&stream, input, &model, offset, "\n").unwrap();
+    assert_eq!(edits.len(), 1);
+    let formatted = apply_edits(input, &edits);
+    assert_eq!(formatted, "intro\n# Title\n");
+    assert!(format_on_type(&stream, input, &model, offset, "x").unwrap().is_empty());
+
+    let adoc_model = block_model("adoc");
+    let adoc_lexicon = block_lexicon("adoc");
+    let adoc_input = "intro\n=   Title  \n";
+    let adoc_stream = adoc_lexicon.tokenize("adoc", None, adoc_input).unwrap();
+    let adoc_offset = adoc_input.find('\n').unwrap() + 1 + "=   Title  ".len() + 1;
+    let adoc_edits = format_on_type(&adoc_stream, adoc_input, &adoc_model, adoc_offset, "\n").unwrap();
+    assert_eq!(adoc_edits.len(), 1);
+    assert_eq!(apply_edits(adoc_input, &adoc_edits), "intro\n= Title\n");
+}
+
+#[test]
+fn block_formatting_corpus_fixtures() {
+    let corpus_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("grammars")
+        .join("formatting")
+        .join("corpus");
+    for language in ["markdown", "adoc"] {
+        let fixture_path = corpus_dir.join(format!("{language}.json"));
+        let fixture_text = std::fs::read_to_string(&fixture_path)
+            .unwrap_or_else(|error| panic!("read {}: {error}", fixture_path.display()));
+        let fixture: serde_json::Value = serde_json::from_str(&fixture_text).expect("fixture json");
+        let lexicon = block_lexicon(language);
+        let model = block_model(language);
+        for case in fixture["document_cases"].as_array().expect("document_cases") {
+            let input = case["input"].as_str().unwrap();
+            let expected = case["formatted"].as_str().unwrap();
+            let stream = lexicon.tokenize(language, None, input).unwrap();
+            let edits = format_document(&stream, input, &model).unwrap();
+            let formatted = apply_edits(input, &edits);
+            assert_eq!(formatted, expected, "{language}/{}", case["name"]);
+            if formatted != input {
+                assert_eq!(edits.len(), 1);
+                assert_eq!(non_whitespace_signature(input), non_whitespace_signature(&formatted));
+                let again = lexicon.tokenize(language, None, &formatted).unwrap();
+                assert!(format_document(&again, &formatted, &model).unwrap().is_empty());
+            }
+        }
+        for case in fixture["range_cases"].as_array().expect("range_cases") {
+            let input = case["input"].as_str().unwrap();
+            let expected = case["formatted"].as_str().unwrap();
+            let start = case["start"].as_u64().unwrap() as usize;
+            let end = case["end"].as_u64().unwrap() as usize;
+            let stream = lexicon.tokenize(language, None, input).unwrap();
+            let edits = format_range(&stream, input, &model, start, end).unwrap();
+            let formatted = apply_edits(input, &edits);
+            assert_eq!(formatted, expected, "{language}/range/{}", case["name"]);
+        }
+        for case in fixture["on_type_cases"].as_array().expect("on_type_cases") {
+            let input = case["input"].as_str().unwrap();
+            let expected = case["formatted"].as_str().unwrap();
+            let offset = case["offset"].as_u64().unwrap() as usize;
+            let typed = case["typed"].as_str().unwrap();
+            let stream = lexicon.tokenize(language, None, input).unwrap();
+            let edits = format_on_type(&stream, input, &model, offset, typed).unwrap();
+            let formatted = apply_edits(input, &edits);
+            assert_eq!(formatted, expected, "{language}/on_type/{}", case["name"]);
+        }
+    }
+}
