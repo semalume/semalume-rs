@@ -11,6 +11,7 @@ use serde_json::{json, Value};
 use crate::cst::{self, Cst};
 use crate::error::{Result, SemalumeError};
 use crate::position::{LineIndex, PositionEncoding};
+use crate::semantic_lint::LintDiagnostic;
 use crate::semtokens;
 use crate::tokenize::{Diagnostic, Lexicon, Token, TokenStream};
 
@@ -341,6 +342,54 @@ impl IncrementalEngine {
             snapshot.cst = Some(built.clone());
         }
         Ok(built)
+    }
+
+    /// Evaluates the semantic-lint profile attached to the language (if any)
+    /// against the document's lossless CST, rebuilding the CST lazily.
+    pub fn semantic_diagnostics(&mut self, uri: &str) -> Vec<LintDiagnostic> {
+        let Some(document) = self.documents.get(uri).cloned() else {
+            return Vec::new();
+        };
+        let Some(lint) = self.lexicon.semantic_lint(&self.language).cloned() else {
+            return Vec::new();
+        };
+        let Ok(cst) = self.ensure_cst(uri) else {
+            return Vec::new();
+        };
+        lint.evaluate(&cst, &document.text)
+    }
+
+    /// Merged diagnostics for a document: stream diagnostics plus structured
+    /// semantic-lint diagnostics produced by the loaded declarative profile.
+    pub fn diagnostics(&mut self, uri: &str) -> Vec<Diagnostic> {
+        let Some(document) = self.documents.get(uri).cloned() else {
+            return Vec::new();
+        };
+        let mut out = document.stream.diagnostics.clone();
+        let lint = self.semantic_diagnostics(uri);
+        if lint.is_empty() {
+            return out;
+        }
+        let index = LineIndex::new(&document.text);
+        for item in lint {
+            let start = item.start.min(document.text.len());
+            let end = item.end.min(document.text.len());
+            let start_pos = index.position_of(&document.text, start, PositionEncoding::Utf32);
+            let end_pos = index.position_of(&document.text, end, PositionEncoding::Utf32);
+            out.push(Diagnostic {
+                code: item.code,
+                severity: item.severity,
+                message: item.message,
+                offset: Some(start),
+                end_offset: Some(end),
+                rule: Some(item.rule),
+                line: Some(start_pos.line as usize + 1),
+                column: Some(start_pos.character as usize + 1),
+                end_line: Some(end_pos.line as usize + 1),
+                end_column: Some(end_pos.character as usize + 1),
+            });
+        }
+        out
     }
 
     pub fn semantic_tokens_full(&self, uri: &str, encoding: PositionEncoding) -> Result<Vec<u32>> {

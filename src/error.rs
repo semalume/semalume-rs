@@ -14,6 +14,7 @@ pub enum SemalumeError {
     MissingField { field: String },
     ParseFailed { detail: String },
     InvalidTheme { detail: String },
+    InvalidLint { detail: String },
     UnknownDocument { uri: String },
     InvalidEdit { detail: String },
     /// An artifact the caller needs is not installed locally. Carries the
@@ -67,6 +68,7 @@ impl fmt::Display for SemalumeError {
             SemalumeError::MissingField { field } => write!(f, "missing field: {field}"),
             SemalumeError::ParseFailed { detail } => write!(f, "parse failed: {detail}"),
             SemalumeError::InvalidTheme { detail } => write!(f, "invalid theme: {detail}"),
+            SemalumeError::InvalidLint { detail } => write!(f, "invalid semantic-lint artifact: {detail}"),
             SemalumeError::UnknownDocument { uri } => write!(f, "unknown document: {uri}"),
             SemalumeError::InvalidEdit { detail } => write!(f, "invalid edit: {detail}"),
             SemalumeError::ArtifactNotInstalled { kind, id, version, command } => match version {

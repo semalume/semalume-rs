@@ -23,6 +23,12 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
 - `incremental` — `IncrementalEngine`: versioned documents, UTF-8-validated edits, Salsa-style
   revision invalidation over a content-addressed memo table, conservative windowed incremental
   tokenization with full-fallback reporting, semantic-token full/range/delta.
+- `semantic_lint` — declarative semantic-lint profiles (`*.smll.json`, kind
+  `semalume.semantic-lint`): data-driven rules over CST capture/path selectors with generic
+  analysis kinds (`duplicate-declaration`, `unresolved-reference`, `cycle`, `label-pattern`,
+  `duplicate-label`, `extended-type`, `relation-reference`). `IncrementalEngine::diagnostics`
+  merges stream and semantic diagnostics; LSP/SMP adapters serialize them with no per-language
+  logic.
 - `semtokens` / `position` — semantic-token legends, line-split relative encoding, minimal delta
   edits, UTF-8/UTF-16/UTF-32 position conversion (astral, combining, CRLF, EOF tested).
 - `format` — typed layout IR (Wadler/Prettier-style `Doc` algebra + renderer) and declarative
@@ -52,9 +58,10 @@ latex | pdf | docx ... [--profile P]
 editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]
 format    --grammar G --classification C --input FILE [--model FILE] [--range A:B] [--on-type CH --offset N]
 incremental --grammar G --classification C --input FILE --edits FILE
-lsp       --grammar G --classification C [--vocabulary V] [--model FILE]
-smp       --grammar G --classification C [--vocabulary V] [--theme T] [--profile P] [--model FILE]
-validate  --classification C --grammar G [--theme T]
+lint      --grammar G --classification C --lint L [--entry E] --input FILE
+lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]
+smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]
+validate  --classification C --grammar G [--theme T] [--lint L]
 ```
 
 Commands that take `--grammar G --classification C` also accept
@@ -63,12 +70,17 @@ Commands that take `--grammar G --classification C` also accept
 to resolve and verify artifacts from a shared bundle/cache instead of explicit paths. Existing
 `--grammar`/`--classification` invocations are unchanged.
 
+`--lint L` loads a compiled `semalume.semantic-lint` profile (`*.smll.json`) and wires its rule
+diagnostics into `lint`, LSP push/pull diagnostics, and SMP `smp/diagnostics`/`smp/open` responses.
+
 Embedded languages declared in a compiled semantics package are auto-loaded from sibling language
 directories next to `--classification` (the compiled `*.smls.json` semantics package).
 
 DSL sources are authored in `*.parg` (grammar), `*.smls` (`semalume_semantics`), `*.slt`
-(`semalume_theme`, including derived flavor themes with `extends "<base>"`), and `*.smlf`
-(`semalume_formatting`). `semalume-ruby`'s `semalume build` compiles them into
+(`semalume_theme`, including derived flavor themes with `extends "<base>"`), `*.smlf`
+(`semalume_formatting`), and `*.smll` (`semalume_semantic_lint`, compiled by
+`grammars/tools/compile_semantic_lint.rb`). `semalume-ruby`'s `semalume build` compiles the
+language/theme/formatting sources into
 `build/artifacts/languages/<id>/{<id>.parg.json,<id>.smls.json,<id>.package.json}`,
 `build/artifacts/themes/<id>.smlt.json`, and `build/artifacts/formatting/<id>.smlf.json`.
 

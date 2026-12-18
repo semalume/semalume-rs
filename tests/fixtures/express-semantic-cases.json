@@ -1,0 +1,127 @@
+{
+  "kind": "semalume.semantic-lint-cases",
+  "schema_version": "1.0.0",
+  "language": "express",
+  "profile": "express.smll",
+  "cases": [
+    {
+      "name": "clean_document",
+      "tags": ["clean"],
+      "input": "SCHEMA clean_schema '1.0';\nREFERENCE FROM other_schema;\nUSE FROM third_schema (some_entity AS renamed_entity);\n\nCONSTANT\n  c_one : INTEGER := 1;\nEND_CONSTANT;\n\nTYPE color = EXTENSIBLE ENUMERATION OF (red, green);\nEND_TYPE;\nTYPE more_color = ENUMERATION BASED_ON color WITH (blue);\nEND_TYPE;\n\nTYPE label = STRING;\nEND_TYPE;\n\nTYPE alias_label = label;\nEND_TYPE;\n\nTYPE choice = EXTENSIBLE SELECT (thing, person);\nEND_TYPE;\nTYPE more_choice = SELECT BASED_ON choice WITH (label);\nEND_TYPE;\n\nENTITY base_entity;\n  id : STRING;\nEND_ENTITY;\n\nENTITY thing\n  SUBTYPE OF (base_entity);\n  a : REAL;\n  owner : person;\nDERIVE\n  b : REAL := a * 2.0;\nINVERSE\n  people : SET [0:?] OF person FOR owner;\nUNIQUE\n  UR1 : a;\nWHERE\n  WR1 : a > 0.0;\n  WR2 : a < 10.0;\nEND_ENTITY;\n\nENTITY person;\n  name : STRING;\n  owner : thing;\nEND_ENTITY;\n\nFUNCTION f(x : INTEGER) : INTEGER;\n  RETURN (x + 1);\nEND_FUNCTION;\n\nRULE r FOR (thing);\n  WHERE WR1 : TRUE;\nEND_RULE;\n\nSUBTYPE_CONSTRAINT sc FOR thing;\n  ABSTRACT SUPERTYPE;\nEND_SUBTYPE_CONSTRAINT;\n\nEND_SCHEMA;\n",
+      "expect": []
+    },
+    {
+      "name": "duplicate_declaration",
+      "tags": ["duplicate-declaration"],
+      "input": "SCHEMA s;\nENTITY dup;\nEND_ENTITY;\nENTITY DUP;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_duplicate_declaration", "severity": "error"}
+      ]
+    },
+    {
+      "name": "duplicate_attribute",
+      "tags": ["duplicate-declaration"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\n  A : STRING;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_duplicate_attribute", "severity": "error"}
+      ]
+    },
+    {
+      "name": "unresolved_reference",
+      "tags": ["unresolved-reference"],
+      "input": "SCHEMA s;\nENTITY e;\n  x : missing_type;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_unresolved_ref", "severity": "error"}
+      ]
+    },
+    {
+      "name": "subtype_reference",
+      "tags": ["invalid-subtype"],
+      "input": "SCHEMA s;\nENTITY e SUBTYPE OF (missing_entity);\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_subtype_ref", "severity": "error"}
+      ]
+    },
+    {
+      "name": "subtype_cycle",
+      "tags": ["subtype-cycle"],
+      "input": "SCHEMA s;\nENTITY a SUBTYPE OF (b);\nEND_ENTITY;\nENTITY b SUBTYPE OF (a);\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_subtype_cycle", "severity": "error"},
+        {"code": "check_subtype_cycle", "severity": "error"}
+      ]
+    },
+    {
+      "name": "where_label_pattern",
+      "tags": ["label-pattern"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\nWHERE\n  bad1 : a > 0;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_where_name_pattern", "severity": "warning"}
+      ]
+    },
+    {
+      "name": "unique_label_pattern",
+      "tags": ["label-pattern"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\nUNIQUE\n  bad1 : a;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_unique_name_pattern", "severity": "warning"}
+      ]
+    },
+    {
+      "name": "duplicate_label",
+      "tags": ["duplicate-label"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\nWHERE\n  WR1 : a > 0;\n  wr1 : a < 10;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_duplicate_label", "severity": "error"}
+      ]
+    },
+    {
+      "name": "select_extended_type",
+      "tags": ["extended-type"],
+      "input": "SCHEMA s;\nTYPE t = SELECT BASED_ON missing_type;\nEND_TYPE;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_select_extended_type", "severity": "error"}
+      ]
+    },
+    {
+      "name": "enumeration_extended_type",
+      "tags": ["extended-type"],
+      "input": "SCHEMA s;\nTYPE t = ENUMERATION BASED_ON missing_type;\nEND_TYPE;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_enumeration_extended_type", "severity": "error"}
+      ]
+    },
+    {
+      "name": "inverse_entity",
+      "tags": ["inverse"],
+      "input": "SCHEMA s;\nENTITY holder;\n  attr : INTEGER;\nEND_ENTITY;\nENTITY e;\nINVERSE back : SET [0:?] OF missing_entity FOR attr;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_inverse_entity", "severity": "error"}
+      ]
+    },
+    {
+      "name": "inverse_attrib_ref",
+      "tags": ["inverse"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\nINVERSE back : SET [0:?] OF e FOR missing_attr;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "check_inverse_attrib_ref", "severity": "error"}
+      ]
+    },
+    {
+      "name": "qualified_attrib_group",
+      "tags": ["qualified-attribute"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\nDERIVE\n  b : INTEGER := SELF\\missing_entity.a;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "qualified_attrib_group_not_found", "severity": "error"}
+      ]
+    },
+    {
+      "name": "qualified_attrib_attr",
+      "tags": ["qualified-attribute"],
+      "input": "SCHEMA s;\nENTITY e;\n  a : INTEGER;\nDERIVE\n  b : INTEGER := SELF\\e.missing_attr;\nEND_ENTITY;\nEND_SCHEMA;\n",
+      "expect": [
+        {"code": "qualified_attrib_attr_not_found", "severity": "error"}
+      ]
+    }
+  ]
+}

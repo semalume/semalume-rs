@@ -31,9 +31,10 @@ fn usage() -> ! {
            editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]\n\
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
-           validate  --classification C --grammar G [--theme T]\n\
-           lsp       --grammar G --classification C [--language L] [--entry E] [--model FILE]\n\
-           smp       --grammar G --classification C [--language L] [--entry E] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
+           validate  --classification C --grammar G [--theme T] [--lint L]\n\
+           lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
+           lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
+           smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
            version\n\
          artifact resolution (instead of explicit --grammar/--classification):\n\
            --bundle <semalume.bundle.json> --language <id>\n\
@@ -109,19 +110,33 @@ fn load_language(args: &Args) -> Result<Lexicon, String> {
         lexicon
             .load_language_with_embedded(&language_id, &grammar_path, &classification_path)
             .map_err(|error| error.to_string())?;
+        apply_semantic_lint(args, &mut lexicon, &language_id)?;
         return Ok(lexicon);
     }
     if args.get("bundle").is_some() {
-        return load_language_from_bundle(args);
+        let mut lexicon = load_language_from_bundle(args)?;
+        apply_semantic_lint(args, &mut lexicon, &required_language(args))?;
+        return Ok(lexicon);
     }
     if args.get("cache").is_some()
         || args.get("collection").is_some()
         || args.get("lockfile").is_some()
     {
-        return load_language_from_cache(args);
+        let mut lexicon = load_language_from_cache(args)?;
+        apply_semantic_lint(args, &mut lexicon, &required_language(args))?;
+        return Ok(lexicon);
     }
     eprintln!("missing --grammar");
     usage();
+}
+
+fn apply_semantic_lint(args: &Args, lexicon: &mut Lexicon, language: &str) -> Result<(), String> {
+    if let Some(lint_path) = args.get("lint") {
+        lexicon
+            .load_semantic_lint(language, &PathBuf::from(lint_path))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
 }
 
 fn required_language(args: &Args) -> String {
@@ -372,6 +387,7 @@ fn main() {
         "format" => cmd_format(&args),
         "incremental" => cmd_incremental(&args),
         "validate" => cmd_validate(&args),
+        "lint" => cmd_lint(&args),
         "lsp" => cmd_lsp(&args),
         "smp" => cmd_smp(&args),
         other => Err(format!("unknown command: {other}")),
@@ -690,6 +706,40 @@ fn cmd_validate(args: &Args) -> Result<(), String> {
         ThemeArtifact::load(&PathBuf::from(theme_path))
             .map_err(|error| error.to_string())?;
     }
+    if let Some(lint_path) = args.get("lint") {
+        semalume::SemanticLintArtifact::load(&PathBuf::from(lint_path))
+            .map_err(|error| error.to_string())?;
+    }
     println!("valid: {} ({})", classification.language, classification.checksum);
+    Ok(())
+}
+
+fn cmd_lint(args: &Args) -> Result<(), String> {
+    if args.get("lint").is_none() {
+        return Err("missing --lint".to_string());
+    }
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let input = read_input(args)?;
+    let mut engine = IncrementalEngine::new(lexicon, &language, args.get("entry"));
+    let uri = format!("file:///input.{}", language);
+    engine
+        .open(&uri, 1, &input)
+        .map_err(|error| error.to_string())?;
+    let diagnostics: Vec<serde_json::Value> = engine
+        .diagnostics(&uri)
+        .iter()
+        .map(|diagnostic| diagnostic.to_value())
+        .collect();
+    let value = serde_json::json!({
+        "kind": "semalume.lint-result",
+        "schema_version": "1.0.0",
+        "language": language,
+        "diagnostics": diagnostics,
+    });
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+    );
     Ok(())
 }
