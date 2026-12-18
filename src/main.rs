@@ -34,6 +34,7 @@ fn usage() -> ! {
            validate  --classification C --grammar G [--theme T] [--lint L]\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
+           mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
            smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
            version\n\
          artifact resolution (instead of explicit --grammar/--classification):\n\
@@ -389,6 +390,7 @@ fn main() {
         "validate" => cmd_validate(&args),
         "lint" => cmd_lint(&args),
         "lsp" => cmd_lsp(&args),
+        "mcp" => cmd_mcp(&args),
         "smp" => cmd_smp(&args),
         other => Err(format!("unknown command: {other}")),
     };
@@ -665,6 +667,14 @@ fn cmd_lsp(args: &Args) -> Result<(), String> {
         None => None,
     };
     semalume::lsp::serve(lexicon, &language, args.get("entry"), model, vocabulary)
+        .map_err(|error| error.to_string())
+}
+
+fn cmd_mcp(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let model = load_format_model(args, &language).ok();
+    semalume::mcp::serve(lexicon, &language, args.get("entry"), model)
         .map_err(|error| error.to_string())
 }
 

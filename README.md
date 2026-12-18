@@ -40,7 +40,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
 - `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
   semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
   highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,
+  inline completion, folding-range refresh, completion `itemDefaults`/`applyKind`,
   formatting/range/ranges/on-type, cancellation, UTF-8/16/32, capability-gated LSP 3.19).
+- `mcp` — Model Context Protocol stdio NDJSON server: `initialize`, `ping`, `tools/list`, and
+  `tools/call` for `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, and `hover`.
 - `smp` — Semalume Model Protocol: native stdio NDJSON JSON-RPC surface (model graph queries,
   documents, CST queries, semantic tokens, diagnostics, hover/symbols, format, diff, subscribe
   push streams, transactional batch, cancellation, invalidation).
@@ -60,6 +63,7 @@ format    --grammar G --classification C --input FILE [--model FILE] [--range A:
 incremental --grammar G --classification C --input FILE --edits FILE
 lint      --grammar G --classification C --lint L [--entry E] --input FILE
 lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]
+mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]
 smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]
 validate  --classification C --grammar G [--theme T] [--lint L]
 ```

@@ -1,0 +1,774 @@
+//! Model Context Protocol (MCP) stdio server over the Semalume model engine.
+//!
+//! Transport: newline-delimited JSON-RPC 2.0 on stdio (the same framing as
+//! the SMP adapter). Supports the MCP lifecycle (`initialize`,
+//! `notifications/initialized`, `ping`) and a small tool surface:
+//! `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, `hover`.
+
+use std::io::{self, BufRead, Write};
+use std::path::Path;
+
+use serde_json::{json, Value};
+
+use crate::format::{
+    apply_edits, format_document, format_on_type, format_range, FormattingModel,
+};
+use crate::position::{LineIndex, Position, PositionEncoding};
+use crate::semtokens;
+use crate::tokenize::Diagnostic;
+use crate::Lexicon;
+
+/// Default protocol version used when the client requests an unknown one.
+const DEFAULT_PROTOCOL_VERSION: &str = "2025-06-18";
+
+/// MCP protocol revisions this server understands (newest first).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &[
+    "2025-11-25",
+    "2025-06-18",
+    "2025-03-26",
+    "2024-11-05",
+];
+
+pub struct McpServer {
+    lexicon: Lexicon,
+    language: String,
+    entry: Option<String>,
+    format_model: Option<FormattingModel>,
+}
+
+type ToolResult = Result<Value, (i32, String)>;
+
+fn params_str<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value.get(key).and_then(Value::as_str)
+}
+
+fn require_input<'a>(args: &'a Value) -> Result<&'a str, (i32, String)> {
+    match args.get("input") {
+        Some(Value::String(text)) => Ok(text.as_str()),
+        Some(_) => Err((-32602, "argument `input` must be a string".to_string())),
+        None => Err((-32602, "missing required argument: `input`".to_string())),
+    }
+}
+
+fn parse_encoding(args: &Value) -> Result<PositionEncoding, (i32, String)> {
+    let name = params_str(args, "encoding").unwrap_or("utf-16");
+    PositionEncoding::parse(name)
+        .ok_or_else(|| (-32602, format!("unsupported encoding: {name}")))
+}
+
+/// Parses an optional byte-offset `range` argument in one of the accepted
+/// shapes: `{"start": N, "end": M}`, `[N, M]`, or `"N:M"`.
+fn parse_range_arg(args: &Value, input_len: usize) -> Result<Option<(usize, usize)>, (i32, String)> {
+    let Some(range) = args.get("range") else {
+        return Ok(None);
+    };
+    if range.is_null() {
+        return Ok(None);
+    }
+    let (start, end) = match range {
+        Value::Object(map) => (
+            map.get("start").and_then(Value::as_u64),
+            map.get("end").and_then(Value::as_u64),
+        ),
+        Value::Array(items) if items.len() == 2 => {
+            (items[0].as_u64(), items[1].as_u64())
+        }
+        Value::String(text) => {
+            let (left, right) = text
+                .split_once(':')
+                .ok_or_else(|| (-32602, "range string must be \"START:END\"".to_string()))?;
+            let start = left
+                .parse::<u64>()
+                .map_err(|_| (-32602, "bad range start".to_string()))?;
+            let end = right
+                .parse::<u64>()
+                .map_err(|_| (-32602, "bad range end".to_string()))?;
+            (Some(start), Some(end))
+        }
+        _ => {
+            return Err((
+                -32602,
+                "range must be {start,end}, [start,end], or \"start:end\"".to_string(),
+            ))
+        }
+    };
+    let start = start.ok_or_else(|| (-32602, "range requires `start`".to_string()))? as usize;
+    let end = end.ok_or_else(|| (-32602, "range requires `end`".to_string()))? as usize;
+    if start > end || end > input_len {
+        return Err((
+            -32602,
+            format!("invalid range {start}:{end} for input length {input_len}"),
+        ));
+    }
+    Ok(Some((start, end)))
+}
+
+fn derive_language(classification: &str) -> String {
+    let name = Path::new(classification)
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("language");
+    name.strip_suffix(".smls.json")
+        .or_else(|| name.strip_suffix(".smlc"))
+        .or_else(|| name.strip_suffix(".smls"))
+        .or_else(|| name.strip_suffix(".json"))
+        .unwrap_or(name)
+        .to_string()
+}
+
+fn build_cst(
+    lexicon: &Lexicon,
+    language: &str,
+    stream: &crate::TokenStream,
+    input: &str,
+) -> Option<crate::Cst> {
+    let loaded = lexicon.language(language)?;
+    let entry = stream.entry.clone();
+    let (shape, complete) = match loaded.grammar.artifact.parse_shape(&entry, input) {
+        Ok(shape) => (Some(shape), true),
+        Err(_) => match loaded.grammar.artifact.parse_shape_recovering(&entry, input) {
+            Ok(envelope) => {
+                if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+                    (envelope.get("shape").cloned(), true)
+                } else {
+                    (
+                        envelope
+                            .get("shape")
+                            .cloned()
+                            .or_else(|| envelope.get("partial").cloned()),
+                        false,
+                    )
+                }
+            }
+            Err(_) => (None, false),
+        },
+    };
+    Some(crate::cst::build(
+        stream,
+        input,
+        shape.as_ref(),
+        complete,
+        Some(&loaded.classification),
+    ))
+}
+
+fn common_properties() -> serde_json::Map<String, Value> {
+    let mut properties = serde_json::Map::new();
+    properties.insert(
+        "input".to_string(),
+        json!({"type": "string", "description": "Source text to process."}),
+    );
+    properties.insert(
+        "language".to_string(),
+        json!({"type": "string", "description": "Language id; defaults to the server's --language."}),
+    );
+    properties.insert(
+        "entry".to_string(),
+        json!({"type": "string", "description": "Grammar entry point; defaults to the server's --entry."}),
+    );
+    properties.insert(
+        "grammar".to_string(),
+        json!({"type": "string", "description": "Grammar artifact path overriding --grammar; requires classification."}),
+    );
+    properties.insert(
+        "classification".to_string(),
+        json!({"type": "string", "description": "Semantics artifact path overriding --classification; requires grammar."}),
+    );
+    properties.insert(
+        "lint".to_string(),
+        json!({"type": "string", "description": "Semantic-lint artifact path used when grammar/classification are overridden."}),
+    );
+    properties
+}
+
+fn schema_with(extra: Vec<(&str, Value)>, required: &[&str]) -> Value {
+    let mut properties = common_properties();
+    for (name, value) in extra {
+        properties.insert(name.to_string(), value);
+    }
+    json!({
+        "type": "object",
+        "properties": properties,
+        "required": required,
+    })
+}
+
+fn tool_definitions() -> Vec<Value> {
+    vec![
+        json!({
+            "name": "tokenize",
+            "description": "Tokenize source text into the Semalume semantic token stream (offsets, lengths, roles, modifiers, embedded language, diagnostics).",
+            "inputSchema": schema_with(Vec::new(), &["input"]),
+        }),
+        json!({
+            "name": "semantic_tokens",
+            "description": "Encode the semantic token stream as relative LSP semanticTokens 5-tuples under utf-8, utf-16, or utf-32.",
+            "inputSchema": schema_with(
+                vec![
+                    ("encoding", json!({"type": "string", "enum": ["utf-8", "utf-16", "utf-32"], "description": "Position encoding; defaults to utf-16."})),
+                    ("range", json!({"description": "Optional byte range {start,end}, [start,end], or \"start:end\"."})),
+                ],
+                &["input"],
+            ),
+        }),
+        json!({
+            "name": "diagnostics",
+            "description": "Return token (and attached semantic-lint) diagnostics for the input.",
+            "inputSchema": schema_with(Vec::new(), &["input"]),
+        }),
+        json!({
+            "name": "format",
+            "description": "Format input with the Semalume formatting model; returns minimal edits and the formatted text.",
+            "inputSchema": schema_with(
+                vec![
+                    ("model", json!({"type": "string", "description": "Formatting model artifact path overriding --model."})),
+                    ("mode", json!({"type": "string", "enum": ["full", "range", "on-type"], "description": "Formatting mode; inferred from range/typed when omitted."})),
+                    ("range", json!({"description": "Byte range for range mode: {start,end}, [start,end], or \"start:end\"."})),
+                    ("offset", json!({"type": "integer", "minimum": 0, "description": "Byte offset for on-type mode."})),
+                    ("typed", json!({"type": "string", "description": "Character just typed for on-type mode."})),
+                    ("ch", json!({"type": "string", "description": "Alias for `typed`."})),
+                ],
+                &["input"],
+            ),
+        }),
+        json!({
+            "name": "cst",
+            "description": "Build the lossless concrete syntax tree for input and return info (default), leaves, nodes, or the node at a byte offset.",
+            "inputSchema": schema_with(
+                vec![
+                    ("query", json!({"type": "string", "enum": ["info", "leaves", "nodes", "nodeAt"], "description": "CST query; defaults to info."})),
+                    ("offset", json!({"type": "integer", "minimum": 0, "description": "Byte offset for query=nodeAt."})),
+                ],
+                &["input"],
+            ),
+        }),
+        json!({
+            "name": "hover",
+            "description": "Describe the token at a byte offset or line/character position (role, modifiers, embedded language).",
+            "inputSchema": schema_with(
+                vec![
+                    ("offset", json!({"type": "integer", "minimum": 0, "description": "Byte offset into the input."})),
+                    ("position", json!({"type": "object", "properties": {"line": {"type": "integer", "minimum": 0}, "character": {"type": "integer", "minimum": 0}}, "description": "Zero-based position under `encoding`."})),
+                    ("encoding", json!({"type": "string", "enum": ["utf-8", "utf-16", "utf-32"], "description": "Encoding for `position`; defaults to utf-16."})),
+                ],
+                &["input"],
+            ),
+        }),
+    ]
+}
+
+fn tool_content(value: Value) -> Value {
+    let text = serde_json::to_string_pretty(&value).unwrap_or_else(|_| "null".to_string());
+    json!({
+        "content": [{"type": "text", "text": text}],
+        "structuredContent": value,
+    })
+}
+
+impl McpServer {
+    pub fn new(
+        lexicon: Lexicon,
+        language: &str,
+        entry: Option<&str>,
+        format_model: Option<FormattingModel>,
+    ) -> Self {
+        Self {
+            lexicon,
+            language: language.to_string(),
+            entry: entry.map(str::to_string),
+            format_model,
+        }
+    }
+
+    fn initialize_result(&self, params: &Value) -> Value {
+        let requested = params.get("protocolVersion").and_then(Value::as_str);
+        let protocol_version = match requested {
+            Some(version) if SUPPORTED_PROTOCOL_VERSIONS.contains(&version) => version.to_string(),
+            _ => DEFAULT_PROTOCOL_VERSION.to_string(),
+        };
+        json!({
+            "protocolVersion": protocol_version,
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "semalume-rs", "version": env!("CARGO_PKG_VERSION")},
+        })
+    }
+
+    /// Runs `run` against either an inline lexicon override (when the call
+    /// supplies `grammar` + `classification`) or the server's configured
+    /// lexicon.
+    fn with_lexicon<T>(
+        &self,
+        args: &Value,
+        run: impl FnOnce(&Lexicon, &str, Option<&str>) -> Result<T, (i32, String)>,
+    ) -> Result<T, (i32, String)> {
+        let override_grammar = params_str(args, "grammar");
+        let override_classification = params_str(args, "classification");
+        if override_grammar.is_some() || override_classification.is_some() {
+            let grammar = override_grammar.ok_or_else(|| {
+                (-32602, "argument `grammar` is required with `classification`".to_string())
+            })?;
+            let classification = override_classification.ok_or_else(|| {
+                (-32602, "argument `classification` is required with `grammar`".to_string())
+            })?;
+            let language = match params_str(args, "language") {
+                Some(value) => value.to_string(),
+                None => derive_language(classification),
+            };
+            let mut lexicon = Lexicon::new();
+            lexicon
+                .load_language_with_embedded(
+                    &language,
+                    Path::new(grammar),
+                    Path::new(classification),
+                )
+                .map_err(|error| (-32000, error.to_string()))?;
+            if let Some(lint) = params_str(args, "lint") {
+                lexicon
+                    .load_semantic_lint(&language, Path::new(lint))
+                    .map_err(|error| (-32602, error.to_string()))?;
+            }
+            let entry = params_str(args, "entry").map(str::to_string);
+            run(&lexicon, &language, entry.as_deref())
+        } else {
+            let language = params_str(args, "language")
+                .unwrap_or(&self.language)
+                .to_string();
+            let entry = params_str(args, "entry")
+                .map(str::to_string)
+                .or_else(|| self.entry.clone());
+            run(&self.lexicon, &language, entry.as_deref())
+        }
+    }
+
+    fn tool_tokenize(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            Ok(stream.to_value())
+        })
+    }
+
+    fn tool_semantic_tokens(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        let encoding = parse_encoding(args)?;
+        let range = parse_range_arg(args, input.len())?;
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let data = match range {
+                Some((start, end)) => {
+                    semtokens::encode_range(&stream.tokens, input, encoding, start, end)
+                }
+                None => semtokens::encode_full(&stream.tokens, input, encoding),
+            };
+            let result_id = semtokens::result_id(&crate::cst::text_hash(input), encoding);
+            Ok(json!({
+                "kind": "semalume.semantic-tokens",
+                "schema_version": "1.0.0",
+                "language": language,
+                "entry": stream.entry,
+                "encoding": encoding.name(),
+                "resultId": result_id,
+                "legend": {
+                    "tokenTypes": semtokens::TOKEN_TYPES,
+                    "tokenModifiers": semtokens::TOKEN_MODIFIERS,
+                },
+                "data": data,
+            }))
+        })
+    }
+
+    fn tool_diagnostics(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let mut diagnostics: Vec<Value> =
+                stream.diagnostics.iter().map(Diagnostic::to_value).collect();
+            if let Some(loaded) = lexicon.language(language) {
+                if let Some(lint) = &loaded.semantic_lint {
+                    if let Some(tree) = build_cst(lexicon, language, &stream, input) {
+                        let index = LineIndex::new(input);
+                        let encoding = PositionEncoding::Utf32;
+                        for item in lint.evaluate(&tree, input) {
+                            let start = item.start.min(input.len());
+                            let end = item.end.min(input.len());
+                            let start_pos = index.position_of(input, start, encoding);
+                            let end_pos = index.position_of(input, end, encoding);
+                            diagnostics.push(json!({
+                                "code": item.code,
+                                "severity": item.severity,
+                                "message": item.message,
+                                "rule": item.rule,
+                                "offset": start,
+                                "start": start,
+                                "endOffset": end,
+                                "end": end,
+                                "line": start_pos.line + 1,
+                                "column": start_pos.character + 1,
+                                "endLine": end_pos.line + 1,
+                                "endColumn": end_pos.character + 1,
+                            }));
+                        }
+                    }
+                }
+            }
+            Ok(json!({
+                "kind": "semalume.diagnostics",
+                "schema_version": "1.0.0",
+                "language": language,
+                "entry": stream.entry,
+                "count": diagnostics.len(),
+                "diagnostics": diagnostics,
+            }))
+        })
+    }
+
+    fn tool_format(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        let range = parse_range_arg(args, input.len())?;
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let model = match params_str(args, "model") {
+                Some(path) => {
+                    FormattingModel::load(Path::new(path)).map_err(|error| (-32602, error))?
+                }
+                None => self
+                    .format_model
+                    .clone()
+                    .unwrap_or_else(|| FormattingModel::generic(language)),
+            };
+            let mode = params_str(args, "mode")
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if range.is_some() {
+                        "range".to_string()
+                    } else if params_str(args, "typed").is_some() || params_str(args, "ch").is_some()
+                    {
+                        "on-type".to_string()
+                    } else {
+                        "full".to_string()
+                    }
+                });
+            let edits = match mode.as_str() {
+                "full" | "document" => format_document(&stream, input, &model),
+                "range" => {
+                    let (start, end) = range.ok_or_else(|| {
+                        (-32602, "format mode `range` requires a `range`".to_string())
+                    })?;
+                    format_range(&stream, input, &model, start, end)
+                }
+                "on-type" => {
+                    let offset = match args.get("offset") {
+                        Some(Value::Number(number)) => number.as_u64().ok_or_else(|| {
+                            (-32602, "argument `offset` must be a non-negative integer".to_string())
+                        })? as usize,
+                        Some(Value::Null) | None => 0,
+                        Some(_) => {
+                            return Err((
+                                -32602,
+                                "argument `offset` must be a non-negative integer".to_string(),
+                            ))
+                        }
+                    };
+                    let typed = params_str(args, "typed")
+                        .or_else(|| params_str(args, "ch"))
+                        .unwrap_or("");
+                    format_on_type(&stream, input, &model, offset, typed)
+                }
+                other => return Err((-32602, format!("unknown format mode: {other}"))),
+            }
+            .map_err(|error| (-32000, error))?;
+            let formatted = apply_edits(input, &edits);
+            Ok(json!({
+                "kind": "semalume.format-edits",
+                "schema_version": "1.0.0",
+                "language": language,
+                "mode": mode,
+                "edits": edits.iter().map(|edit| edit.to_value()).collect::<Vec<_>>(),
+                "formatted": formatted,
+            }))
+        })
+    }
+
+    fn tool_cst(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        let query = params_str(args, "query").unwrap_or("info").to_string();
+        if !matches!(query.as_str(), "info" | "leaves" | "nodes" | "nodeAt") {
+            return Err((-32602, format!("unknown cst query: {query}")));
+        }
+        let offset = match args.get("offset") {
+            Some(Value::Number(number)) => Some(number.as_u64().ok_or_else(|| {
+                (-32602, "argument `offset` must be a non-negative integer".to_string())
+            })? as usize),
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "argument `offset` must be a non-negative integer".to_string(),
+                ))
+            }
+        };
+        if query == "nodeAt" && offset.is_none() {
+            return Err((-32602, "cst query `nodeAt` requires `offset`".to_string()));
+        }
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let tree = build_cst(lexicon, language, &stream, input)
+                .ok_or_else(|| (-32000, format!("unknown language: {language}")))?;
+            match query.as_str() {
+                "nodeAt" => {
+                    let offset = offset.unwrap_or(0);
+                    match tree.node_at(offset) {
+                        Some(index) => {
+                            let node = &tree.nodes[index];
+                            Ok(json!({
+                                "node": node,
+                                "text": input.get(node.start..node.end),
+                                "ancestors": [],
+                            }))
+                        }
+                        None => Ok(json!({"node": null})),
+                    }
+                }
+                "leaves" => Ok(json!({
+                    "textHash": tree.text_hash,
+                    "leaves": tree.leaves().iter().map(|index| {
+                        let node = &tree.nodes[*index];
+                        json!({
+                            "id": node.id,
+                            "kind": node.kind,
+                            "start": node.start,
+                            "end": node.end,
+                            "role": node.role,
+                            "modifiers": node.modifiers,
+                            "trivia": node.trivia,
+                            "recovery": node.recovery,
+                            "language": node.language,
+                        })
+                    }).collect::<Vec<_>>(),
+                })),
+                "nodes" => Ok(json!({
+                    "textHash": tree.text_hash,
+                    "root": tree.root,
+                    "nodes": tree.nodes,
+                })),
+                _ => {
+                    let mut kinds: Vec<String> =
+                        tree.nodes.iter().map(|node| node.kind.clone()).collect();
+                    kinds.sort();
+                    kinds.dedup();
+                    Ok(json!({
+                        "kind": "semalume.cst-info",
+                        "schema_version": "1.0.0",
+                        "language": language,
+                        "textHash": tree.text_hash,
+                        "complete": tree.complete,
+                        "root": tree.root,
+                        "nodeCount": tree.nodes.len(),
+                        "leafCount": tree.leaves().len(),
+                        "reconstructs": tree.reconstructs(input),
+                        "nodeKinds": kinds,
+                    }))
+                }
+            }
+        })
+    }
+
+    fn tool_hover(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        let encoding = parse_encoding(args)?;
+        let offset = match args.get("offset") {
+            Some(Value::Number(number)) => Some(number.as_u64().ok_or_else(|| {
+                (-32602, "argument `offset` must be a non-negative integer".to_string())
+            })? as usize),
+            Some(Value::Null) | None => None,
+            Some(_) => {
+                return Err((
+                    -32602,
+                    "argument `offset` must be a non-negative integer".to_string(),
+                ))
+            }
+        };
+        let offset = match offset {
+            Some(offset) => offset,
+            None => match args.get("position") {
+                Some(position) => {
+                    let line = position
+                        .get("line")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            (-32602, "position requires a non-negative integer `line`".to_string())
+                        })? as u32;
+                    let character = position
+                        .get("character")
+                        .and_then(Value::as_u64)
+                        .ok_or_else(|| {
+                            (
+                                -32602,
+                                "position requires a non-negative integer `character`".to_string(),
+                            )
+                        })? as u32;
+                    LineIndex::new(input).offset_of(
+                        input,
+                        Position { line, character },
+                        encoding,
+                    )
+                }
+                None => {
+                    return Err((-32602, "hover requires `offset` or `position`".to_string()))
+                }
+            },
+        };
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let hit = stream
+                .tokens
+                .iter()
+                .find(|token| offset >= token.offset && offset < token.offset + token.length);
+            match hit {
+                Some(token) => {
+                    let text = input
+                        .get(token.offset..token.offset + token.length)
+                        .unwrap_or("");
+                    let markdown = crate::lsp::hover_markdown(token, text);
+                    Ok(json!({
+                        "token": {
+                            "offset": token.offset,
+                            "length": token.length,
+                            "text": text,
+                            "role": token.role,
+                            "modifiers": token.modifiers,
+                            "language": token.language,
+                        },
+                        "contents": {"kind": "markdown", "value": markdown},
+                        "markdown": markdown,
+                    }))
+                }
+                None => Ok(json!({"token": null, "contents": null, "markdown": null})),
+            }
+        })
+    }
+
+    fn call_tool(&self, params: &Value) -> ToolResult {
+        let name = params
+            .get("name")
+            .and_then(Value::as_str)
+            .ok_or_else(|| (-32602, "missing tool name".to_string()))?;
+        let empty = Value::Null;
+        let args = params.get("arguments").unwrap_or(&empty);
+        if !args.is_object() && !args.is_null() {
+            return Err((-32602, "arguments must be an object".to_string()));
+        }
+        let value = match name {
+            "tokenize" => self.tool_tokenize(args)?,
+            "semantic_tokens" => self.tool_semantic_tokens(args)?,
+            "diagnostics" => self.tool_diagnostics(args)?,
+            "format" => self.tool_format(args)?,
+            "cst" => self.tool_cst(args)?,
+            "hover" => self.tool_hover(args)?,
+            other => return Err((-32602, format!("unknown tool: {other}"))),
+        };
+        Ok(tool_content(value))
+    }
+
+    /// Handles one incoming message; returns messages to write back.
+    pub fn handle(&mut self, message: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        if !message.is_object() {
+            out.push(json!({
+                "jsonrpc": "2.0", "id": null,
+                "error": {"code": -32600, "message": "invalid request"}
+            }));
+            return out;
+        }
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        if method.is_empty() {
+            if let Some(id) = id {
+                out.push(json!({
+                    "jsonrpc": "2.0", "id": id,
+                    "error": {"code": -32600, "message": "invalid request"}
+                }));
+            }
+            return out;
+        }
+        // Notifications carry no id and never receive a response.
+        if id.is_none() {
+            return out;
+        }
+        let id = id.unwrap();
+        let result = match method {
+            "initialize" => Ok(self.initialize_result(&params)),
+            "ping" => Ok(json!({})),
+            "tools/list" => Ok(json!({"tools": tool_definitions()})),
+            "tools/call" => self.call_tool(&params),
+            "notifications/initialized" | "notifications/cancelled" | "notifications/progress" => {
+                Ok(Value::Null)
+            }
+            other => Err((-32601, format!("method not found: {other}"))),
+        };
+        match result {
+            Ok(result) => out.push(json!({"jsonrpc": "2.0", "id": id, "result": result})),
+            Err((code, message)) => out.push(json!({
+                "jsonrpc": "2.0", "id": id,
+                "error": {"code": code, "message": message}
+            })),
+        }
+        out
+    }
+}
+
+pub fn serve(
+    lexicon: Lexicon,
+    language: &str,
+    entry: Option<&str>,
+    format_model: Option<FormattingModel>,
+) -> io::Result<()> {
+    let mut server = McpServer::new(lexicon, language, entry, format_model);
+    let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let stdout = io::stdout();
+    let mut writer = io::BufWriter::new(stdout.lock());
+    let mut line = String::new();
+    loop {
+        line.clear();
+        let read = reader.read_line(&mut line)?;
+        if read == 0 {
+            break;
+        }
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let message: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(error) => {
+                let response = json!({
+                    "jsonrpc": "2.0", "id": null,
+                    "error": {"code": -32700, "message": format!("parse error: {error}")}
+                });
+                writeln!(writer, "{}", serde_json::to_string(&response).unwrap_or_default())?;
+                writer.flush()?;
+                continue;
+            }
+        };
+        let responses = server.handle(&message);
+        for response in responses {
+            writeln!(writer, "{}", serde_json::to_string(&response).unwrap_or_default())?;
+        }
+        writer.flush()?;
+    }
+    Ok(())
+}

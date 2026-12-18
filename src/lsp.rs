@@ -27,6 +27,15 @@ struct LspState {
     cancelled: HashSet<String>,
     lsp319: bool,
     shutdown: bool,
+    /// Supported `CompletionList.itemDefaults` property names advertised by
+    /// the client (`completionList.itemDefaults`, LSP 3.17+).
+    completion_item_defaults: Vec<String>,
+    /// Whether the client supports `CompletionList.applyKind` (LSP 3.18).
+    completion_apply_kind: bool,
+    /// Whether the client supports `workspace/foldingRange/refresh` (LSP 3.18).
+    folding_refresh: bool,
+    /// Monotonic id counter for server-to-client requests.
+    next_request_id: u64,
 }
 
 fn parse_pairs(model: &FormattingModel) -> (Vec<String>, Vec<String>) {
@@ -34,6 +43,158 @@ fn parse_pairs(model: &FormattingModel) -> (Vec<String>, Vec<String>) {
         model.constructs.pairs.iter().map(|pair| pair.open.clone()).collect(),
         model.constructs.pairs.iter().map(|pair| pair.close.clone()).collect(),
     )
+}
+
+/// Markdown hover description shared by the LSP and MCP adapters.
+pub(crate) fn hover_markdown(token: &crate::Token, token_text: &str) -> String {
+    let modifiers = if token.modifiers.is_empty() {
+        String::new()
+    } else {
+        format!(" +{}", token.modifiers.join(" +"))
+    };
+    format!(
+        "```text\n{}\n```\nSemalume role: **{}{}**{}",
+        token_text,
+        token.role,
+        modifiers,
+        token
+            .language
+            .as_ref()
+            .map(|lang| format!("\nEmbedded language: `{lang}`"))
+            .unwrap_or_default(),
+    )
+}
+
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
+}
+
+/// Extracts identifier-like word runs from arbitrary token text (so quoted
+/// keys such as `"alpha"` yield `alpha`).
+fn identifier_runs(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut start: Option<usize> = None;
+    for (index, character) in text.char_indices() {
+        if is_word_char(character) {
+            if start.is_none() {
+                start = Some(index);
+            }
+        } else if let Some(begin) = start.take() {
+            out.push(text[begin..index].to_string());
+        }
+    }
+    if let Some(begin) = start {
+        out.push(text[begin..].to_string());
+    }
+    out.into_iter()
+        .filter(|word| {
+            word.chars()
+                .next()
+                .map(|character| character.is_alphabetic() || character == '_')
+                .unwrap_or(false)
+        })
+        .collect()
+}
+
+/// Byte offset where the identifier-like word ending at `offset` starts.
+fn word_start_offset(text: &str, offset: usize) -> usize {
+    let mut cursor = offset.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let mut start = cursor;
+    for (index, character) in text[..cursor].char_indices().rev() {
+        if is_word_char(character) {
+            start = index;
+        } else {
+            break;
+        }
+    }
+    start
+}
+
+/// Picks inline-completion candidates for the word prefix ending at `offset`.
+/// Returns `(word_start, cursor, candidate)` tuples sorted shortest-first.
+fn inline_completion_candidates(
+    text: &str,
+    offset: usize,
+    identifiers: &[String],
+) -> Vec<(usize, usize, String)> {
+    let mut cursor = offset.min(text.len());
+    while cursor > 0 && !text.is_char_boundary(cursor) {
+        cursor -= 1;
+    }
+    let start = word_start_offset(text, cursor);
+    if start >= cursor {
+        return Vec::new();
+    }
+    let prefix = &text[start..cursor];
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut out = Vec::new();
+    for identifier in identifiers {
+        if identifier.len() <= prefix.len()
+            || !identifier.starts_with(prefix)
+            || !identifier.chars().all(is_word_char)
+        {
+            continue;
+        }
+        if seen.insert(identifier.clone()) {
+            out.push((start, cursor, identifier.clone()));
+        }
+    }
+    out.sort_by(|a, b| a.2.len().cmp(&b.2.len()).then_with(|| a.2.cmp(&b.2)));
+    out.truncate(5);
+    out
+}
+
+/// Builds a `CompletionList` honoring the client's `itemDefaults` /
+/// `applyKind` capabilities (LSP 3.17/3.18). Defaults are only emitted when
+/// the client advertises support for the specific property.
+fn completion_list_payload(
+    items: Vec<Value>,
+    supported_defaults: &[String],
+    apply_kind_support: bool,
+) -> Value {
+    let mut result = json!({"isIncomplete": false, "items": items});
+    let supports = |name: &str| supported_defaults.iter().any(|item| item == name);
+    let mut defaults = serde_json::Map::new();
+    let mut apply_kind = serde_json::Map::new();
+    if supports("commitCharacters") {
+        defaults.insert("commitCharacters".to_string(), json!([".", ":", "("]));
+        if apply_kind_support {
+            // ApplyKind.Replace
+            apply_kind.insert("commitCharacters".to_string(), json!(1));
+        }
+    }
+    if supports("insertTextFormat") {
+        defaults.insert("insertTextFormat".to_string(), json!(1));
+    }
+    if supports("insertTextMode") {
+        defaults.insert("insertTextMode".to_string(), json!(1));
+    }
+    if supports("data") {
+        defaults.insert("data".to_string(), json!({"semalume": true}));
+        if apply_kind_support {
+            // ApplyKind.Merge (shallow) with the per-item data.
+            apply_kind.insert("data".to_string(), json!(2));
+        }
+    }
+    if !defaults.is_empty() {
+        result["itemDefaults"] = Value::Object(defaults);
+    }
+    if !apply_kind.is_empty() {
+        result["applyKind"] = Value::Object(apply_kind);
+    }
+    result
+}
+
+/// Server-to-client `workspace/foldingRange/refresh` request (LSP 3.18).
+fn folding_refresh_request(sequence: u64) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": format!("semalume/foldingRange/refresh/{sequence}"),
+        "method": "workspace/foldingRange/refresh",
+    })
 }
 
 impl LspState {
@@ -69,6 +230,43 @@ impl LspState {
 
     fn doc_text(&self, uri: &str) -> Option<String> {
         self.engine.document(uri).map(|document| document.text.clone())
+    }
+
+    /// LSP 3.18 `textDocument/inlineCompletion`: completes the identifier
+    /// prefix at the cursor from identifiers already present in the document.
+    fn inline_completion(&self, params: &Value) -> Value {
+        let uri = params
+            .pointer("/textDocument/uri")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let Some(document) = self.engine.document(uri) else {
+            return json!({"items": []});
+        };
+        let text = document.text.clone();
+        let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+        let identifiers: Vec<String> = document
+            .stream
+            .tokens
+            .iter()
+            .flat_map(|token| {
+                document
+                    .text
+                    .get(token.offset..token.offset + token.length)
+                    .map(identifier_runs)
+                    .unwrap_or_default()
+            })
+            .collect();
+        let items: Vec<Value> = inline_completion_candidates(&text, offset, &identifiers)
+            .into_iter()
+            .map(|(start, end, candidate)| {
+                json!({
+                    "insertText": candidate,
+                    "filterText": candidate,
+                    "range": self.range_value(&text, start, end),
+                })
+            })
+            .collect();
+        json!({"items": items})
     }
 
     fn diagnostics(&mut self, uri: &str) -> Vec<Value> {
@@ -193,6 +391,14 @@ impl LspState {
         let id = message.get("id").cloned();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         let mut out = Vec::new();
+        // Responses to server-initiated requests (e.g.
+        // `workspace/foldingRange/refresh`) carry an id but no method; they
+        // are not client requests and must not be answered.
+        if method.is_empty()
+            && (message.get("result").is_some() || message.get("error").is_some())
+        {
+            return out;
+        }
         let respond = |out: &mut Vec<Value>, result: Value| {
             if let Some(id) = &id {
                 out.push(json!({"jsonrpc": "2.0", "id": id, "result": result}));
@@ -241,6 +447,27 @@ impl LspState {
                         .and_then(Value::as_str)
                         .map(|value| value.starts_with("3.19"))
                         .unwrap_or(false);
+                self.folding_refresh = params
+                    .pointer("/capabilities/workspace/foldingRange/refreshSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.completion_item_defaults = params
+                    .pointer("/capabilities/textDocument/completion/completionList/itemDefaults")
+                    .and_then(Value::as_array)
+                    .map(|values| {
+                        values
+                            .iter()
+                            .filter_map(Value::as_str)
+                            .map(str::to_string)
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                self.completion_apply_kind = params
+                    .pointer(
+                        "/capabilities/textDocument/completion/completionList/applyKindSupport",
+                    )
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
                 let mut capabilities = json!({
                     "positionEncoding": self.encoding.name(),
                     "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}},
@@ -250,6 +477,7 @@ impl LspState {
                         "range": true,
                     },
                     "diagnosticProvider": {"identifier": "semalume", "interFileDependencies": false, "workspaceDiagnostics": true},
+                    "inlineCompletionProvider": {"workDoneProgress": false},
                     "hoverProvider": true,
                     "completionProvider": {"resolveProvider": true, "triggerCharacters": [".", ":", "\"", "'", "("]},
                     "definitionProvider": true,
@@ -280,6 +508,9 @@ impl LspState {
                                 "semanticTokensLanguageMetadata": true,
                                 "augmentedSemanticTokens": true,
                                 "multiRangeFormatting": true,
+                                "inlineCompletion": true,
+                                "foldingRangeRefresh": true,
+                                "completionApplyKind": true,
                             }
                         }
                     });
@@ -361,6 +592,10 @@ impl LspState {
                     "method": "textDocument/publishDiagnostics",
                     "params": {"uri": uri, "diagnostics": self.diagnostics(&uri)}
                 }));
+                if self.folding_refresh {
+                    self.next_request_id += 1;
+                    out.push(folding_refresh_request(self.next_request_id));
+                }
             }
             "textDocument/didSave" => {
                 let uri = params
@@ -528,23 +763,12 @@ impl LspState {
                 let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
                 match self.token_at(uri, offset) {
                     Some((token, value, start, end)) => {
-                        let modifiers = if token.modifiers.is_empty() {
-                            String::new()
-                        } else {
-                            format!(" +{}", token.modifiers.join(" +"))
-                        };
                         respond(
                             &mut out,
                             json!({
                                 "contents": {
                                     "kind": "markdown",
-                                    "value": format!(
-                                        "```text\n{}\n```\nSemalume role: **{}{}**{}",
-                                        value,
-                                        token.role,
-                                        modifiers,
-                                        token.language.as_ref().map(|lang| format!("\nEmbedded language: `{lang}`")).unwrap_or_default(),
-                                    )
+                                    "value": hover_markdown(&token, &value),
                                 },
                                 "range": self.range_value(&text, start, end),
                             }),
@@ -552,6 +776,10 @@ impl LspState {
                     }
                     None => respond(&mut out, Value::Null),
                 }
+            }
+            "textDocument/inlineCompletion" => {
+                let result = self.inline_completion(&params);
+                respond(&mut out, result);
             }
             "textDocument/completion" => {
                 let uri = params
@@ -602,7 +830,14 @@ impl LspState {
                         }
                     }
                 }
-                respond(&mut out, json!({"isIncomplete": false, "items": items}));
+                respond(
+                    &mut out,
+                    completion_list_payload(
+                        items,
+                        &self.completion_item_defaults,
+                        self.completion_apply_kind,
+                    ),
+                );
             }
             "completionItem/resolve" => {
                 let mut item = params.clone();
@@ -1278,6 +1513,10 @@ pub fn serve(
         cancelled: HashSet::new(),
         lsp319: false,
         shutdown: false,
+        completion_item_defaults: Vec::new(),
+        completion_apply_kind: false,
+        folding_refresh: false,
+        next_request_id: 0,
     };
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -1294,4 +1533,169 @@ pub fn serve(
     }
     let _ = state.shutdown;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_state() -> LspState {
+        LspState {
+            engine: IncrementalEngine::new(crate::Lexicon::new(), "json", None),
+            language: "json".to_string(),
+            encoding: PositionEncoding::Utf16,
+            format_model: None,
+            vocabulary: None,
+            semantic_cache: HashMap::new(),
+            open_docs: Vec::new(),
+            cancelled: HashSet::new(),
+            lsp319: false,
+            shutdown: false,
+            completion_item_defaults: Vec::new(),
+            completion_apply_kind: false,
+            folding_refresh: false,
+            next_request_id: 0,
+        }
+    }
+
+    #[test]
+    fn initialize_advertises_inline_completion_and_tracks_client_capabilities() {
+        let mut state = empty_state();
+        let responses = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "capabilities": {
+                    "workspace": {"foldingRange": {"refreshSupport": true}},
+                    "textDocument": {
+                        "completion": {
+                            "completionList": {
+                                "itemDefaults": ["commitCharacters", "data"],
+                                "applyKindSupport": true,
+                            }
+                        }
+                    },
+                }
+            }
+        }));
+        let capabilities = &responses[0]["result"]["capabilities"];
+        assert_eq!(
+            capabilities["inlineCompletionProvider"]["workDoneProgress"],
+            json!(false)
+        );
+        assert!(capabilities.get("experimental").is_none());
+        assert!(state.folding_refresh);
+        assert!(state.completion_apply_kind);
+        assert_eq!(
+            state.completion_item_defaults,
+            vec!["commitCharacters".to_string(), "data".to_string()]
+        );
+    }
+
+    #[test]
+    fn inline_completion_handler_returns_empty_list_for_unknown_document() {
+        let mut state = empty_state();
+        let responses = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/inlineCompletion",
+            "params": {
+                "textDocument": {"uri": "file:///missing.json"},
+                "position": {"line": 0, "character": 0},
+                "context": {"triggerKind": 1},
+            }
+        }));
+        assert_eq!(responses[0]["result"], json!({"items": []}));
+    }
+
+    #[test]
+    fn inline_completion_candidates_complete_identifier_prefixes() {
+        let text = "let alpha = al";
+        let candidates = inline_completion_candidates(
+            text,
+            text.len(),
+            &["alpha".to_string(), "beta".to_string(), "alpha".to_string()],
+        );
+        assert_eq!(candidates.len(), 1);
+        assert_eq!(candidates[0].0, 12);
+        assert_eq!(candidates[0].1, text.len());
+        assert_eq!(candidates[0].2, "alpha");
+        // No prefix (cursor after a space) yields no candidates.
+        let spaced = "let alpha = ";
+        assert!(inline_completion_candidates(spaced, spaced.len(), &["alpha".to_string()]).is_empty());
+        // Prefix with no matching identifier yields none.
+        assert!(inline_completion_candidates("zz", 2, &["alpha".to_string()]).is_empty());
+    }
+
+    #[test]
+    fn identifier_runs_extract_words_from_quoted_tokens() {
+        assert_eq!(
+            identifier_runs("\"alpha\""),
+            vec!["alpha".to_string()]
+        );
+        assert_eq!(
+            identifier_runs("foo_bar9 + 12"),
+            vec!["foo_bar9".to_string()]
+        );
+    }
+
+    #[test]
+    fn word_start_handles_unicode_boundaries() {
+        let text = "x café";
+        assert_eq!(word_start_offset(text, text.len()), 2);
+        // Offset inside the multi-byte character clamps to its start.
+        assert_eq!(word_start_offset(text, 6), 2);
+        let candidates = inline_completion_candidates("café", 3, &["café".to_string()]);
+        assert_eq!(candidates, vec![(0, 3, "café".to_string())]);
+    }
+
+    #[test]
+    fn completion_list_defaults_and_apply_kind_are_client_gated() {
+        let items = vec![json!({"label": "alpha", "data": {"role": "text"}})];
+        let plain = completion_list_payload(items.clone(), &[], false);
+        assert!(plain.get("itemDefaults").is_none());
+        assert!(plain.get("applyKind").is_none());
+
+        let defaults_only = completion_list_payload(items.clone(), &["commitCharacters".to_string()], false);
+        assert_eq!(
+            defaults_only["itemDefaults"]["commitCharacters"],
+            json!([".", ":", "("])
+        );
+        assert!(defaults_only.get("applyKind").is_none());
+
+        let with_apply_kind = completion_list_payload(
+            items.clone(),
+            &[
+                "commitCharacters".to_string(),
+                "data".to_string(),
+                "insertTextFormat".to_string(),
+            ],
+            true,
+        );
+        assert_eq!(with_apply_kind["itemDefaults"]["insertTextFormat"], json!(1));
+        // ApplyKind.Replace = 1 for commitCharacters, Merge = 2 for data.
+        assert_eq!(with_apply_kind["applyKind"]["commitCharacters"], json!(1));
+        assert_eq!(with_apply_kind["applyKind"]["data"], json!(2));
+        assert_eq!(with_apply_kind["items"][0]["label"], json!("alpha"));
+    }
+
+    #[test]
+    fn folding_refresh_request_shape_and_response_ignored() {
+        let request = folding_refresh_request(2);
+        assert_eq!(request["jsonrpc"], json!("2.0"));
+        assert_eq!(request["method"], json!("workspace/foldingRange/refresh"));
+        assert_eq!(request["id"], json!("semalume/foldingRange/refresh/2"));
+        assert!(request.get("params").is_none());
+
+        let mut state = empty_state();
+        // The client's response to a server-initiated request has an id but no
+        // method and must not produce an error response.
+        let responses = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": "semalume/foldingRange/refresh/2",
+            "result": null,
+        }));
+        assert!(responses.is_empty());
+    }
 }

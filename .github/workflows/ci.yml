@@ -1,0 +1,104 @@
+name: ci
+
+# Self-contained CI for the Rust engine:
+# - `cargo test --lib` runs the unit tests with no external data.
+# - Integration tests under tests/ read compiled artifacts from
+#   ../build/artifacts and vocabulary/corpora from ../grammars. Sibling
+#   repositories are cloned into the workspace root so those relative paths
+#   resolve, and the artifact closure needed by the tests is built with the
+#   semalume-ruby compiler (the same recipe as grammars' registry workflow).
+#
+# Sibling repositories are public and cloned from their default branch, so no
+# secrets are required and sibling changes are not pinned to this PR.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    env:
+      WORKSPACE: ${{ github.workspace }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: semalume-rs
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Unit tests (no artifacts required)
+        working-directory: semalume-rs
+        run: cargo test --lib
+
+      - name: Checkout sibling repositories
+        run: |
+          git clone --depth 1 https://github.com/semalume/grammars.git "$WORKSPACE/grammars"
+          git clone --depth 1 https://github.com/semalume/themes.git "$WORKSPACE/themes"
+          git clone --depth 1 https://github.com/semalume/semalume-ruby.git "$WORKSPACE/semalume-ruby"
+
+      - uses: ruby/setup-ruby@v1
+        with:
+          ruby-version: "3.4"
+
+      - name: Install parsanol
+        run: gem install parsanol --no-document
+
+      - name: Build artifacts for integration tests
+        run: |
+          set -euo pipefail
+          ROOTS="$RUNNER_TEMP/semalume-roots"
+          mkdir -p "$ROOTS/grammars/languages" "$ROOTS/grammars/formatting" "$ROOTS/themes/themes"
+
+          # Transitive embedded-language closure of the languages used by the
+          # integration tests (json, markdown, adoc, express).
+          ruby - "$WORKSPACE" > "$RUNNER_TEMP/languages.txt" <<'RUBY'
+          workspace = ARGV[0]
+          queue = %w[json markdown adoc express html css javascript]
+          seen = {}
+          until queue.empty?
+            id = queue.shift
+            next if seen[id]
+            next unless File.directory?(File.join(workspace, "grammars", "languages", id))
+            seen[id] = true
+            source = File.join(workspace, "grammars", "languages", id, "#{id}.smls")
+            next unless File.file?(source)
+            File.read(source).scan(/"\.\.\/([A-Za-z0-9_]+)\//).flatten.each { |dep| queue << dep }
+          end
+          puts seen.keys.sort
+          RUBY
+
+          while IFS= read -r id; do
+            [ -n "$id" ] || continue
+            ln -s "$WORKSPACE/grammars/languages/$id" "$ROOTS/grammars/languages/$id"
+          done < "$RUNNER_TEMP/languages.txt"
+          for file in "$WORKSPACE"/grammars/formatting/*.smlf; do
+            ln -s "$file" "$ROOTS/grammars/formatting/$(basename "$file")"
+          done
+          for file in "$WORKSPACE"/themes/themes/*.slt; do
+            ln -s "$file" "$ROOTS/themes/themes/$(basename "$file")"
+          done
+
+          ruby -I "$WORKSPACE/semalume-ruby/lib" "$WORKSPACE/semalume-ruby/exe/semalume" build \
+            --roots "$ROOTS" \
+            --vocabulary "$WORKSPACE/grammars/vocabulary/semalume-vocabulary.json"
+
+          mkdir -p "$WORKSPACE/build"
+          cp -R "$ROOTS/build/artifacts" "$WORKSPACE/build/artifacts"
+
+      - name: Integration tests
+        working-directory: semalume-rs
+        run: cargo test
+
+      - name: Release build
+        working-directory: semalume-rs
+        run: cargo build --release
