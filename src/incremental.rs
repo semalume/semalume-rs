@@ -118,6 +118,13 @@ impl IncrementalEngine {
         self.documents.get(uri)
     }
 
+    /// Sorted URIs of every currently open document.
+    pub fn document_uris(&self) -> Vec<String> {
+        let mut uris: Vec<String> = self.documents.keys().cloned().collect();
+        uris.sort();
+        uris
+    }
+
     pub fn memo_size(&self) -> usize {
         self.memo.len()
     }

@@ -99,6 +99,21 @@ impl SmpServer {
             .ok_or_else(|| (-32001, format!("unknown document: {uri}")))
     }
 
+    /// Builds a workspace semantic index over every currently open document.
+    fn workspace_index(&self) -> Result<crate::SemanticIndex<'_>, (i32, String)> {
+        let mut docs = std::collections::BTreeMap::new();
+        for uri in self.engine.document_uris() {
+            if let Some(document) = self.engine.document(&uri) {
+                docs.insert(uri, (document.language.clone(), document.text.clone()));
+            }
+        }
+        let mut index = crate::SemanticIndex::new(self.engine.lexicon());
+        index
+            .rebuild(&docs)
+            .map_err(|error| (-32000, error.to_string()))?;
+        Ok(index)
+    }
+
     fn record_history(&mut self, uri: &str, version: i64, text: &str) {
         let entry = HistoryEntry {
             version,
@@ -197,6 +212,9 @@ impl SmpServer {
                     "semanticLint": self.engine.lexicon().semantic_lint(&self.language).is_some(),
                     "hover": true,
                     "symbols": true,
+                    "semanticIndex": true,
+                    "workspaceSymbols": true,
+                    "references": true,
                     "formatting": ["full", "range", "on-type"],
                     "presentation": {
                         "media": ["neutral", "html", "css", "ansi", "latex", "pdf", "docx", "editor"],
@@ -570,6 +588,51 @@ impl SmpServer {
                     })
                     .collect();
                 Ok(json!({"uri": document.uri, "symbols": symbols}))
+            }
+            "smp/workspaceSymbols" => {
+                let query = params_str(params, "query").unwrap_or("");
+                let index = self.workspace_index()?;
+                let symbols: Vec<Value> = index
+                    .workspace_symbols(query)
+                    .into_iter()
+                    .map(|(name, kind, uri, range)| {
+                        json!({"name": name, "kind": kind, "uri": uri, "range": range})
+                    })
+                    .collect();
+                Ok(json!({"query": query, "symbols": symbols}))
+            }
+            "smp/definition" => {
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let offset = params_u64(params, "offset").unwrap_or(0) as usize;
+                let index = self.workspace_index()?;
+                let locations: Vec<Value> = index
+                    .definition(uri, offset)
+                    .into_iter()
+                    .map(|location| json!({"uri": location.uri, "range": location.range}))
+                    .collect();
+                Ok(json!({"uri": uri, "offset": offset, "locations": locations}))
+            }
+            "smp/references" => {
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let offset = params_u64(params, "offset").unwrap_or(0) as usize;
+                let include_declaration = params
+                    .get("includeDeclaration")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let index = self.workspace_index()?;
+                let locations: Vec<Value> = index
+                    .references(uri, offset, include_declaration)
+                    .into_iter()
+                    .map(|location| json!({"uri": location.uri, "range": location.range}))
+                    .collect();
+                Ok(json!({
+                    "uri": uri,
+                    "offset": offset,
+                    "includeDeclaration": include_declaration,
+                    "locations": locations,
+                }))
             }
             "smp/format" => {
                 let document = self.document(params)?;
