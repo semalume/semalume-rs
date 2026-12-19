@@ -22,7 +22,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   recovery, stable content-addressed ids).
 - `incremental` — `IncrementalEngine`: versioned documents, UTF-8-validated edits, Salsa-style
   revision invalidation over a content-addressed memo table, conservative windowed incremental
-  tokenization with full-fallback reporting, semantic-token full/range/delta.
+  tokenization with full-fallback reporting, retained lossless-CST window splicing with stable
+  node-id reuse (`cst::splice`), memoized diagnostics, semantic-token full/range/delta.
+  `examples/incremental_bench.rs` measures full vs incremental edit/CST/diagnostics/delta
+  latency with a tree-sitter-json baseline (receipt: `grammars/receipts/incremental-benchmark.json`).
 - `semantic_lint` — declarative semantic-lint profiles (`*.smll.json`, kind
   `semalume.semantic-lint`): data-driven rules over CST capture/path selectors with generic
   analysis kinds (`duplicate-declaration`, `unresolved-reference`, `cycle`, `label-pattern`,
@@ -37,22 +40,28 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
 - `present` — medium-neutral `semalume.presentation` expression + HTML/CSS, ANSI, LaTeX, PDF
   (deterministic PDF 1.4, Courier family, decorations, pagination), DOCX (OOXML WordprocessingML
   and stored-ZIP `.docx`), editor semantic-token descriptor.
-- `semantic_index` — workspace semantic index over `uri -> (language, text)` documents
-  tokenized with the shared `Lexicon`: definition symbols from token roles/modifiers
-  (`entity.name.*`, declaration/definition modifiers, `keyword.declaration` paired with the
-  following identifier), identifier occurrences grouped by normalized name (quotes stripped),
-  document-local-first `definition`/`references`, workspace `rename` edits (ranges cover the
-  identifier inside quoted labels), and a SCIP-style JSON export.
+- `semantic_index` — scope-aware workspace semantic index over `uri -> (language, text)`
+  documents tokenized with the shared `Lexicon`: lexical scopes from delimiter pairs (default
+  `{}`, declarative `SemanticOverlay` JSON for scope pairs and extra definition/reference
+  roles), innermost-visible definition resolution (shadowing, sibling-scope isolation,
+  cross-document fallback), cross-document symbol identity for same-name/same-depth
+  definitions, scope-aware `definition`/`references`/`rename`/`rename_edits`, workspace
+  `symbols`, SCIP-style JSON export (distinct ids for shadowed symbols) and LSIF 0.4 producer
+  graph export (`export_lsif`; CLI `index --format scip|lsif`).
 - `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
   semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
   highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,
-  inline completion, folding-range refresh, completion `itemDefaults`/`applyKind`,
-  formatting/range/ranges/on-type, cancellation, UTF-8/16/32, capability-gated LSP 3.19).
+  model-aware inline completion with `selectedCompletionInfo`, folding-range refresh,
+  completion `itemDefaults`/`applyKind`/`snippetSupport` pair snippets, `SnippetTextEdit`
+  workspace edits (`refactor.rewrite.semalume` wrap actions), code action kind
+  documentation, `workspace/textDocumentContent`, cross-document workspace-index
+  definition/references/rename/symbols, formatting/range/ranges/on-type, cancellation,
+  UTF-8/16/32, capability-gated LSP 3.19).
 - `mcp` — Model Context Protocol stdio NDJSON server: `initialize`, `ping`, `tools/list`, and
   `tools/call` for `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, and `hover`.
 - `smp` — Semalume Model Protocol: native stdio NDJSON JSON-RPC surface (model graph queries,
   documents, CST queries, semantic tokens, diagnostics, hover/symbols, workspace semantic-index
-  queries `smp/workspaceSymbols`/`smp/definition`/`smp/references`, format, diff, subscribe
+  queries `smp/workspaceSymbols`/`smp/definition`/`smp/references`/`smp/rename`, format, diff, subscribe
   push streams, transactional batch, cancellation, invalidation).
 
 ## CLI (`semalume-rs`)
