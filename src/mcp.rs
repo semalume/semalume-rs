@@ -124,24 +124,30 @@ fn build_cst(
 ) -> Option<crate::Cst> {
     let loaded = lexicon.language(language)?;
     let entry = stream.entry.clone();
-    let (shape, complete) = match loaded.grammar.artifact.parse_shape(&entry, input) {
-        Ok(shape) => (Some(shape), true),
-        Err(_) => match loaded.grammar.artifact.parse_shape_recovering(&entry, input) {
-            Ok(envelope) => {
-                if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
-                    (envelope.get("shape").cloned(), true)
-                } else {
-                    (
-                        envelope
-                            .get("shape")
-                            .cloned()
-                            .or_else(|| envelope.get("partial").cloned()),
-                        false,
-                    )
+    let (shape, complete) = if loaded.classification.delegate.is_some() {
+        // Delegate-composed languages tokenize through sub-lexers; the
+        // wrapper grammar's parse tree does not describe those tokens.
+        (None, true)
+    } else {
+        match loaded.grammar.artifact.parse_shape(&entry, input) {
+            Ok(shape) => (Some(shape), true),
+            Err(_) => match loaded.grammar.artifact.parse_shape_recovering(&entry, input) {
+                Ok(envelope) => {
+                    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+                        (envelope.get("shape").cloned(), true)
+                    } else {
+                        (
+                            envelope
+                                .get("shape")
+                                .cloned()
+                                .or_else(|| envelope.get("partial").cloned()),
+                            false,
+                        )
+                    }
                 }
-            }
-            Err(_) => (None, false),
-        },
+                Err(_) => (None, false),
+            },
+        }
     };
     Some(crate::cst::build(
         stream,

@@ -5,11 +5,23 @@ use std::collections::{BTreeMap, HashMap};
 use serde_json::Value;
 
 use crate::artifact::{
-    verify_pairing, ClassificationArtifact, Embed, LoadedGrammar,
+    verify_pairing, ClassificationArtifact, Delegate, Embed, LanguageRef, LoadedGrammar,
 };
 use crate::canonical;
 use crate::error::{Result, SemalumeError};
 use crate::semantic_lint::SemanticLintArtifact;
+
+/// Maximum nesting depth for delegate composition (guards against cycles).
+const MAX_DELEGATE_DEPTH: usize = 8;
+
+/// Byte length + role of a composed token (before final offsets/positions
+/// are assigned). Used by the `do_insertions` merge and the delegation
+/// buffering algorithms.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct RoleToken {
+    pub length: usize,
+    pub role: String,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Token {
@@ -190,24 +202,24 @@ impl Lexicon {
             if !visited.insert(id.clone()) {
                 continue;
             }
-            let embedded = match self.languages.get(&id) {
-                Some(language) => language.classification.embedded.clone(),
+            let dependencies = match self.languages.get(&id) {
+                Some(language) => language.classification.dependency_languages(),
                 None => continue,
             };
             let base = cp
                 .parent()
                 .map(std::path::Path::to_path_buf)
                 .unwrap_or_else(|| std::path::PathBuf::from("."));
-            for embed in embedded {
-                if self.languages.contains_key(&embed.language) {
+            for dependency in dependencies {
+                if self.languages.contains_key(&dependency) {
                     continue;
                 }
-                let mut candidates = vec![base.join(format!("{}.parg.json", embed.language))];
+                let mut candidates = vec![base.join(format!("{}.parg.json", dependency))];
                 if let Some(parent) = base.parent() {
                     candidates.push(
                         parent
-                            .join(&embed.language)
-                            .join(format!("{}.parg.json", embed.language)),
+                            .join(&dependency)
+                            .join(format!("{}.parg.json", dependency)),
                     );
                 }
                 for grammar_candidate in candidates {
@@ -216,7 +228,7 @@ impl Lexicon {
                     }
                     let Some(class_candidate) = grammar_candidate
                         .parent()
-                        .map(|dir| dir.join(format!("{}.smls.json", embed.language)))
+                        .map(|dir| dir.join(format!("{}.smls.json", dependency)))
                     else {
                         continue;
                     };
@@ -224,10 +236,10 @@ impl Lexicon {
                         continue;
                     }
                     if self
-                        .load_language(&embed.language, &grammar_candidate, &class_candidate)
+                        .load_language(&dependency, &grammar_candidate, &class_candidate)
                         .is_ok()
                     {
-                        queue.push((embed.language.clone(), class_candidate));
+                        queue.push((dependency.clone(), class_candidate));
                         break;
                     }
                 }
@@ -326,6 +338,16 @@ impl Lexicon {
     }
 
     pub fn tokenize(&self, language_id: &str, entry: Option<&str>, input: &str) -> Result<TokenStream> {
+        self.tokenize_composed(language_id, entry, input, 0)
+    }
+
+    fn tokenize_composed(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+        depth: usize,
+    ) -> Result<TokenStream> {
         let language = self
             .languages
             .get(language_id)
@@ -333,6 +355,29 @@ impl Lexicon {
                 language: language_id.to_string(),
             })?;
         let entry = language.classification.grammar_entry_for(entry)?;
+        if let Some(delegate) = &language.classification.delegate {
+            if depth >= MAX_DELEGATE_DEPTH {
+                return Err(SemalumeError::InvalidDelegate {
+                    detail: format!(
+                        "delegate composition for language {language_id} exceeded the depth limit ({MAX_DELEGATE_DEPTH})"
+                    ),
+                });
+            }
+            if !language.grammar.entries.iter().any(|value| value == &entry) {
+                return Err(SemalumeError::UnknownEntry { entry });
+            }
+            let (composed, diagnostics) = match delegate {
+                Delegate::Delegating {
+                    root,
+                    language: inner,
+                    needle,
+                } => self.delegating_tokens(root, inner, needle, input, depth)?,
+                Delegate::Literate { base, tex, style } => {
+                    self.literate_tokens(base, tex, style, input, depth)?
+                }
+            };
+            return Ok(self.delegate_stream(language_id, entry, input, composed, diagnostics));
+        }
         let mut diagnostics = Vec::new();
         let mut stack = vec![language_id.to_string()];
         let work = self.tokenize_region(language_id, &entry, input, 0, 0, &mut stack, &mut diagnostics)?;
@@ -366,6 +411,142 @@ impl Lexicon {
             tokens,
             diagnostics,
         })
+    }
+
+    /// Pygments `DelegatingLexer.get_tokens_unprocessed`: the language lexer
+    /// runs over the full input; tokens whose role is `needle` buffer into the
+    /// root lexer's input, and all other tokens are inserted back at their
+    /// buffered positions.
+    fn delegating_tokens(
+        &self,
+        root: &LanguageRef,
+        inner: &LanguageRef,
+        needle: &str,
+        input: &str,
+        depth: usize,
+    ) -> Result<(Vec<RoleToken>, Vec<Diagnostic>)> {
+        let language_stream =
+            self.tokenize_composed(&inner.language, Some(&inner.entry), input, depth + 1)?;
+        let language_tokens: Vec<RoleToken> = language_stream
+            .tokens
+            .iter()
+            .map(|token| RoleToken {
+                length: token.length,
+                role: token.role.clone(),
+            })
+            .collect();
+        let (insertions, buffered) = delegating_buffers(input, &language_tokens, needle)?;
+        let buffered_text = std::str::from_utf8(&buffered).map_err(|error| {
+            SemalumeError::InvalidDelegate {
+                detail: format!("delegate buffer is not valid UTF-8: {error}"),
+            }
+        })?;
+        let root_stream =
+            self.tokenize_composed(&root.language, Some(&root.entry), buffered_text, depth + 1)?;
+        let root_tokens: Vec<RoleToken> = root_stream
+            .tokens
+            .iter()
+            .map(|token| RoleToken {
+                length: token.length,
+                role: token.role.clone(),
+            })
+            .collect();
+        let merged = do_insertions(&insertions, &root_tokens);
+        let mut diagnostics = language_stream.diagnostics;
+        diagnostics.extend(root_stream.diagnostics);
+        Ok((merged, diagnostics))
+    }
+
+    /// Pygments `LiterateLexer.get_tokens_unprocessed`: bird-style lines
+    /// produce `comment.special` markers and `text` lines around base-code
+    /// buffering; latex-style splits `\begin{code}` ... `\end{code}` blocks
+    /// into tex-lexed insertions around base-code buffering.
+    fn literate_tokens(
+        &self,
+        base: &LanguageRef,
+        tex: &LanguageRef,
+        style: &str,
+        input: &str,
+        depth: usize,
+    ) -> Result<(Vec<RoleToken>, Vec<Diagnostic>)> {
+        let style = resolve_literate_style(input, style)?;
+        let mut diagnostics = Vec::new();
+        let (code, insertions) = if style == "bird" {
+            literate_bird_buffers(input)
+        } else {
+            let mut tex_diagnostics = Vec::new();
+            let mut tokenize_tex = |chunk: &str| -> Result<Vec<RoleToken>> {
+                let stream =
+                    self.tokenize_composed(&tex.language, Some(&tex.entry), chunk, depth + 1)?;
+                tex_diagnostics.extend(stream.diagnostics);
+                Ok(stream
+                    .tokens
+                    .iter()
+                    .map(|token| RoleToken {
+                        length: token.length,
+                        role: token.role.clone(),
+                    })
+                    .collect())
+            };
+            let result = literate_latex_buffers(input, &mut tokenize_tex)?;
+            diagnostics.extend(tex_diagnostics);
+            result
+        };
+        let code_text = std::str::from_utf8(&code).map_err(|error| SemalumeError::InvalidDelegate {
+            detail: format!("literate code buffer is not valid UTF-8: {error}"),
+        })?;
+        let base_stream =
+            self.tokenize_composed(&base.language, Some(&base.entry), code_text, depth + 1)?;
+        let base_tokens: Vec<RoleToken> = base_stream
+            .tokens
+            .iter()
+            .map(|token| RoleToken {
+                length: token.length,
+                role: token.role.clone(),
+            })
+            .collect();
+        let merged = do_insertions(&insertions, &base_tokens);
+        diagnostics.extend(base_stream.diagnostics);
+        Ok((merged, diagnostics))
+    }
+
+    fn delegate_stream(
+        &self,
+        language_id: &str,
+        entry: String,
+        input: &str,
+        composed: Vec<RoleToken>,
+        diagnostics: Vec<Diagnostic>,
+    ) -> TokenStream {
+        let index = crate::position::LineIndex::new(input);
+        let mut tokens = Vec::with_capacity(composed.len());
+        let mut offset = 0usize;
+        for role_token in composed {
+            if role_token.length == 0 {
+                continue;
+            }
+            let position = index.position_of(
+                input,
+                offset,
+                crate::position::PositionEncoding::Utf32,
+            );
+            tokens.push(Token {
+                offset,
+                length: role_token.length,
+                line: position.line as usize + 1,
+                column: position.character as usize + 1,
+                role: role_token.role,
+                modifiers: Vec::new(),
+                language: None,
+            });
+            offset += role_token.length;
+        }
+        TokenStream {
+            language: language_id.to_string(),
+            entry,
+            tokens,
+            diagnostics,
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -858,4 +1039,414 @@ pub fn line_column(input: &str, offset: usize) -> (usize, usize) {
         .unwrap_or(0)
         + 1;
     (line, column)
+}
+
+/// Port of Pygments `do_insertions`: merges insertion token lists at byte
+/// positions in the root token stream. All lengths are byte lengths.
+pub(crate) fn do_insertions(
+    insertions: &[(usize, Vec<RoleToken>)],
+    root_tokens: &[RoleToken],
+) -> Vec<RoleToken> {
+    let mut out: Vec<RoleToken> = Vec::new();
+    let mut current = 0usize;
+    let mut insleft = !insertions.is_empty();
+    let mut root_offset = 0usize;
+    for tok in root_tokens {
+        let i = root_offset;
+        let vlen = tok.length;
+        let mut oldi = 0usize;
+        while insleft && i + vlen >= insertions[current].0 {
+            let cut = insertions[current].0.saturating_sub(i);
+            if cut > oldi {
+                let length = cut - oldi;
+                if length > 0 {
+                    out.push(RoleToken {
+                        length,
+                        role: tok.role.clone(),
+                    });
+                }
+            }
+            for inserted in &insertions[current].1 {
+                if inserted.length > 0 {
+                    out.push(inserted.clone());
+                }
+            }
+            oldi = cut;
+            current += 1;
+            if current >= insertions.len() {
+                insleft = false;
+                break;
+            }
+        }
+        if oldi < vlen {
+            let length = vlen - oldi;
+            if length > 0 {
+                out.push(RoleToken {
+                    length,
+                    role: tok.role.clone(),
+                });
+            }
+        }
+        root_offset += vlen;
+    }
+    while insleft {
+        for inserted in &insertions[current].1 {
+            if inserted.length > 0 {
+                out.push(inserted.clone());
+            }
+        }
+        current += 1;
+        if current >= insertions.len() {
+            insleft = false;
+        }
+    }
+    out
+}
+
+/// Pygments `DelegatingLexer` buffering pass: language tokens whose role is
+/// `needle` accumulate into the root lexer's input buffer; all other tokens
+/// are queued as insertions at their buffered byte position.
+fn delegating_buffers(
+    input: &str,
+    language_tokens: &[RoleToken],
+    needle: &str,
+) -> Result<(Vec<(usize, Vec<RoleToken>)>, Vec<u8>)> {
+    let mut buffered: Vec<u8> = Vec::new();
+    let mut insertions: Vec<(usize, Vec<RoleToken>)> = Vec::new();
+    let mut lng_buffer: Vec<RoleToken> = Vec::new();
+    let mut offset = 0usize;
+    for token in language_tokens {
+        if token.length == 0 {
+            continue;
+        }
+        let end = offset.checked_add(token.length).ok_or_else(|| SemalumeError::InvalidDelegate {
+            detail: "delegate token stream overflows the input".to_string(),
+        })?;
+        let bytes = input
+            .as_bytes()
+            .get(offset..end)
+            .ok_or_else(|| SemalumeError::InvalidDelegate {
+                detail: format!(
+                    "delegate language lexer produced a span outside the input ({offset}..{end} of {})",
+                    input.len()
+                ),
+            })?;
+        if token.role.as_str() == needle {
+            if !lng_buffer.is_empty() {
+                insertions.push((buffered.len(), std::mem::take(&mut lng_buffer)));
+            }
+            buffered.extend_from_slice(bytes);
+        } else {
+            lng_buffer.push(token.clone());
+        }
+        offset = end;
+    }
+    if offset != input.len() {
+        return Err(SemalumeError::InvalidDelegate {
+            detail: format!(
+                "delegate language lexer covered {offset} of {} input bytes",
+                input.len()
+            ),
+        });
+    }
+    if !lng_buffer.is_empty() {
+        insertions.push((buffered.len(), lng_buffer));
+    }
+    Ok((insertions, buffered))
+}
+
+/// Resolves a literate style (`auto`, `bird`, `latex`). `auto` inspects the
+/// first non-whitespace character: `%` or `\` means latex, anything else
+/// (including empty input) means bird.
+fn resolve_literate_style(input: &str, style: &str) -> Result<&'static str> {
+    match style {
+        "auto" => match input.trim_start().chars().next() {
+            Some('%') | Some('\\') => Ok("latex"),
+            _ => Ok("bird"),
+        },
+        "bird" => Ok("bird"),
+        "latex" => Ok("latex"),
+        other => Err(SemalumeError::InvalidDelegate {
+            detail: format!("unknown literate style {other:?}"),
+        }),
+    }
+}
+
+/// Splits text into lines exactly like Python's `re.compile(r'.*?\n')`:
+/// each line runs through the next `'\n'` inclusive, and a trailing final
+/// segment without a newline is not matched.
+fn pygments_lines(text: &str) -> Vec<&str> {
+    let bytes = text.as_bytes();
+    let mut lines = Vec::new();
+    let mut start = 0usize;
+    while start < bytes.len() {
+        match bytes[start..].iter().position(|byte| *byte == b'\n') {
+            Some(relative) => {
+                let end = start + relative + 1;
+                lines.push(&text[start..end]);
+                start = end;
+            }
+            None => break,
+        }
+    }
+    lines
+}
+
+/// Matches Pygments `bird_re = re.compile(r'(>[ \t]*)(.*\n)')` at line
+/// start. Returns the byte lengths of group1 and group2.
+fn match_bird_line(line: &str) -> Option<(usize, usize)> {
+    let bytes = line.as_bytes();
+    if bytes.last() != Some(&b'\n') || bytes.first() != Some(&b'>') {
+        return None;
+    }
+    let mut group1 = 1usize;
+    while group1 < bytes.len() && (bytes[group1] == b' ' || bytes[group1] == b'\t') {
+        group1 += 1;
+    }
+    Some((group1, bytes.len() - group1))
+}
+
+/// Pygments `LiterateLexer` bird-style pass: `>` lines contribute their
+/// remainder (group2) to the base-code buffer and their marker (group1) as a
+/// `comment.special` insertion; all other lines are `text` insertions.
+fn literate_bird_buffers(text: &str) -> (Vec<u8>, Vec<(usize, Vec<RoleToken>)>) {
+    let mut code: Vec<u8> = Vec::new();
+    let mut insertions: Vec<(usize, Vec<RoleToken>)> = Vec::new();
+    for line in pygments_lines(text) {
+        match match_bird_line(line) {
+            Some((group1, group2)) => {
+                insertions.push((
+                    code.len(),
+                    vec![RoleToken {
+                        length: group1,
+                        role: "comment.special".to_string(),
+                    }],
+                ));
+                code.extend_from_slice(&line.as_bytes()[group1..group1 + group2]);
+            }
+            None => {
+                insertions.push((
+                    code.len(),
+                    vec![RoleToken {
+                        length: line.len(),
+                        role: "text".to_string(),
+                    }],
+                ));
+            }
+        }
+    }
+    (code, insertions)
+}
+
+/// Pygments `LiterateLexer` latex-style pass: `\begin{code}` ... `\end{code}`
+/// blocks are buffered as latex and tokenized by `tokenize_tex` into
+/// insertions; the lines in between accumulate into the base-code buffer.
+fn literate_latex_buffers<F>(
+    text: &str,
+    tokenize_tex: &mut F,
+) -> Result<(Vec<u8>, Vec<(usize, Vec<RoleToken>)>)>
+where
+    F: FnMut(&str) -> Result<Vec<RoleToken>>,
+{
+    let mut code: Vec<u8> = Vec::new();
+    let mut insertions: Vec<(usize, Vec<RoleToken>)> = Vec::new();
+    let mut codelines = false;
+    let mut latex = String::new();
+    for line in pygments_lines(text) {
+        if codelines {
+            if line.trim_start().starts_with("\\end{code}") {
+                codelines = false;
+                latex.push_str(line);
+            } else {
+                code.extend_from_slice(line.as_bytes());
+            }
+        } else if line.trim_start().starts_with("\\begin{code}") {
+            codelines = true;
+            latex.push_str(line);
+            let tokens = tokenize_tex(&latex)?;
+            insertions.push((code.len(), tokens));
+            latex.clear();
+        } else {
+            latex.push_str(line);
+        }
+    }
+    if !latex.is_empty() {
+        let tokens = tokenize_tex(&latex)?;
+        insertions.push((code.len(), tokens));
+    }
+    Ok((code, insertions))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn role_token(length: usize, role: &str) -> RoleToken {
+        RoleToken {
+            length,
+            role: role.to_string(),
+        }
+    }
+
+    #[test]
+    fn do_insertions_without_insertions_returns_root_tokens() {
+        let root = vec![role_token(3, "a"), role_token(4, "b")];
+        let merged = do_insertions(&[], &root);
+        assert_eq!(merged, root);
+    }
+
+    #[test]
+    fn do_insertions_splits_root_tokens_at_insertion_points() {
+        let root = vec![role_token(3, "root"), role_token(3, "root")];
+        let insertions = vec![
+            (1usize, vec![role_token(2, "ins")]),
+            (5usize, vec![role_token(4, "ins2")]),
+        ];
+        let merged = do_insertions(&insertions, &root);
+        let total: usize = merged.iter().map(|token| token.length).sum();
+        assert_eq!(total, 6 + 2 + 4);
+        assert_eq!(
+            merged,
+            vec![
+                role_token(1, "root"),
+                role_token(2, "ins"),
+                role_token(2, "root"),
+                role_token(2, "root"),
+                role_token(4, "ins2"),
+                role_token(1, "root"),
+            ]
+        );
+    }
+
+    #[test]
+    fn do_insertions_handles_empty_root_and_trailing_insertion() {
+        let insertions = vec![(0usize, vec![role_token(2, "a"), role_token(3, "b")])];
+        let merged = do_insertions(&insertions, &[]);
+        assert_eq!(merged, vec![role_token(2, "a"), role_token(3, "b")]);
+
+        let root = vec![role_token(4, "root")];
+        let insertions = vec![(4usize, vec![role_token(1, "tail")])];
+        let merged = do_insertions(&insertions, &root);
+        assert_eq!(merged, vec![role_token(4, "root"), role_token(1, "tail")]);
+    }
+
+    #[test]
+    fn delegating_buffers_matches_pygments_insertion_algorithm() {
+        let input = "a<x>b<y>c";
+        let tokens = vec![
+            role_token(1, "keyword"),
+            role_token(3, "other"),
+            role_token(1, "keyword"),
+            role_token(3, "other"),
+            role_token(1, "operator"),
+        ];
+        let (insertions, buffered) = delegating_buffers(input, &tokens, "other").unwrap();
+        assert_eq!(String::from_utf8(buffered).unwrap(), "<x><y>");
+        assert_eq!(
+            insertions,
+            vec![
+                (0, vec![role_token(1, "keyword")]),
+                (3, vec![role_token(1, "keyword")]),
+                (6, vec![role_token(1, "operator")]),
+            ]
+        );
+
+        let root = vec![role_token(3, "root.a"), role_token(3, "root.b")];
+        let merged = do_insertions(&insertions, &root);
+        assert_eq!(
+            merged,
+            vec![
+                role_token(1, "keyword"),
+                role_token(3, "root.a"),
+                role_token(1, "keyword"),
+                role_token(3, "root.b"),
+                role_token(1, "operator"),
+            ]
+        );
+    }
+
+    #[test]
+    fn delegating_buffers_requires_full_coverage() {
+        let tokens = vec![role_token(2, "keyword")];
+        assert!(delegating_buffers("abc", &tokens, "other").is_err());
+    }
+
+    #[test]
+    fn resolve_literate_style_auto_detection() {
+        assert_eq!(resolve_literate_style("% latex\n", "auto").unwrap(), "latex");
+        assert_eq!(resolve_literate_style("  \\begin{code}\n", "auto").unwrap(), "latex");
+        assert_eq!(resolve_literate_style("> code\n", "auto").unwrap(), "bird");
+        assert_eq!(resolve_literate_style("", "auto").unwrap(), "bird");
+        assert_eq!(resolve_literate_style("whatever", "bird").unwrap(), "bird");
+        assert!(resolve_literate_style("whatever", "fancy").is_err());
+    }
+
+    #[test]
+    fn pygments_lines_ignores_trailing_segment_without_newline() {
+        assert_eq!(pygments_lines("a\nb\nc"), vec!["a\n", "b\n"]);
+        assert_eq!(pygments_lines("a\nb\n"), vec!["a\n", "b\n"]);
+        assert!(pygments_lines("no newline").is_empty());
+    }
+
+    #[test]
+    fn bird_line_matcher_matches_pygments_regex() {
+        assert_eq!(match_bird_line("> code\n"), Some((2, 5)));
+        assert_eq!(match_bird_line(">\t x\n"), Some((3, 2)));
+        assert_eq!(match_bird_line(">\n"), Some((1, 1)));
+        assert_eq!(match_bird_line("  > code\n"), None);
+        assert_eq!(match_bird_line("plain\n"), None);
+        assert_eq!(match_bird_line("> no newline"), None);
+    }
+
+    #[test]
+    fn literate_bird_buffers_matches_pygments() {
+        let text = "prose line\n> code line\n>   indented\nend\n";
+        let (code, insertions) = literate_bird_buffers(text);
+        assert_eq!(String::from_utf8(code).unwrap(), "code line\nindented\n");
+        assert_eq!(
+            insertions,
+            vec![
+                (0, vec![role_token(11, "text")]),
+                (0, vec![role_token(2, "comment.special")]),
+                (10, vec![role_token(4, "comment.special")]),
+                (19, vec![role_token(4, "text")]),
+            ]
+        );
+    }
+
+    #[test]
+    fn literate_latex_buffers_matches_pygments() {
+        let text = "\\documentclass{article}\n\\begin{code}\nmain = 1\n\\end{code}\nmore tex\n";
+        let mut chunks: Vec<String> = Vec::new();
+        let (code, insertions) = literate_latex_buffers(text, &mut |chunk: &str| {
+            chunks.push(chunk.to_string());
+            Ok(chunk
+                .bytes()
+                .map(|byte| RoleToken {
+                    length: 1,
+                    role: format!("tex.{}", byte as char),
+                })
+                .collect())
+        })
+        .unwrap();
+        assert_eq!(String::from_utf8(code).unwrap(), "main = 1\n");
+        assert_eq!(
+            chunks,
+            vec![
+                "\\documentclass{article}\n\\begin{code}\n".to_string(),
+                "\\end{code}\nmore tex\n".to_string(),
+            ]
+        );
+        assert_eq!(insertions.len(), 2);
+        assert_eq!(insertions[0].0, 0);
+        assert_eq!(
+            insertions[0].1.iter().map(|token| token.length).sum::<usize>(),
+            chunks[0].len()
+        );
+        assert_eq!(insertions[1].0, 9);
+        assert_eq!(
+            insertions[1].1.iter().map(|token| token.length).sum::<usize>(),
+            chunks[1].len()
+        );
+    }
 }

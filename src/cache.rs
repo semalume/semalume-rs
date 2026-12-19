@@ -522,13 +522,7 @@ impl Cache {
             checksum: entry.checksum.clone(),
             grammar_checksum: entry.grammar_checksum.clone(),
             source_hash: entry.source_hash.clone(),
-            embedded: classification
-                .embedded
-                .iter()
-                .map(|embed| embed.language.clone())
-                .collect::<std::collections::BTreeSet<_>>()
-                .into_iter()
-                .collect(),
+            embedded: classification.dependency_languages(),
             path: directory,
             package: Some(package_path),
             grammar: Some(grammar_path),
@@ -708,6 +702,22 @@ impl Cache {
                     .collect()
             })
             .unwrap_or_default();
+        if let Some(delegate) = value.get("delegate") {
+            let keys: &[&str] = match delegate.get("kind").and_then(serde_json::Value::as_str) {
+                Some("delegating") => &["root", "language"],
+                Some("literate") => &["base", "tex"],
+                _ => &[],
+            };
+            for key in keys {
+                if let Some(language) = delegate
+                    .get(*key)
+                    .and_then(|reference| reference.get("language"))
+                    .and_then(serde_json::Value::as_str)
+                {
+                    languages.push(language.to_string());
+                }
+            }
+        }
         languages.sort();
         languages.dedup();
         Ok(languages)

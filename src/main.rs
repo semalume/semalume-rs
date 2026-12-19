@@ -202,8 +202,8 @@ fn load_bundle_closure(
                 .map_err(|error| error.to_string())?;
         }
         if let Some(loaded) = lexicon.language(&current) {
-            for embed in &loaded.classification.embedded {
-                queue.push(embed.language.clone());
+            for dependency in loaded.classification.dependency_languages() {
+                queue.push(dependency);
             }
         }
     }
@@ -270,8 +270,8 @@ fn load_cache_closure(
                 .map_err(|error| error.to_string())?;
         }
         if let Some(loaded) = lexicon.language(&current) {
-            for embed in &loaded.classification.embedded {
-                queue.push(embed.language.clone());
+            for dependency in loaded.classification.dependency_languages() {
+                queue.push(dependency);
             }
         }
     }
