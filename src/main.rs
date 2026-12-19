@@ -31,7 +31,7 @@ fn usage() -> ! {
            editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]\n\
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
-           index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE]\n\
+           index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
            validate  --classification C --grammar G [--theme T] [--lint L]\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
@@ -726,7 +726,11 @@ fn cmd_index(args: &Args) -> Result<(), String> {
     }
     let mut index = semalume::SemanticIndex::new(&lexicon);
     index.rebuild(&docs).map_err(|error| error.to_string())?;
-    let value = index.export_scip();
+    let value = match args.get("format").unwrap_or("scip") {
+        "scip" => index.export_scip(),
+        "lsif" => index.export_lsif(),
+        other => return Err(format!("unknown index format: {other} (expected scip or lsif)")),
+    };
     let rendered = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     match args.get("output") {
         Some(path) => {
