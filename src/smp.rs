@@ -214,7 +214,9 @@ impl SmpServer {
                     "symbols": true,
                     "semanticIndex": true,
                     "workspaceSymbols": true,
+                    "definition": true,
                     "references": true,
+                    "rename": true,
                     "formatting": ["full", "range", "on-type"],
                     "presentation": {
                         "media": ["neutral", "html", "css", "ansi", "latex", "pdf", "docx", "editor"],
@@ -632,6 +634,31 @@ impl SmpServer {
                     "offset": offset,
                     "includeDeclaration": include_declaration,
                     "locations": locations,
+                }))
+            }
+            "smp/rename" => {
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let offset = params_u64(params, "offset").unwrap_or(0) as usize;
+                let new_name = params_str(params, "newName")
+                    .or_else(|| params_str(params, "new_name"))
+                    .unwrap_or("");
+                let index = self.workspace_index()?;
+                let edits = index.rename_edits(uri, offset, new_name);
+                let mut changes: serde_json::Map<String, Value> = serde_json::Map::new();
+                for (target_uri, edit) in edits {
+                    let entry = changes
+                        .entry(target_uri)
+                        .or_insert_with(|| Value::Array(Vec::new()));
+                    if let Value::Array(list) = entry {
+                        list.push(json!({"range": edit.range, "newText": edit.new_text}));
+                    }
+                }
+                Ok(json!({
+                    "uri": uri,
+                    "offset": offset,
+                    "newName": new_name,
+                    "changes": Value::Object(changes),
                 }))
             }
             "smp/format" => {

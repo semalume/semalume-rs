@@ -46,6 +46,13 @@ struct LspState {
     code_action_documentation: bool,
 }
 
+fn lsp_range_json(range: &crate::position::Range) -> Value {
+    json!({
+        "start": {"line": range.start.line, "character": range.start.character},
+        "end": {"line": range.end.line, "character": range.end.character},
+    })
+}
+
 fn parse_pairs(model: &FormattingModel) -> (Vec<String>, Vec<String>) {
     (
         model.constructs.pairs.iter().map(|pair| pair.open.clone()).collect(),
@@ -422,6 +429,16 @@ impl LspState {
             .collect()
     }
 
+    fn semantic_index(&self) -> Option<crate::SemanticIndex<'_>> {
+        let mut docs = std::collections::BTreeMap::new();
+        for uri in self.engine.document_uris() {
+            if let Some(document) = self.engine.document(&uri) {
+                docs.insert(uri, (document.language.clone(), document.text.clone()));
+            }
+        }
+        crate::SemanticIndex::from_documents(self.engine.lexicon(), &docs).ok()
+    }
+
     fn token_at(&self, uri: &str, offset: usize) -> Option<(crate::Token, String, usize, usize)> {
         let document = self.engine.document(uri)?;
         let token = document
@@ -459,6 +476,18 @@ impl LspState {
                 }
             })
             .collect()
+    }
+
+    fn lsp_symbol_kind(kind: &str) -> u32 {
+        match kind {
+            "function" | "method" | "macro" | "decorator" => 12,
+            "class" | "struct" | "interface" | "trait" | "enum" => 5,
+            "namespace" | "module" => 3,
+            "constant" => 14,
+            "type" => 23,
+            "property" | "label" | "tag" | "attribute" => 7,
+            _ => 13,
+        }
     }
 
     fn symbol_kind(role: &str) -> u32 {
@@ -1033,31 +1062,20 @@ impl LspState {
                     .unwrap_or("");
                 let text = self.doc_text(uri).unwrap_or_default();
                 let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
-                match self.token_at(uri, offset) {
-                    Some((_, value, _, _)) => {
-                        let occurrences = self.occurrences(uri, &value);
-                        let mut locations: Vec<Value> = occurrences
-                            .iter()
-                            .filter(|(_, _, _, modifiers)| Self::is_declaration(modifiers))
-                            .map(|(start, end, _, _)| {
-                                json!({"uri": uri, "range": self.range_value(&text, *start, *end)})
-                            })
-                            .collect();
-                        if locations.is_empty() {
-                            locations = occurrences
-                                .iter()
-                                .map(|(start, end, _, _)| {
-                                    json!({"uri": uri, "range": self.range_value(&text, *start, *end)})
-                                })
-                                .collect();
-                        }
-                        if locations.is_empty() {
-                            respond(&mut out, Value::Null);
-                        } else {
-                            respond(&mut out, Value::Array(locations));
-                        }
-                    }
-                    None => respond(&mut out, Value::Null),
+                let locations = self
+                    .semantic_index()
+                    .map(|index| index.definition(uri, offset))
+                    .unwrap_or_default();
+                if locations.is_empty() {
+                    respond(&mut out, Value::Null);
+                } else {
+                    let values: Vec<Value> = locations
+                        .into_iter()
+                        .map(|location| {
+                            json!({"uri": location.uri, "range": lsp_range_json(&location.range)})
+                        })
+                        .collect();
+                    respond(&mut out, Value::Array(values));
                 }
             }
             "textDocument/references" => {
@@ -1071,16 +1089,17 @@ impl LspState {
                     .pointer("/context/includeDeclaration")
                     .and_then(Value::as_bool)
                     .unwrap_or(true);
-                let mut locations = Vec::new();
-                if let Some((_, value, _, _)) = self.token_at(uri, offset) {
-                    for (start, end, _, modifiers) in self.occurrences(uri, &value) {
-                        if !include_declaration && Self::is_declaration(&modifiers) {
-                            continue;
-                        }
-                        locations.push(json!({"uri": uri, "range": self.range_value(&text, start, end)}));
-                    }
-                }
-                respond(&mut out, Value::Array(locations));
+                let locations = self
+                    .semantic_index()
+                    .map(|index| index.references(uri, offset, include_declaration))
+                    .unwrap_or_default();
+                let values: Vec<Value> = locations
+                    .into_iter()
+                    .map(|location| {
+                        json!({"uri": location.uri, "range": lsp_range_json(&location.range)})
+                    })
+                    .collect();
+                respond(&mut out, Value::Array(values));
             }
             "textDocument/prepareRename" => {
                 let uri = params
@@ -1105,21 +1124,26 @@ impl LspState {
                 let text = self.doc_text(uri).unwrap_or_default();
                 let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
                 let new_name = params.get("newName").and_then(Value::as_str).unwrap_or("");
-                match self.token_at(uri, offset) {
-                    Some((_, value, _, _)) => {
-                        let edits: Vec<Value> = self
-                            .occurrences(uri, &value)
-                            .into_iter()
-                            .map(|(start, end, _, _)| {
-                                json!({"range": self.range_value(&text, start, end), "newText": new_name})
-                            })
-                            .collect();
-                        respond(
-                            &mut out,
-                            json!({"changes": {uri: edits}}),
-                        );
+                let edits = self
+                    .semantic_index()
+                    .map(|index| index.rename_edits(uri, offset, new_name))
+                    .unwrap_or_default();
+                if edits.is_empty() {
+                    respond(&mut out, Value::Null);
+                } else {
+                    let mut changes = serde_json::Map::new();
+                    for (target_uri, edit) in edits {
+                        let entry = changes
+                            .entry(target_uri)
+                            .or_insert_with(|| Value::Array(Vec::new()));
+                        if let Value::Array(list) = entry {
+                            list.push(json!({
+                                "range": lsp_range_json(&edit.range),
+                                "newText": edit.new_text,
+                            }));
+                        }
                     }
-                    None => respond(&mut out, Value::Null),
+                    respond(&mut out, json!({"changes": Value::Object(changes)}));
                 }
             }
             "textDocument/documentHighlight" => {
@@ -1151,42 +1175,23 @@ impl LspState {
                 let query = params
                     .get("query")
                     .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_ascii_lowercase();
-                let mut symbols = Vec::new();
-                for uri in self.document_uris() {
-                    let text = self.doc_text(&uri).unwrap_or_default();
-                    let Some(document) = self.engine.document(&uri).cloned() else {
-                        continue;
-                    };
-                    for token in &document.stream.tokens {
-                        let Some(value) = document
-                            .text
-                            .get(token.offset..token.offset + token.length)
-                        else {
-                            continue;
-                        };
-                        if !Self::is_declaration(&token.modifiers)
-                            && !matches!(
-                                token.role.as_str(),
-                                _ if token.role.starts_with("entity.name") || token.role.starts_with("entity.name.")
-                            )
-                        {
-                            continue;
-                        }
-                        if !query.is_empty() && !value.to_ascii_lowercase().contains(&query) {
-                            continue;
-                        }
-                        symbols.push(json!({
-                            "name": value,
-                            "kind": Self::symbol_kind(&token.role),
-                            "location": {
-                                "uri": uri,
-                                "range": self.range_value(&text, token.offset, token.offset + token.length),
-                            },
-                        }));
-                    }
-                }
+                    .unwrap_or("");
+                let symbols: Vec<Value> = self
+                    .semantic_index()
+                    .map(|index| {
+                        index
+                            .workspace_symbols(query)
+                            .into_iter()
+                            .map(|(name, kind, uri, range)| {
+                                json!({
+                                    "name": name,
+                                    "kind": Self::lsp_symbol_kind(&kind),
+                                    "location": {"uri": uri, "range": lsp_range_json(&range)},
+                                })
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
                 respond(&mut out, Value::Array(symbols));
             }
             "textDocument/foldingRange" => {

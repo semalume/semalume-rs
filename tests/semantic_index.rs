@@ -275,6 +275,33 @@ fn cli_index_emits_scip_like_json() {
     let symbols = value["symbols"].as_array().unwrap();
     assert!(symbols.iter().any(|symbol| symbol["symbol"] == "semalume:alpha"));
 
+    let lsif_output = Command::new(env!("CARGO_BIN_EXE_semalume-rs"))
+        .arg("index")
+        .arg("--grammar")
+        .arg(&grammar)
+        .arg("--classification")
+        .arg(&classification)
+        .arg("--language")
+        .arg("json")
+        .arg("--format")
+        .arg("lsif")
+        .arg("--file")
+        .arg(format!("file:///a.json={}", a_path.display()))
+        .arg("--file")
+        .arg(format!("file:///b.json={}", b_path.display()))
+        .output()
+        .expect("run semalume-rs index --format lsif");
+    assert!(
+        lsif_output.status.success(),
+        "index --format lsif failed: {}",
+        String::from_utf8_lossy(&lsif_output.stderr)
+    );
+    let lsif: Value = serde_json::from_slice(&lsif_output.stdout).expect("parse lsif JSON");
+    assert_eq!(lsif["kind"], "semalume.lsif");
+    assert_eq!(lsif["lsif_version"], "0.4.0");
+    assert!(!lsif["vertices"].as_array().unwrap().is_empty());
+    assert!(!lsif["edges"].as_array().unwrap().is_empty());
+
     std::fs::remove_file(&a_path).ok();
     std::fs::remove_file(&b_path).ok();
     std::fs::remove_dir(&dir).ok();
@@ -342,4 +369,262 @@ fn smp_workspace_symbols_definition_and_references() {
     assert_eq!(locations.len(), 2);
     assert_eq!(locations[0]["uri"], "file:///b.json");
     assert_eq!(locations[1]["uri"], "file:///a.json");
+
+    // Cross-document rename edits grouped by document URI.
+    let rename = request(
+        "smp/rename",
+        json!({"uri": "file:///b.json", "offset": true_offset_b, "newName": "verity"}),
+    );
+    let changes = rename["changes"].as_object().unwrap();
+    assert!(changes.contains_key("file:///a.json"));
+    assert!(changes.contains_key("file:///b.json"));
+    assert_eq!(changes["file:///a.json"].as_array().unwrap().len(), 2);
+    assert_eq!(changes["file:///b.json"].as_array().unwrap().len(), 1);
+    assert!(changes
+        .values()
+        .all(|edits| edits
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|edit| edit["newText"] == "verity")));
+}
+
+const JS_SCOPES: &str = "const x = 0;\nfunction foo() { const x = 1; return x; }\nfunction bar() { return x; }\n";
+const JS_SHARED_A: &str = "function shared(v) { return v; }\n";
+const JS_SHARED_B: &str = "shared(1);\n";
+
+#[test]
+fn scope_aware_resolution_handles_shadowing_and_siblings() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///scope.js".to_string(),
+        ("javascript".to_string(), JS_SCOPES.to_string()),
+    );
+    let mut index = SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).expect("rebuild index");
+
+    let inner_ref = JS_SCOPES.find("return x").unwrap() + 7;
+    let outer_ref = JS_SCOPES.rfind("return x").unwrap() + 7;
+    let inner_def = JS_SCOPES.find("const x = 1").unwrap() + 6;
+    let outer_def = JS_SCOPES.find("const x = 0").unwrap() + 6;
+
+    // Inner scope shadows the outer definition.
+    let inner_definition = index.definition("file:///scope.js", inner_ref);
+    assert_eq!(inner_definition.len(), 1);
+    assert_eq!(inner_definition[0].range, range_for(JS_SCOPES, inner_def, inner_def + 1));
+
+    // The sibling `bar` scope cannot see the definition inside `foo`; it sees
+    // only the top-level definition.
+    let outer_definition = index.definition("file:///scope.js", outer_ref);
+    assert_eq!(outer_definition.len(), 1);
+    assert_eq!(outer_definition[0].range, range_for(JS_SCOPES, outer_def, outer_def + 1));
+
+    // References/rename group by symbol identity: innermost definition + its
+    // uses only.
+    let inner_refs = index.references("file:///scope.js", inner_def, true);
+    assert_eq!(inner_refs.len(), 2);
+    assert_eq!(inner_refs[0].range, range_for(JS_SCOPES, inner_def, inner_def + 1));
+    assert_eq!(inner_refs[1].range, range_for(JS_SCOPES, inner_ref, inner_ref + 1));
+    let outer_refs = index.references("file:///scope.js", outer_def, true);
+    assert_eq!(outer_refs.len(), 2);
+    assert_eq!(outer_refs[0].range, range_for(JS_SCOPES, outer_def, outer_def + 1));
+    assert_eq!(outer_refs[1].range, range_for(JS_SCOPES, outer_ref, outer_ref + 1));
+    let inner_edits = index.rename("file:///scope.js", inner_def, "renamed");
+    assert_eq!(inner_edits.len(), 2);
+    assert_eq!(inner_edits[0].range, range_for(JS_SCOPES, inner_def, inner_def + 1));
+    assert_eq!(inner_edits[1].range, range_for(JS_SCOPES, inner_ref, inner_ref + 1));
+
+    // SCIP export: the two shadowed `x` symbols have distinct symbol ids.
+    let scip = index.export_scip();
+    let symbols = scip["symbols"].as_array().unwrap();
+    let x_symbols: Vec<_> = symbols
+        .iter()
+        .filter(|symbol| symbol["name"] == "x")
+        .collect();
+    assert_eq!(x_symbols.len(), 2, "shadowed definitions are distinct symbols");
+    assert!(x_symbols
+        .iter()
+        .all(|symbol| symbol["definitions"].as_array().unwrap().len() == 1));
+    assert_eq!(x_symbols.iter().filter(|s| s["references"] == 1).count(), 2);
+}
+
+#[test]
+fn cross_document_scope_aware_definition_and_rename() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///a.js".to_string(),
+        ("javascript".to_string(), JS_SHARED_A.to_string()),
+    );
+    docs.insert(
+        "file:///b.js".to_string(),
+        ("javascript".to_string(), JS_SHARED_B.to_string()),
+    );
+    let mut index = SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).expect("rebuild index");
+
+    let call_offset = JS_SHARED_B.find("shared").unwrap();
+    let definition = index.definition("file:///b.js", call_offset);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].uri, "file:///a.js");
+
+    let references = index.references("file:///b.js", call_offset, true);
+    assert_eq!(references.len(), 2);
+    assert_eq!(references[0].uri, "file:///b.js");
+    assert_eq!(references[1].uri, "file:///a.js");
+
+    let edits = index.rename_edits("file:///b.js", call_offset, "shared_next");
+    assert_eq!(edits.len(), 2);
+    assert_eq!(edits[0].0, "file:///b.js");
+    assert_eq!(edits[1].0, "file:///a.js");
+    assert!(edits.iter().all(|(_, edit)| edit.new_text == "shared_next"));
+}
+
+#[test]
+fn declarative_semantic_overlay_adds_definition_roles_and_scopes() {
+    let Some(lexicon) = lexicon("json") else {
+        return;
+    };
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///overlay.json".to_string(),
+        ("json".to_string(), JSON_A.to_string()),
+    );
+    let mut index = SemanticIndex::new(&lexicon);
+    // Declare keyword constants (`true`) as symbol definitions and bracket
+    // delimiters as scope boundaries.
+    let overlay = semalume::SemanticOverlay::from_json(&json!({
+        "scopes": [{"open": "[", "close": "]"}],
+        "definition_roles": ["keyword.constant"],
+    }))
+    .expect("overlay parses");
+    assert_eq!(overlay.scopes.len(), 1);
+    index.set_overlay("json", overlay);
+    index.rebuild(&docs).expect("rebuild index");
+
+    let symbols = index.document_symbols("file:///overlay.json");
+    let names: Vec<&str> = symbols.iter().map(|(name, _, _)| name.as_str()).collect();
+    assert!(names.contains(&"true"), "overlay definition role marks `true` as a symbol: {names:?}");
+    let true_value_offset = JSON_A.find("[1, true]").unwrap() + 4;
+    let definition = index.definition("file:///overlay.json", true_value_offset);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].range, range_for(JSON_A, true_value_offset, true_value_offset + 4));
+
+    // Invalid overlay JSON is rejected explicitly.
+    assert!(semalume::SemanticOverlay::from_json(&json!({"scopes": "nope"})).is_err());
+}
+
+#[test]
+fn scip_export_conforms_to_contract_and_lsif_export_is_consistent() {
+    let Some(index) = json_index() else {
+        return;
+    };
+    let scip = index.export_scip();
+    let document_count = scip["documents"].as_array().unwrap().len();
+    let symbols = scip["symbols"].as_array().unwrap();
+    assert_eq!(scip["kind"], "semalume.scip");
+    assert_eq!(scip["schema_version"], "1.0.0");
+    assert_eq!(scip["metadata"]["schema_version"], "1.0.0");
+    assert_eq!(scip["metadata"]["documents"], json!(document_count));
+    assert_eq!(scip["metadata"]["symbols"], json!(symbols.len()));
+    assert_eq!(scip["metadata"]["position_encoding"], "utf-16");
+
+    // Symbol table: sorted by symbol id, unique entries, definitions present.
+    let symbol_ids: Vec<&str> = symbols.iter().map(|s| s["symbol"].as_str().unwrap()).collect();
+    let mut sorted_ids = symbol_ids.clone();
+    sorted_ids.sort();
+    assert_eq!(symbol_ids, sorted_ids);
+    assert_eq!(
+        symbol_ids.len(),
+        symbol_ids.iter().collect::<std::collections::BTreeSet<_>>().len()
+    );
+    for symbol in symbols {
+        assert!(
+            !symbol["definitions"].as_array().unwrap().is_empty(),
+            "symbol {} has a definition",
+            symbol["symbol"]
+        );
+    }
+
+    // Occurrences: every occurrence references a table symbol; ranges are
+    // ordered and enclosed by enclosing_range; reference counts match.
+    let mut reference_counts: BTreeMap<String, u64> = BTreeMap::new();
+    for document in scip["documents"].as_array().unwrap() {
+        assert!(document["uri"].as_str().is_some());
+        assert!(document["language"].as_str().is_some());
+        for occurrence in document["occurrences"].as_array().unwrap() {
+            let id = occurrence["symbol"].as_str().unwrap();
+            assert!(symbol_ids.contains(&id), "occurrence symbol {id} in table");
+            let range = &occurrence["range"];
+            let start = &range["start"];
+            let end = &range["end"];
+            assert!(start["line"].as_u64().unwrap() <= end["line"].as_u64().unwrap());
+            if start["line"] == end["line"] {
+                assert!(start["character"].as_u64().unwrap() <= end["character"].as_u64().unwrap());
+            }
+            let enclosing = &occurrence["enclosing_range"];
+            assert!(
+                enclosing["start"]["line"].as_u64().unwrap() <= start["line"].as_u64().unwrap()
+                    && enclosing["end"]["line"].as_u64().unwrap() >= end["line"].as_u64().unwrap()
+            );
+            assert!(occurrence["syntax_kind"].as_str().is_some());
+            assert!(occurrence["scope_depth"].as_u64().is_some());
+            if occurrence["role"] == "reference" {
+                *reference_counts.entry(id.to_string()).or_default() += 1;
+            }
+        }
+    }
+    for symbol in symbols {
+        let id = symbol["symbol"].as_str().unwrap();
+        assert_eq!(
+            symbol["references"].as_u64().unwrap(),
+            *reference_counts.get(id).unwrap_or(&0),
+            "reference count for {id}"
+        );
+    }
+
+    // LSIF producer graph: unique ids, valid edge endpoints, deterministic.
+    let lsif = index.export_lsif();
+    assert_eq!(lsif["kind"], "semalume.lsif");
+    assert_eq!(lsif["lsif_version"], "0.4.0");
+    assert_eq!(lsif["metadata"]["documents"], json!(document_count));
+    let vertices = lsif["vertices"].as_array().unwrap();
+    let edges = lsif["edges"].as_array().unwrap();
+    let mut vertex_ids = std::collections::BTreeSet::new();
+    let mut vertex_types: BTreeMap<u64, String> = BTreeMap::new();
+    for vertex in vertices {
+        let id = vertex["id"].as_u64().unwrap();
+        assert!(vertex_ids.insert(id), "duplicate vertex id {id}");
+        vertex_types.insert(id, vertex["type"].as_str().unwrap().to_string());
+    }
+    let mut edge_ids = std::collections::BTreeSet::new();
+    let mut edge_types = BTreeMap::new();
+    for edge in edges {
+        let id = edge["id"].as_u64().unwrap();
+        assert!(edge_ids.insert(id), "duplicate edge id {id}");
+        let out_v = edge["outV"].as_u64().unwrap();
+        assert!(vertex_types.contains_key(&out_v), "edge outV {out_v} exists");
+        if let Some(list) = edge["inVs"].as_array() {
+            for in_v in list {
+                assert!(vertex_types.contains_key(&in_v.as_u64().unwrap()));
+            }
+        }
+        edge_types.entry(edge["type"].as_str().unwrap().to_string()).or_insert(0u64);
+        *edge_types.get_mut(edge["type"].as_str().unwrap()).unwrap() += 1;
+    }
+    assert!(edge_types.get("contains").copied().unwrap_or(0) >= document_count as u64);
+    assert!(edge_types.get("next").copied().unwrap_or(0) > 0);
+    assert!(edge_types.get("definition").copied().unwrap_or(0) > 0);
+    assert!(edge_types.get("references").copied().unwrap_or(0) > 0);
+    assert!(edge_types.get("item").copied().unwrap_or(0) > 0);
+    assert_eq!(
+        lsif["metadata"]["symbols"].as_u64().unwrap(),
+        edge_types.get("definition").copied().unwrap_or(0)
+    );
+    assert_eq!(lsif, index.export_lsif(), "LSIF export is deterministic");
 }
