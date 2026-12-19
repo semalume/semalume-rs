@@ -183,24 +183,30 @@ impl IncrementalEngine {
     fn build_cst(&self, stream: &TokenStream, text: &str) -> Option<Cst> {
         let language = self.lexicon.language(&self.language)?;
         let entry = stream.entry.clone();
-        let (shape, complete) = match language.grammar.artifact.parse_shape(&entry, text) {
-            Ok(shape) => (Some(shape), true),
-            Err(_) => match language.grammar.artifact.parse_shape_recovering(&entry, text) {
-                Ok(envelope) => {
-                    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
-                        (envelope.get("shape").cloned(), true)
-                    } else {
-                        (
-                            envelope
-                                .get("shape")
-                                .cloned()
-                                .or_else(|| envelope.get("partial").cloned()),
-                            false,
-                        )
+        let (shape, complete) = if language.classification.delegate.is_some() {
+            // Delegate-composed languages tokenize through sub-lexers; the
+            // wrapper grammar's parse tree does not describe those tokens.
+            (None, true)
+        } else {
+            match language.grammar.artifact.parse_shape(&entry, text) {
+                Ok(shape) => (Some(shape), true),
+                Err(_) => match language.grammar.artifact.parse_shape_recovering(&entry, text) {
+                    Ok(envelope) => {
+                        if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+                            (envelope.get("shape").cloned(), true)
+                        } else {
+                            (
+                                envelope
+                                    .get("shape")
+                                    .cloned()
+                                    .or_else(|| envelope.get("partial").cloned()),
+                                false,
+                            )
+                        }
                     }
-                }
-                Err(_) => (None, false),
-            },
+                    Err(_) => (None, false),
+                },
+            }
         };
         Some(cst::build(
             stream,

@@ -71,6 +71,40 @@ fn default_depth() -> usize {
     4
 }
 
+/// A reference to a composed language entry (`language` id + grammar entry).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct LanguageRef {
+    pub language: String,
+    pub entry: String,
+}
+
+fn default_needle() -> String {
+    "other".to_string()
+}
+
+fn default_style() -> String {
+    "auto".to_string()
+}
+
+/// Lexer composition declared by a semantics package:
+/// Pygments `DelegatingLexer` (`delegating`) or `LiterateLexer` (`literate`).
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Delegate {
+    Delegating {
+        root: LanguageRef,
+        language: LanguageRef,
+        #[serde(default = "default_needle")]
+        needle: String,
+    },
+    Literate {
+        base: LanguageRef,
+        tex: LanguageRef,
+        #[serde(default = "default_style")]
+        style: String,
+    },
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct ClassificationArtifact {
     pub kind: String,
@@ -84,6 +118,8 @@ pub struct ClassificationArtifact {
     pub bindings: Vec<Binding>,
     #[serde(default)]
     pub embedded: Vec<Embed>,
+    #[serde(default)]
+    pub delegate: Option<Delegate>,
     pub checksum: String,
 }
 
@@ -171,6 +207,32 @@ impl ClassificationArtifact {
                 _ => embed.selector == capture,
             }
         })
+    }
+
+    /// Dependency language ids this artifact needs for tokenization: embedded
+    /// languages plus delegate composition references (root + language for
+    /// delegating; base + tex for literate). Sorted and deduplicated.
+    pub fn dependency_languages(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .embedded
+            .iter()
+            .map(|embed| embed.language.clone())
+            .collect();
+        if let Some(delegate) = &self.delegate {
+            match delegate {
+                Delegate::Delegating { root, language, .. } => {
+                    ids.push(root.language.clone());
+                    ids.push(language.language.clone());
+                }
+                Delegate::Literate { base, tex, .. } => {
+                    ids.push(base.language.clone());
+                    ids.push(tex.language.clone());
+                }
+            }
+        }
+        ids.sort();
+        ids.dedup();
+        ids
     }
 }
 
@@ -630,4 +692,43 @@ fn dotted_chain(role: &str) -> Vec<String> {
     }
     chain.reverse();
     chain
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn delegate_deserializes_both_kinds() {
+        let delegating: Delegate = serde_json::from_value(serde_json::json!({
+            "kind": "delegating",
+            "root": { "language": "html", "entry": "main" },
+            "language": { "language": "php", "entry": "main" },
+            "needle": "other"
+        }))
+        .unwrap();
+        assert_eq!(
+            delegating,
+            Delegate::Delegating {
+                root: LanguageRef {
+                    language: "html".into(),
+                    entry: "main".into(),
+                },
+                language: LanguageRef {
+                    language: "php".into(),
+                    entry: "main".into(),
+                },
+                needle: "other".into(),
+            }
+        );
+
+        let literate: Delegate = serde_json::from_value(serde_json::json!({
+            "kind": "literate",
+            "base": { "language": "haskell", "entry": "main" },
+            "tex": { "language": "tex", "entry": "main" },
+            "style": "bird"
+        }))
+        .unwrap();
+        assert!(matches!(literate, Delegate::Literate { style, .. } if style == "bird"));
+    }
 }
