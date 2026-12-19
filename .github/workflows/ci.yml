@@ -102,3 +102,20 @@ jobs:
       - name: Release build
         working-directory: semalume-rs
         run: cargo build --release
+
+      - name: Performance budget (warm tokenize)
+        working-directory: semalume-rs
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          cargo build --release --example tokenize_bench
+          ./target/release/examples/tokenize_bench \
+            --grammar "$WORKSPACE/build/artifacts/languages/json/json.parg.json" \
+            --classification "$WORKSPACE/build/artifacts/languages/json/json.smls.json" \
+            --language json \
+            --input "$WORKSPACE/grammars/benchmarks/competitive/json-large.txt" \
+            --iterations 15 --warmup 3 > "$RUNNER_TEMP/tokenize_bench.json"
+          ruby "$WORKSPACE/grammars/tools/check_perf_budget.rb" \
+            --receipt "$RUNNER_TEMP/tokenize_bench.json" \
+            --budgets "$WORKSPACE/grammars/benchmarks/perf-budgets.json"
