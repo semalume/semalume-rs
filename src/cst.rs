@@ -370,6 +370,157 @@ fn create_token_node(nodes: &mut Vec<CstNode>, token: &Token, _input: &str) -> u
     index
 }
 
+
+/// Incrementally splices a previous CST across an edit window: nodes wholly
+/// before `window_start` or at/after `window_old_end` are retained with their
+/// stable ids and (for suffix nodes) shifted spans; nodes overlapping the
+/// window are replaced by fresh token leaves built from `stream` for the new
+/// window; structural ancestors spanning the window are dropped and their
+/// retained descendants are promoted under a rebuilt document root.
+pub fn splice(
+    previous: &Cst,
+    stream: &TokenStream,
+    input: &str,
+    window_start: usize,
+    window_old_end: usize,
+    delta: isize,
+    classification: Option<&ClassificationArtifact>,
+) -> Option<Cst> {
+    if previous.nodes.is_empty() || previous.root >= previous.nodes.len() {
+        return None;
+    }
+    let window_new_end = (window_old_end as isize + delta).clamp(0, input.len() as isize) as usize;
+    let prev_root = previous.root;
+    let mut parent_of = vec![usize::MAX; previous.nodes.len()];
+    for (index, node) in previous.nodes.iter().enumerate() {
+        for &child in &node.children {
+            if child < parent_of.len() {
+                parent_of[child] = index;
+            }
+        }
+    }
+    let keep: Vec<bool> = previous
+        .nodes
+        .iter()
+        .enumerate()
+        .map(|(index, node)| index != prev_root && (node.end <= window_start || node.start >= window_old_end))
+        .collect();
+
+    let mut nodes: Vec<CstNode> = Vec::with_capacity(previous.nodes.len());
+    let mut old_to_new: Vec<Option<usize>> = vec![None; previous.nodes.len()];
+    let mut used_ids: HashMap<u64, u32> = HashMap::new();
+    for (index, node) in previous.nodes.iter().enumerate() {
+        if !keep[index] {
+            continue;
+        }
+        let mut cloned = node.clone();
+        if cloned.start >= window_old_end {
+            cloned.start = (cloned.start as isize + delta) as usize;
+            cloned.end = (cloned.end as isize + delta) as usize;
+        }
+        cloned.children = Vec::new();
+        let new_index = nodes.len();
+        old_to_new[index] = Some(new_index);
+        *used_ids.entry(cloned.id).or_insert(0) += 1;
+        nodes.push(cloned);
+    }
+    for (old_index, node) in previous.nodes.iter().enumerate() {
+        let Some(new_index) = old_to_new[old_index] else {
+            continue;
+        };
+        let mut children: Vec<usize> = node
+            .children
+            .iter()
+            .filter_map(|&child| old_to_new.get(child).copied().flatten())
+            .collect();
+        children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
+        children.dedup();
+        nodes[new_index].children = children;
+    }
+
+    let mut window_leaves: Vec<usize> = Vec::new();
+    for token in &stream.tokens {
+        let start = token.offset;
+        let end = token.offset + token.length;
+        if start < window_start || end > window_new_end || end <= window_start || start >= window_new_end {
+            continue;
+        }
+        let leaf_index = create_token_node(&mut nodes, token, input);
+        if let Some(artifact) = classification {
+            let (role, modifiers) = bind_role(artifact, "", &nodes[leaf_index].kind);
+            if nodes[leaf_index].role.is_none() {
+                nodes[leaf_index].role = Some(role);
+                nodes[leaf_index].modifiers = modifiers;
+            }
+        }
+        let text = input.get(start..end).unwrap_or("");
+        let material = format!(
+            "{}|||{}|{}",
+            nodes[leaf_index].kind,
+            nodes[leaf_index].role.as_deref().unwrap_or(""),
+            text
+        );
+        let base_id = fnv1a(material.as_bytes());
+        let mut id = base_id;
+        let mut salt = 0u32;
+        while used_ids.contains_key(&id) {
+            salt += 1;
+            id = base_id.wrapping_add(fnv1a(&salt.to_le_bytes()));
+        }
+        used_ids.insert(id, 1);
+        nodes[leaf_index].id = id;
+        window_leaves.push(leaf_index);
+    }
+
+    let mut root_children: Vec<usize> = Vec::new();
+    for (old_index, new_opt) in old_to_new.iter().enumerate() {
+        let Some(new_index) = *new_opt else {
+            continue;
+        };
+        let parent = parent_of[old_index];
+        let parent_kept = parent != usize::MAX
+            && parent != prev_root
+            && keep.get(parent).copied().unwrap_or(false);
+        if !parent_kept {
+            root_children.push(new_index);
+        }
+    }
+    root_children.extend(window_leaves.iter().copied());
+    root_children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
+
+    let root_index = nodes.len();
+    let root_base = fnv1a(format!("document||||{input}").as_bytes());
+    let mut root_id = root_base;
+    let mut root_salt = 0u32;
+    while used_ids.contains_key(&root_id) {
+        root_salt += 1;
+        root_id = root_base.wrapping_add(fnv1a(&root_salt.to_le_bytes()));
+    }
+    nodes.push(CstNode {
+        id: root_id,
+        kind: "document".to_string(),
+        field: None,
+        path: None,
+        start: 0,
+        end: input.len(),
+        role: None,
+        modifiers: Vec::new(),
+        language: None,
+        recovery: false,
+        trivia: false,
+        children: root_children,
+    });
+
+    Some(Cst {
+        kind: "semalume.cst",
+        schema_version: "1.0.0",
+        text_hash: text_hash(input),
+        complete: false,
+        root: root_index,
+        nodes,
+    })
+}
+
 impl Cst {
     pub fn to_value(&self) -> Value {
         serde_json::to_value(self).unwrap_or(Value::Null)
