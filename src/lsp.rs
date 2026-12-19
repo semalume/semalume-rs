@@ -36,6 +36,14 @@ struct LspState {
     folding_refresh: bool,
     /// Monotonic id counter for server-to-client requests.
     next_request_id: u64,
+    /// Client supports completion item snippets (`completionItem.snippetSupport`).
+    snippet_support: bool,
+    /// Client supports `SnippetTextEdit` inside workspace edits (LSP 3.18).
+    workspace_snippet_edits: bool,
+    /// Client supports versioned `WorkspaceEdit.documentChanges`.
+    workspace_document_changes: bool,
+    /// Client supports code action kind documentation (LSP 3.18).
+    code_action_documentation: bool,
 }
 
 fn parse_pairs(model: &FormattingModel) -> (Vec<String>, Vec<String>) {
@@ -113,12 +121,26 @@ fn word_start_offset(text: &str, offset: usize) -> usize {
     start
 }
 
-/// Picks inline-completion candidates for the word prefix ending at `offset`.
-/// Returns `(word_start, cursor, candidate)` tuples sorted shortest-first.
-fn inline_completion_candidates(
+fn role_family(role: &str) -> &str {
+    role.split('.').next().unwrap_or(role)
+}
+
+fn is_textual_role_family(family: &str) -> bool {
+    matches!(family, "comment" | "string" | "documentation")
+}
+
+/// Model-aware inline-completion candidates: identifier runs come from the
+/// semantic token stream, so candidates are ranked by the role family of the
+/// token at the cursor (e.g. member access prefers `entity.*` names), and
+/// identifiers that occur only in comments/strings are not suggested in code
+/// context (and vice versa). Returns `(word_start, cursor, candidate)` tuples
+/// sorted best-first.
+fn ranked_inline_candidates(
     text: &str,
     offset: usize,
-    identifiers: &[String],
+    identifiers: &[(String, String)],
+    context_role: Option<&str>,
+    member_access: bool,
 ) -> Vec<(usize, usize, String)> {
     let mut cursor = offset.min(text.len());
     while cursor > 0 && !text.is_char_boundary(cursor) {
@@ -129,21 +151,58 @@ fn inline_completion_candidates(
         return Vec::new();
     }
     let prefix = &text[start..cursor];
+    let context_family = context_role.map(role_family);
     let mut seen: HashSet<String> = HashSet::new();
-    let mut out = Vec::new();
-    for identifier in identifiers {
+    let mut scored: Vec<(u8, usize, String)> = Vec::new();
+    for (identifier, role) in identifiers {
         if identifier.len() <= prefix.len()
             || !identifier.starts_with(prefix)
             || !identifier.chars().all(is_word_char)
         {
             continue;
         }
-        if seen.insert(identifier.clone()) {
-            out.push((start, cursor, identifier.clone()));
+        let family = role_family(role);
+        let allowed = match context_family {
+            Some(context) if is_textual_role_family(context) => {
+                family == context || is_textual_role_family(family)
+            }
+            _ => !is_textual_role_family(family),
+        };
+        if !allowed || !seen.insert(identifier.clone()) {
+            continue;
+        }
+        let priority = if (member_access && family == "entity")
+            || context_family.map(|context| context == family).unwrap_or(false)
+        {
+            0
+        } else {
+            1
+        };
+        scored.push((priority, identifier.len(), identifier.clone()));
+    }
+    scored.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    scored.truncate(5);
+    scored
+        .into_iter()
+        .map(|(_, _, word)| (start, cursor, word))
+        .collect()
+}
+
+/// Escapes `\\`, `$` and `}` for use inside a snippet placeholder default.
+fn escape_snippet_placeholder(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for character in text.chars() {
+        match character {
+            '\\' => out.push_str("\\\\"),
+            '$' => out.push_str("\\$"),
+            '}' => out.push_str("\\}"),
+            _ => out.push(character),
         }
     }
-    out.sort_by(|a, b| a.2.len().cmp(&b.2.len()).then_with(|| a.2.cmp(&b.2)));
-    out.truncate(5);
     out
 }
 
@@ -154,11 +213,17 @@ fn completion_list_payload(
     items: Vec<Value>,
     supported_defaults: &[String],
     apply_kind_support: bool,
+    edit_range: Option<Value>,
 ) -> Value {
     let mut result = json!({"isIncomplete": false, "items": items});
     let supports = |name: &str| supported_defaults.iter().any(|item| item == name);
     let mut defaults = serde_json::Map::new();
     let mut apply_kind = serde_json::Map::new();
+    if supports("editRange") {
+        if let Some(range) = edit_range {
+            defaults.insert("editRange".to_string(), range);
+        }
+    }
     if supports("commitCharacters") {
         defaults.insert("commitCharacters".to_string(), json!([".", ":", "("]));
         if apply_kind_support {
@@ -244,7 +309,7 @@ impl LspState {
         };
         let text = document.text.clone();
         let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
-        let identifiers: Vec<String> = document
+        let identifiers: Vec<(String, String)> = document
             .stream
             .tokens
             .iter()
@@ -252,11 +317,50 @@ impl LspState {
                 document
                     .text
                     .get(token.offset..token.offset + token.length)
-                    .map(identifier_runs)
+                    .map(|slice| {
+                        identifier_runs(slice)
+                            .into_iter()
+                            .map(|word| (word, token.role.clone()))
+                            .collect::<Vec<_>>()
+                    })
                     .unwrap_or_default()
             })
             .collect();
-        let items: Vec<Value> = inline_completion_candidates(&text, offset, &identifiers)
+        let cursor = offset.min(text.len());
+        let context_token = document
+            .stream
+            .tokens
+            .iter()
+            .rev()
+            .find(|token| cursor > token.offset && cursor <= token.offset + token.length)
+            .or_else(|| {
+                document
+                    .stream
+                    .tokens
+                    .iter()
+                    .find(|token| cursor >= token.offset && cursor < token.offset + token.length)
+            });
+        let context_role = context_token.map(|token| token.role.as_str());
+        let word_start = word_start_offset(&text, cursor);
+        let member_access = word_start > 0 && text[..word_start].ends_with('.');
+        let candidates: Vec<(usize, usize, String)> =
+            if let Some(info) = params.pointer("/context/selectedCompletionInfo") {
+                let selected_text = info.get("text").and_then(Value::as_str).unwrap_or("");
+                let (selected_start, selected_end) = match info.get("range") {
+                    Some(range) => self.range_offsets(&text, range),
+                    None => (word_start, cursor),
+                };
+                ranked_inline_candidates(&text, cursor, &identifiers, context_role, member_access)
+                    .into_iter()
+                    .filter(|(_, _, word)| {
+                        word.len() > selected_text.len() && word.starts_with(selected_text)
+                    })
+                    .map(|(_, _, word)| (selected_start, selected_end, word))
+                    .collect()
+            } else {
+                ranked_inline_candidates(&text, cursor, &identifiers, context_role, member_access)
+            };
+        let items: Vec<Value> = candidates
             .into_iter()
             .map(|(start, end, candidate)| {
                 json!({
@@ -468,6 +572,50 @@ impl LspState {
                     )
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
+                self.snippet_support = params
+                    .pointer("/capabilities/textDocument/completion/completionItem/snippetSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.workspace_snippet_edits = params
+                    .pointer("/capabilities/workspace/workspaceEdit/snippetEditSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.workspace_document_changes = params
+                    .pointer("/capabilities/workspace/workspaceEdit/documentChanges")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                self.code_action_documentation = params
+                    .pointer("/capabilities/textDocument/codeAction/documentationSupport")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let mut code_action_provider = json!({
+                    "codeActionKinds": [
+                        "quickfix",
+                        "source.fixAll.semalume",
+                        "refactor.rewrite.semalume"
+                    ],
+                    "resolveProvider": true,
+                });
+                if self.code_action_documentation {
+                    code_action_provider["documentation"] = json!([
+                        {
+                            "kind": "source.fixAll.semalume",
+                            "command": {
+                                "title": "Format the document using the Semalume formatting model",
+                                "command": "semalume.documentation",
+                                "arguments": ["source.fixAll.semalume"],
+                            },
+                        },
+                        {
+                            "kind": "refactor.rewrite.semalume",
+                            "command": {
+                                "title": "Wrap the selection using the Semalume formatting model pairs",
+                                "command": "semalume.documentation",
+                                "arguments": ["refactor.rewrite.semalume"],
+                            },
+                        },
+                    ]);
+                }
                 let mut capabilities = json!({
                     "positionEncoding": self.encoding.name(),
                     "textDocumentSync": {"openClose": true, "change": 2, "save": {"includeText": false}},
@@ -492,14 +640,17 @@ impl LspState {
                     "foldingRangeProvider": true,
                     "selectionRangeProvider": true,
                     "inlayHintProvider": {"resolveProvider": true},
-                    "codeActionProvider": {"codeActionKinds": ["quickfix", "source.fixAll.semalume"], "resolveProvider": true},
+                    "codeActionProvider": code_action_provider,
                     "documentLinkProvider": {"resolveProvider": true},
                     "codeLensProvider": {"resolveProvider": true},
                     "documentFormattingProvider": true,
                     "documentRangeFormattingProvider": true,
                     "documentOnTypeFormattingProvider": {"firstTriggerCharacter": "\n", "moreTriggerCharacter": ["}", "]", ")", ";"]},
                     "callHierarchyProvider": false,
-                    "workspace": {"workspaceFolders": {"supported": true, "changeNotifications": false}},
+                    "workspace": {
+                        "workspaceFolders": {"supported": true, "changeNotifications": false},
+                        "textDocumentContent": {"schemes": ["file", "semalume"]},
+                    },
                 });
                 if self.lsp319 {
                     capabilities["experimental"] = json!({
@@ -830,12 +981,36 @@ impl LspState {
                         }
                     }
                 }
+                if self.snippet_support {
+                    let model = self.model_for();
+                    for pair in &model.constructs.pairs {
+                        let label = format!("{}{}", pair.open, pair.close);
+                        if seen.insert(format!("snippet:{label}")) {
+                            items.push(json!({
+                                "label": label,
+                                "kind": 15,
+                                "detail": "semalume snippet",
+                                "filterText": pair.open,
+                                "insertText": format!("{}${{1}}{}", pair.open, pair.close),
+                                "insertTextFormat": 2,
+                                "data": {"kind": "snippet", "pair": label},
+                            }));
+                        }
+                    }
+                }
+                let edit_range = self.engine.document(uri).and_then(|document| {
+                    let position = params.get("position")?;
+                    let offset = self.offset_of(&document.text, position);
+                    let start = word_start_offset(&document.text, offset);
+                    Some(self.range_value(&document.text, start, offset))
+                });
                 respond(
                     &mut out,
                     completion_list_payload(
                         items,
                         &self.completion_item_defaults,
                         self.completion_apply_kind,
+                        edit_range,
                     ),
                 );
             }
@@ -1158,6 +1333,13 @@ impl LspState {
                     .unwrap_or("");
                 respond(&mut out, Value::Array(self.on_type_edits(uri, &params)));
             }
+            "workspace/textDocumentContent" => {
+                let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
+                match self.engine.document(uri) {
+                    Some(document) => respond(&mut out, json!({"text": document.text})),
+                    None => respond_error(&mut out, -32602, &format!("unknown text document: {uri}")),
+                }
+            }
             "workspace/didChangeConfiguration" | "workspace/didChangeWatchedFiles" | "workspace/didChangeWorkspaceFolders" | "textDocument/willSave" => {}
             _ => {
                 respond_error(&mut out, -32601, &format!("method not found: {method}"));
@@ -1376,7 +1558,6 @@ impl LspState {
         // its recovered text unchanged is a no-op, so offer a model inspection
         // command instead.
         if let Some(range) = params.get("range") {
-            let _ = range;
             let document_uri = self.engine.document(uri).map(|document| document.uri.clone());
             if let Some(document_uri) = document_uri {
                 let diagnostics = self.diagnostics(uri);
@@ -1392,6 +1573,63 @@ impl LspState {
                                 "arguments": [document_uri, diagnostic.get("code")],
                             },
                         }));
+                    }
+                }
+            }
+            if let Some(document) = self.engine.document(uri).cloned() {
+                let (start, end) = self.range_offsets(&document.text, range);
+                if start < end && end <= document.text.len() {
+                    let original = &document.text[start..end];
+                    let range_value = self.range_value(&document.text, start, end);
+                    let model = self.model_for();
+                    for pair in &model.constructs.pairs {
+                        let title = format!("Wrap selection in {}...{}", pair.open, pair.close);
+                        if self.workspace_snippet_edits {
+                            let snippet = format!(
+                                "{}${{1:{}}}{}",
+                                pair.open,
+                                escape_snippet_placeholder(original),
+                                pair.close
+                            );
+                            actions.push(json!({
+                                "title": title,
+                                "kind": "refactor.rewrite.semalume",
+                                "edit": {
+                                    "documentChanges": [{
+                                        "textDocument": {"uri": uri, "version": document.version},
+                                        "edits": [{
+                                            "range": range_value,
+                                            "snippet": {"kind": "snippet", "value": snippet},
+                                        }],
+                                    }],
+                                },
+                            }));
+                        } else if self.workspace_document_changes {
+                            actions.push(json!({
+                                "title": title,
+                                "kind": "refactor.rewrite.semalume",
+                                "edit": {
+                                    "documentChanges": [{
+                                        "textDocument": {"uri": uri, "version": document.version},
+                                        "edits": [{
+                                            "range": range_value,
+                                            "newText": format!("{}{}{}", pair.open, original, pair.close),
+                                        }],
+                                    }],
+                                },
+                            }));
+                        } else {
+                            actions.push(json!({
+                                "title": title,
+                                "kind": "refactor.rewrite.semalume",
+                                "edit": {
+                                    "changes": {uri: [{
+                                        "range": range_value,
+                                        "newText": format!("{}{}{}", pair.open, original, pair.close),
+                                    }]},
+                                },
+                            }));
+                        }
                     }
                 }
             }
@@ -1517,6 +1755,10 @@ pub fn serve(
         completion_apply_kind: false,
         folding_refresh: false,
         next_request_id: 0,
+        snippet_support: false,
+        workspace_snippet_edits: false,
+        workspace_document_changes: false,
+        code_action_documentation: false,
     };
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
@@ -1555,6 +1797,10 @@ mod tests {
             completion_apply_kind: false,
             folding_refresh: false,
             next_request_id: 0,
+            snippet_support: false,
+            workspace_snippet_edits: false,
+            workspace_document_changes: false,
+            code_action_documentation: false,
         }
     }
 
@@ -1610,22 +1856,66 @@ mod tests {
     }
 
     #[test]
-    fn inline_completion_candidates_complete_identifier_prefixes() {
+    fn ranked_inline_candidates_complete_identifier_prefixes_and_respect_roles() {
         let text = "let alpha = al";
-        let candidates = inline_completion_candidates(
-            text,
-            text.len(),
-            &["alpha".to_string(), "beta".to_string(), "alpha".to_string()],
-        );
+        let identifiers = vec![
+            ("alpha".to_string(), "entity.name.variable".to_string()),
+            ("beta".to_string(), "entity.name.variable".to_string()),
+            ("alpha".to_string(), "entity.name.variable".to_string()),
+        ];
+        let candidates = ranked_inline_candidates(text, text.len(), &identifiers, None, false);
         assert_eq!(candidates.len(), 1);
         assert_eq!(candidates[0].0, 12);
         assert_eq!(candidates[0].1, text.len());
         assert_eq!(candidates[0].2, "alpha");
         // No prefix (cursor after a space) yields no candidates.
         let spaced = "let alpha = ";
-        assert!(inline_completion_candidates(spaced, spaced.len(), &["alpha".to_string()]).is_empty());
+        assert!(ranked_inline_candidates(spaced, spaced.len(), &identifiers, None, false).is_empty());
         // Prefix with no matching identifier yields none.
-        assert!(inline_completion_candidates("zz", 2, &["alpha".to_string()]).is_empty());
+        assert!(ranked_inline_candidates("zz", 2, &identifiers, None, false).is_empty());
+
+        // String/comment words are not suggested in code context, and the
+        // cursor's role family wins ranking.
+        let mixed = vec![
+            ("alpha".to_string(), "string.quoted.double".to_string()),
+            ("alpine".to_string(), "entity.name.function".to_string()),
+        ];
+        let code_candidates = ranked_inline_candidates(
+            "al",
+            2,
+            &mixed,
+            Some("keyword.control"),
+            false,
+        );
+        assert_eq!(
+            code_candidates.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+            vec!["alpine"]
+        );
+        let string_candidates = ranked_inline_candidates(
+            "al",
+            2,
+            &mixed,
+            Some("string.quoted.double"),
+            false,
+        );
+        assert_eq!(
+            string_candidates.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+            vec!["alpha"]
+        );
+        let member_candidates = ranked_inline_candidates(
+            "x.al",
+            4,
+            &[
+                ("alpha".to_string(), "entity.name.function".to_string()),
+                ("alps".to_string(), "entity.name.label".to_string()),
+            ],
+            Some("punct"),
+            true,
+        );
+        assert_eq!(
+            member_candidates.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+            vec!["alps", "alpha"]
+        );
     }
 
     #[test]
@@ -1646,18 +1936,29 @@ mod tests {
         assert_eq!(word_start_offset(text, text.len()), 2);
         // Offset inside the multi-byte character clamps to its start.
         assert_eq!(word_start_offset(text, 6), 2);
-        let candidates = inline_completion_candidates("café", 3, &["café".to_string()]);
+        let candidates = ranked_inline_candidates(
+            "café",
+            3,
+            &[("café".to_string(), "entity.name.other".to_string())],
+            None,
+            false,
+        );
         assert_eq!(candidates, vec![(0, 3, "café".to_string())]);
     }
 
     #[test]
     fn completion_list_defaults_and_apply_kind_are_client_gated() {
         let items = vec![json!({"label": "alpha", "data": {"role": "text"}})];
-        let plain = completion_list_payload(items.clone(), &[], false);
+        let plain = completion_list_payload(items.clone(), &[], false, None);
         assert!(plain.get("itemDefaults").is_none());
         assert!(plain.get("applyKind").is_none());
 
-        let defaults_only = completion_list_payload(items.clone(), &["commitCharacters".to_string()], false);
+        let defaults_only = completion_list_payload(
+            items.clone(),
+            &["commitCharacters".to_string()],
+            false,
+            None,
+        );
         assert_eq!(
             defaults_only["itemDefaults"]["commitCharacters"],
             json!([".", ":", "("])
@@ -1672,6 +1973,7 @@ mod tests {
                 "insertTextFormat".to_string(),
             ],
             true,
+            None,
         );
         assert_eq!(with_apply_kind["itemDefaults"]["insertTextFormat"], json!(1));
         // ApplyKind.Replace = 1 for commitCharacters, Merge = 2 for data.
@@ -1697,5 +1999,73 @@ mod tests {
             "result": null,
         }));
         assert!(responses.is_empty());
+    }
+
+    #[test]
+    fn snippet_placeholders_escape_special_characters() {
+        assert_eq!(escape_snippet_placeholder("a$b}c\\"), "a\\$b\\}c\\\\");
+    }
+
+    #[test]
+    fn completion_defaults_support_edit_range() {
+        let payload = completion_list_payload(
+            vec![json!({"label": "alpha"})],
+            &["editRange".to_string()],
+            false,
+            Some(json!({"start": {"line": 0, "character": 0}, "end": {"line": 0, "character": 2}})),
+        );
+        assert_eq!(
+            payload["itemDefaults"]["editRange"]["end"]["character"],
+            json!(2)
+        );
+        assert!(payload.get("applyKind").is_none());
+    }
+
+    #[test]
+    fn initialize_tracks_lsp318_client_capabilities() {
+        let mut state = empty_state();
+        let responses = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "initialize",
+            "params": {
+                "capabilities": {
+                    "textDocument": {
+                        "completion": {"completionItem": {"snippetSupport": true}},
+                        "codeAction": {"documentationSupport": true},
+                    },
+                    "workspace": {
+                        "workspaceEdit": {"documentChanges": true, "snippetEditSupport": true}
+                    }
+                }
+            }
+        }));
+        let capabilities = &responses[0]["result"]["capabilities"];
+        let documentation = capabilities["codeActionProvider"]["documentation"]
+            .as_array()
+            .expect("code action kind documentation");
+        assert!(documentation
+            .iter()
+            .any(|entry| entry["kind"] == json!("refactor.rewrite.semalume")));
+        assert_eq!(
+            capabilities["workspace"]["textDocumentContent"]["schemes"],
+            json!(["file", "semalume"])
+        );
+        assert!(state.snippet_support);
+        assert!(state.workspace_snippet_edits);
+        assert!(state.workspace_document_changes);
+        assert!(state.code_action_documentation);
+    }
+
+    #[test]
+    fn workspace_text_document_content_requires_an_open_document() {
+        let mut state = empty_state();
+        let responses = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "workspace/textDocumentContent",
+            "params": {"uri": "file:///missing.json"}
+        }));
+        assert_eq!(responses[0]["error"]["code"], json!(-32602));
     }
 }
