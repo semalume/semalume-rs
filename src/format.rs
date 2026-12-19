@@ -424,7 +424,7 @@ fn significant<'a>(stream: &'a TokenStream, input: &'a str) -> Vec<SigToken<'a>>
         let Some(text) = input.get(token.offset..token.offset + token.length) else {
             continue;
         };
-        if token.role == "whitespace" {
+        if token.role == "whitespace" || text.chars().all(char::is_whitespace) {
             continue;
         }
         let blank_before = previous_end
