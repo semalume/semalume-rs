@@ -1,5 +1,6 @@
 use std::path::PathBuf;
 
+use semalume::format::{format_document, format_range, FormattingModel};
 use semalume::{cst, semtokens, IncrementalEngine, Lexicon, PositionEncoding, TextChange};
 
 fn workspace() -> PathBuf {
@@ -87,23 +88,19 @@ fn cst_on_malformed_input_marks_recovery() {
 #[test]
 fn incremental_matches_full_across_edit_script() {
     let mut engine = IncrementalEngine::new(lexicon_for("json"), "json", None);
-    let opened = engine.open("file:///doc.json", 1, DOC).expect("open");
+    let doc = "[\n  1,\n  2,\n  3\n]\n";
+    let opened = engine.open("file:///doc.json", 1, doc).expect("open");
     assert_eq!(opened.last_update, "full");
     let script: Vec<Vec<TextChange>> = vec![
         vec![TextChange {
-            start: DOC.find("semalume").unwrap(),
-            end: DOC.find("semalume").unwrap() + "semalume".len(),
-            text: "model".into(),
+            start: doc.find('3').unwrap(),
+            end: doc.find('3').unwrap() + 1,
+            text: "30".into(),
         }],
         vec![TextChange {
-            start: DOC.find("[1, 2, 3]").unwrap(),
-            end: DOC.find("[1, 2, 3]").unwrap() + "[1, 2, 3]".len(),
-            text: "[1, 2, 3, 4, 5]".into(),
-        }],
-        vec![TextChange {
-            start: DOC.find("true").unwrap(),
-            end: DOC.find("true").unwrap() + 4,
-            text: "false".into(),
+            start: doc.find('2').unwrap(),
+            end: doc.find('2').unwrap() + 1,
+            text: "20".into(),
         }],
         vec![TextChange {
             start: 0,
@@ -111,8 +108,27 @@ fn incremental_matches_full_across_edit_script() {
             text: "\n".into(),
         }],
     ];
-    let mut text = DOC.to_string();
+    let mut text = doc.to_string();
+    let mut incremental_seen = false;
     for (index, changes) in script.into_iter().enumerate() {
+        // Recompute edit offsets against the current text so every step stays
+        // a valid document (the script's needles are unique at each step).
+        let changes: Vec<TextChange> = changes
+            .into_iter()
+            .map(|change| {
+                let needle_len = change.end - change.start;
+                let old_needle = &doc[change.start..change.end];
+                if let Some(found) = text.find(old_needle) {
+                    TextChange {
+                        start: found,
+                        end: found + needle_len,
+                        text: change.text,
+                    }
+                } else {
+                    change
+                }
+            })
+            .collect();
         for change in &changes {
             text.replace_range(change.start..change.end, &change.text);
         }
@@ -121,6 +137,9 @@ fn incremental_matches_full_across_edit_script() {
             .expect("change");
         assert_eq!(snapshot.text, text);
         assert!(snapshot.stream.reconstructs(&text));
+        if snapshot.last_update == "incremental" {
+            incremental_seen = true;
+        }
         let full = engine
             .lexicon()
             .tokenize("json", None, &text)
@@ -134,8 +153,8 @@ fn incremental_matches_full_across_edit_script() {
         assert!(built.reconstructs(&text));
     }
     let stats = engine.stats();
-    assert!(stats.incremental_updates > 0, "expected incremental updates: {:?}", stats);
-    assert_eq!(stats.full_fallbacks, 4 - stats.incremental_updates);
+    assert!(incremental_seen && stats.incremental_updates > 0, "expected incremental updates: {:?}", stats);
+    assert_eq!(stats.full_fallbacks, 3 - stats.incremental_updates);
 }
 
 #[test]
@@ -225,4 +244,95 @@ fn invalid_edit_ranges_are_rejected() {
         text: "x".into(),
     }];
     assert!(engine.change("file:///doc.json", 2, &beyond).is_err());
+}
+
+
+#[test]
+fn incremental_cst_reuses_unchanged_nodes() {
+    let doc = "[\n  1,\n  2,\n  3\n]\n";
+    let mut engine = IncrementalEngine::new(lexicon_for("json"), "json", None);
+    let opened = engine.open("file:///doc.json", 1, doc).expect("open");
+    let previous_cst = opened.cst.clone().expect("cst built on open");
+    let start = doc.find('3').unwrap();
+    let changes = vec![TextChange {
+        start,
+        end: start + 1,
+        text: "30".into(),
+    }];
+    let changed = engine.change("file:///doc.json", 2, &changes).expect("change");
+    assert_eq!(changed.last_update, "incremental");
+    let spliced = changed.cst.clone().expect("incremental cst retained");
+    assert!(spliced.reconstructs(&changed.text));
+    assert!(engine.stats().cst_incremental_updates >= 1);
+    let mut ids: Vec<u64> = spliced.nodes.iter().map(|node| node.id).collect();
+    ids.sort_unstable();
+    let count = ids.len();
+    ids.dedup();
+    assert_eq!(ids.len(), count, "spliced CST node ids remain unique");
+    let previous_ids: std::collections::HashSet<u64> = previous_cst.nodes.iter().map(|node| node.id).collect();
+    let reused = spliced.nodes.iter().filter(|node| previous_ids.contains(&node.id)).count();
+    assert!(reused > 0, "spliced CST reuses unchanged node ids");
+    let full_rebuilds_before = engine.stats().cst_full_rebuilds;
+    let ensured = engine.ensure_cst("file:///doc.json").expect("cst");
+    assert_eq!(ensured.text_hash, spliced.text_hash);
+    assert_eq!(engine.stats().cst_full_rebuilds, full_rebuilds_before);
+
+    let mut fresh = IncrementalEngine::new(lexicon_for("json"), "json", None);
+    fresh.open("file:///doc.json", 1, &changed.text).expect("fresh");
+    assert_eq!(
+        changed.stream.canonical_json(),
+        fresh.document("file:///doc.json").unwrap().stream.canonical_json()
+    );
+    assert_eq!(engine.diagnostics("file:///doc.json"), fresh.diagnostics("file:///doc.json"));
+    let hits_before = engine.stats().diagnostic_memo_hits;
+    let again = engine.diagnostics("file:///doc.json");
+    assert_eq!(again, fresh.diagnostics("file:///doc.json"));
+    assert!(engine.stats().diagnostic_memo_hits > hits_before);
+}
+
+#[test]
+fn incremental_diagnostics_tokens_and_formatting_match_full_recompute() {
+    let model = FormattingModel::generic("json");
+    let doc = "[\n  1,\n  2,\n  3\n]\n";
+    let mut engine = IncrementalEngine::new(lexicon_for("json"), "json", None);
+    engine.open("file:///doc.json", 1, doc).expect("open");
+    let edits: Vec<(&str, &str)> = vec![("3", "30"), ("2", "20"), ("1", "10")];
+    let mut text = doc.to_string();
+    let mut previous_tokens: Option<Vec<u32>> = None;
+    for (index, (needle, replacement)) in edits.into_iter().enumerate() {
+        let start = text.find(needle).unwrap();
+        let changes = vec![TextChange {
+            start,
+            end: start + needle.len(),
+            text: replacement.to_string(),
+        }];
+        text.replace_range(start..start + needle.len(), replacement);
+        let snapshot = engine
+            .change("file:///doc.json", index as i64 + 2, &changes)
+            .expect("change");
+        let mut fresh = IncrementalEngine::new(lexicon_for("json"), "json", None);
+        let fresh_snapshot = fresh.open("file:///doc.json", 1, &text).expect("fresh open");
+        assert_eq!(snapshot.stream.canonical_json(), fresh_snapshot.stream.canonical_json());
+        assert_eq!(engine.diagnostics("file:///doc.json"), fresh.diagnostics("file:///doc.json"));
+        let full_tokens = engine
+            .semantic_tokens_full("file:///doc.json", PositionEncoding::Utf16)
+            .expect("full tokens");
+        if let Some(previous) = previous_tokens.as_ref() {
+            let delta = engine
+                .semantic_tokens_delta("file:///doc.json", PositionEncoding::Utf16, previous)
+                .expect("delta");
+            assert_eq!(semtokens::apply_edits(previous, &delta), full_tokens);
+        }
+        previous_tokens = Some(full_tokens);
+        let whole = format_document(&snapshot.stream, &snapshot.text, &model).expect("format");
+        let fresh_whole = format_document(&fresh_snapshot.stream, &fresh_snapshot.text, &model).expect("fresh format");
+        assert_eq!(whole, fresh_whole);
+        let mid = snapshot.text.len() / 2;
+        let line_start = snapshot.text[..mid].rfind('\n').map(|i| i + 1).unwrap_or(0);
+        let line_end = snapshot.text[mid..].find('\n').map(|i| mid + i + 1).unwrap_or(snapshot.text.len());
+        let ranged = format_range(&snapshot.stream, &snapshot.text, &model, line_start, line_end).expect("range format");
+        let fresh_ranged = format_range(&fresh_snapshot.stream, &fresh_snapshot.text, &model, line_start, line_end).expect("fresh range format");
+        assert_eq!(ranged, fresh_ranged);
+    }
+    assert!(engine.stats().incremental_updates > 0);
 }

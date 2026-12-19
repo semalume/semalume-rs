@@ -22,7 +22,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   recovery, stable content-addressed ids).
 - `incremental` — `IncrementalEngine`: versioned documents, UTF-8-validated edits, Salsa-style
   revision invalidation over a content-addressed memo table, conservative windowed incremental
-  tokenization with full-fallback reporting, semantic-token full/range/delta.
+  tokenization with full-fallback reporting, retained lossless-CST window splicing with stable
+  node-id reuse (`cst::splice`), memoized diagnostics, semantic-token full/range/delta.
+  `examples/incremental_bench.rs` measures full vs incremental edit/CST/diagnostics/delta
+  latency with a tree-sitter-json baseline (receipt: `grammars/receipts/incremental-benchmark.json`).
 - `semantic_lint` — declarative semantic-lint profiles (`*.smll.json`, kind
   `semalume.semantic-lint`): data-driven rules over CST capture/path selectors with generic
   analysis kinds (`duplicate-declaration`, `unresolved-reference`, `cycle`, `label-pattern`,

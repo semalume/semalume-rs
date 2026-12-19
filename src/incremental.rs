@@ -25,6 +25,13 @@ pub struct TextChange {
     pub text: String,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct SpliceInfo {
+    window_start: usize,
+    window_old_end: usize,
+    delta: isize,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EngineStats {
     pub queries: u64,
@@ -37,6 +44,9 @@ pub struct EngineStats {
     pub full_fallbacks: u64,
     pub expanded_windows: u64,
     pub window_verifications: u64,
+    pub cst_incremental_updates: u64,
+    pub cst_full_rebuilds: u64,
+    pub diagnostic_memo_hits: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +78,7 @@ pub struct IncrementalEngine {
     entry: Option<String>,
     documents: HashMap<String, DocumentSnapshot>,
     memo: HashMap<String, MemoEntry>,
+    diagnostic_memo: HashMap<String, Vec<Diagnostic>>,
     revision: u64,
     stats: EngineStats,
 }
@@ -80,6 +91,7 @@ impl IncrementalEngine {
             entry: entry.map(str::to_string),
             documents: HashMap::new(),
             memo: HashMap::new(),
+            diagnostic_memo: HashMap::new(),
             revision: 1,
             stats: EngineStats::default(),
         }
@@ -136,6 +148,7 @@ impl IncrementalEngine {
         self.revision += 1;
         self.stats.invalidations += 1;
         self.memo.clear();
+        self.diagnostic_memo.clear();
         for document in self.documents.values_mut() {
             document.cst = None;
         }
@@ -291,9 +304,27 @@ impl IncrementalEngine {
             changed_new_end,
         );
         let (stream, cst, last_update) = match outcome {
-            Some(stream) => {
+            Some((stream, splice)) => {
                 self.stats.incremental_updates += 1;
-                (stream, None, "incremental".to_string())
+                let reused = if self.lexicon.semantic_lint(&self.language).is_none() {
+                    previous.cst.as_ref().and_then(|previous_cst| {
+                        crate::cst::splice(
+                            previous_cst,
+                            &stream,
+                            &new_text,
+                            splice.window_start,
+                            splice.window_old_end,
+                            splice.delta,
+                            self.lexicon.classification(&self.language),
+                        )
+                    })
+                } else {
+                    None
+                };
+                if reused.is_some() {
+                    self.stats.cst_incremental_updates += 1;
+                }
+                (stream, reused, "incremental".to_string())
             }
             None => {
                 self.stats.full_fallbacks += 1;
@@ -306,7 +337,7 @@ impl IncrementalEngine {
                 new_hash.clone(),
                 MemoEntry {
                     stream: stream.clone(),
-                    cst: None,
+                    cst: cst.clone(),
                     revision: self.revision,
                 },
             );
@@ -337,6 +368,7 @@ impl IncrementalEngine {
         if let Some(cst) = &document.cst {
             return Ok(cst.clone());
         }
+        self.stats.cst_full_rebuilds += 1;
         let built = self
             .build_cst(&document.stream, &document.text)
             .ok_or_else(|| SemalumeError::UnknownLanguage {
@@ -372,9 +404,17 @@ impl IncrementalEngine {
         let Some(document) = self.documents.get(uri).cloned() else {
             return Vec::new();
         };
+        if let Some(cached) = self.diagnostic_memo.get(&document.text_hash) {
+            self.stats.diagnostic_memo_hits += 1;
+            return cached.clone();
+        }
         let mut out = document.stream.diagnostics.clone();
         let lint = self.semantic_diagnostics(uri);
         if lint.is_empty() {
+            if self.diagnostic_memo.len() >= 64 {
+                self.diagnostic_memo.clear();
+            }
+            self.diagnostic_memo.insert(document.text_hash.clone(), out.clone());
             return out;
         }
         let index = LineIndex::new(&document.text);
@@ -396,6 +436,10 @@ impl IncrementalEngine {
                 end_column: Some(end_pos.character as usize + 1),
             });
         }
+        if self.diagnostic_memo.len() >= 64 {
+            self.diagnostic_memo.clear();
+        }
+        self.diagnostic_memo.insert(document.text_hash.clone(), out.clone());
         out
     }
 
@@ -446,7 +490,7 @@ impl IncrementalEngine {
         changed_start: usize,
         changed_old_end: usize,
         _changed_new_end: usize,
-    ) -> Option<TokenStream> {
+    ) -> Option<(TokenStream, SpliceInfo)> {
         let old_text = &previous.text;
         if old_text.is_empty() || new_text.is_empty() {
             return None;
@@ -478,13 +522,11 @@ impl IncrementalEngine {
                 .max();
             let mut changed = false;
             if let Some(start) = crossing_start {
-                let line = old_index.line_of_offset(start);
-                window_start = old_index.line_start(line).unwrap_or(0);
+                window_start = start.min(window_start);
                 changed = true;
             }
             if let Some(end) = crossing_end {
-                let line = old_index.line_of_offset(end.saturating_sub(1));
-                window_old_end = old_index.line_end(old_text, line);
+                window_old_end = end.max(window_old_end);
                 changed = true;
             }
             if !changed {
@@ -545,6 +587,24 @@ impl IncrementalEngine {
             .lexicon
             .tokenize(&self.language, self.entry.as_deref(), new_window)
             .ok()?;
+        // When the previous document was clean, an edit that introduces
+        // recovery tokens can make the full-document parse fail outside the
+        // window too (recovery spans are context-sensitive): fall back.
+        let previous_had_recovery = previous.stream.tokens.iter().any(|token| {
+            matches!(token.role.as_str(), "invalid" | "unparsed")
+                || token.modifiers.iter().any(|modifier| modifier == "recovered")
+        }) || previous.stream.diagnostics.iter().any(|diagnostic| {
+            matches!(diagnostic.code.as_str(), "parse-recovery" | "parse-failed")
+        });
+        let new_has_recovery = new_tokens.tokens.iter().any(|token| {
+            matches!(token.role.as_str(), "invalid" | "unparsed")
+                || token.modifiers.iter().any(|modifier| modifier == "recovered")
+        }) || new_tokens.diagnostics.iter().any(|diagnostic| {
+            matches!(diagnostic.code.as_str(), "parse-recovery" | "parse-failed")
+        });
+        if previous_had_recovery || new_has_recovery {
+            return None;
+        }
         // Splice: unchanged prefix tokens, re-tokenized window, shifted suffix.
         let mut tokens: Vec<Token> = Vec::new();
         for token in &previous.stream.tokens {
@@ -603,7 +663,14 @@ impl IncrementalEngine {
             return None;
         }
         let _ = new_index;
-        Some(stream)
+        Some((
+            stream,
+            SpliceInfo {
+                window_start,
+                window_old_end,
+                delta,
+            },
+        ))
     }
 
     pub fn memo_json(&self) -> Value {
