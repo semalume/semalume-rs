@@ -63,7 +63,7 @@ jobs:
           # integration tests (json, markdown, adoc, express).
           ruby - "$WORKSPACE" > "$RUNNER_TEMP/languages.txt" <<'RUBY'
           workspace = ARGV[0]
-          queue = %w[json markdown adoc express html css javascript]
+          queue = %w[json markdown adoc express html css javascript typescript java c cpp go rust php]
           seen = {}
           until queue.empty?
             id = queue.shift

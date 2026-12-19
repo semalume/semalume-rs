@@ -293,7 +293,19 @@ fn block_formatting_corpus_fixtures() {
         .join("grammars")
         .join("formatting")
         .join("corpus");
-    for language in ["markdown", "adoc"] {
+    for language in [
+        "markdown",
+        "adoc",
+        "javascript",
+        "typescript",
+        "css",
+        "java",
+        "c",
+        "cpp",
+        "go",
+        "rust",
+        "php",
+    ] {
         let fixture_path = corpus_dir.join(format!("{language}.json"));
         let fixture_text = std::fs::read_to_string(&fixture_path)
             .unwrap_or_else(|error| panic!("read {}: {error}", fixture_path.display()));
@@ -335,4 +347,34 @@ fn block_formatting_corpus_fixtures() {
             assert_eq!(formatted, expected, "{language}/on_type/{}", case["name"]);
         }
     }
+}
+
+#[test]
+fn whitespace_only_tokens_of_text_role_are_trivia() {
+    // Rouge-heritage grammars classify spaces as `text`, not `whitespace`;
+    // the formatter must still treat whitespace-only tokens as trivia.
+    let lexicon = block_lexicon("javascript");
+    let model = block_model("javascript");
+    let input = "const a=[1,2,3];\n";
+    let stream = lexicon.tokenize("javascript", None, input).unwrap();
+    assert!(
+        stream.tokens.iter().any(|token| {
+            token.role == "text"
+                && token.length > 0
+                && input[token.offset..token.offset + token.length]
+                    .chars()
+                    .all(char::is_whitespace)
+        }),
+        "expected whitespace-only tokens classified with the text role"
+    );
+    let edits = format_document(&stream, input, &model).unwrap();
+    assert_eq!(edits.len(), 1);
+    let formatted = apply_edits(input, &edits);
+    assert_eq!(formatted, "const a =[1, 2, 3];\n");
+    assert_eq!(
+        non_whitespace_signature(input),
+        non_whitespace_signature(&formatted)
+    );
+    let again = lexicon.tokenize("javascript", None, &formatted).unwrap();
+    assert!(format_document(&again, &formatted, &model).unwrap().is_empty());
 }
