@@ -1,11 +1,11 @@
 use std::io::Write;
 use std::path::PathBuf;
 
+use semalume::bundle::{Bundle, CollectionManifest, Lockfile};
+use semalume::cache::Cache;
 use semalume::format::{
     apply_edits, format_document, format_on_type, format_range, FormattingModel,
 };
-use semalume::bundle::{Bundle, CollectionManifest, Lockfile};
-use semalume::cache::Cache;
 use semalume::present::{
     render_docx, render_docx_xml, render_editor_tokens, render_latex, render_pdf,
     render_presentation_json, StyleContext,
@@ -37,6 +37,7 @@ fn usage() -> ! {
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
            mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
            smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
+           tailor    --language ID --deep-grammar FILE --vocabulary FILE [--deep-corpus FILE] [--semalume-corpus FILE] [--lite-grammar G --lite-classification C] [--out-dir DIR] [--grammar-name NAME]\n\
            version\n\
          artifact resolution (instead of explicit --grammar/--classification):\n\
            --bundle <semalume.bundle.json> --language <id>\n\
@@ -324,9 +325,9 @@ fn load_theme(args: &Args) -> Result<ThemeArtifact, String> {
         let resolved = bundle
             .resolve_theme(requested, None)
             .map_err(|error| error.to_string())?;
-        let theme_path = resolved.theme_path().ok_or_else(|| {
-            format!("theme `{requested}` has no theme file in the bundle")
-        })?;
+        let theme_path = resolved
+            .theme_path()
+            .ok_or_else(|| format!("theme `{requested}` has no theme file in the bundle"))?;
         return ThemeArtifact::load(theme_path).map_err(|error| error.to_string());
     }
     if args.get("cache").is_some() {
@@ -367,8 +368,7 @@ fn load_vocabulary(args: &Args) -> Result<Vocabulary, String> {
         let path = cache.vocabulary_path().map_err(|error| error.to_string())?;
         return Vocabulary::load(&path).map_err(|error| error.to_string());
     }
-    Vocabulary::load(&PathBuf::from(args.require("vocabulary")))
-        .map_err(|error| error.to_string())
+    Vocabulary::load(&PathBuf::from(args.require("vocabulary"))).map_err(|error| error.to_string())
 }
 
 fn load_format_model(args: &Args, language: &str) -> Result<FormattingModel, String> {
@@ -376,6 +376,231 @@ fn load_format_model(args: &Args, language: &str) -> Result<FormattingModel, Str
         Some(path) => FormattingModel::load(&PathBuf::from(path)),
         None => Ok(FormattingModel::generic(language)),
     }
+}
+
+fn read_role_cases_from_semalume_corpus(
+    path: &str,
+) -> Result<Vec<semalume::tailor::AlignmentCase>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read Semalume corpus: {error}"))?;
+    let value: serde_json::Value =
+        serde_json::from_str(&text).map_err(|error| format!("invalid corpus JSON: {error}"))?;
+    let mut cases = Vec::new();
+    for (index, entry) in value
+        .get("cases")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        let input = match entry.get("input").and_then(serde_json::Value::as_str) {
+            Some(input) => input.to_string(),
+            None => continue,
+        };
+        let name = entry
+            .get("name")
+            .and_then(serde_json::Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("case-{index}"));
+        let tokens: Vec<semalume::tailor::RoleSpan> = entry
+            .get("tokens")
+            .and_then(serde_json::Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(|token| {
+                let offset = token.get("offset").and_then(serde_json::Value::as_u64)? as usize;
+                let length = token.get("length").and_then(serde_json::Value::as_u64)? as usize;
+                let role = token
+                    .get("role")
+                    .and_then(serde_json::Value::as_str)?
+                    .to_string();
+                Some(semalume::tailor::RoleSpan {
+                    offset,
+                    length,
+                    role,
+                })
+            })
+            .collect();
+        cases.push(semalume::tailor::AlignmentCase {
+            name,
+            input,
+            tokens,
+        });
+    }
+    Ok(cases)
+}
+
+fn read_deep_corpus_inputs(path: &str) -> Result<Vec<(String, String)>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|error| format!("cannot read deep corpus: {error}"))?;
+    let value: serde_json::Value = serde_json::from_str(&text)
+        .map_err(|error| format!("invalid deep corpus JSON: {error}"))?;
+    let mut cases = Vec::new();
+    for (index, entry) in value
+        .get("cases")
+        .and_then(serde_json::Value::as_array)
+        .into_iter()
+        .flatten()
+        .enumerate()
+    {
+        if entry.get("kind").and_then(serde_json::Value::as_str) == Some("reject") {
+            continue;
+        }
+        let Some(input) = entry.get("input").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        cases.push((format!("deep-{index}"), input.to_string()));
+    }
+    Ok(cases)
+}
+
+fn sha256_file(path: &str) -> Result<String, String> {
+    let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+    use sha2::{Digest, Sha256};
+    let digest = Sha256::digest(&bytes);
+    let hex: String = digest.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("sha256:{hex}"))
+}
+
+fn cmd_tailor(args: &Args) -> Result<(), String> {
+    let language = args
+        .get("language")
+        .ok_or_else(|| "missing --language".to_string())?
+        .to_string();
+    let deep_grammar_path = args
+        .get("deep-grammar")
+        .ok_or_else(|| "missing --deep-grammar".to_string())?
+        .to_string();
+    let vocabulary_path = args
+        .get("vocabulary")
+        .ok_or_else(|| "missing --vocabulary".to_string())?
+        .to_string();
+    let deep_source = std::fs::read_to_string(&deep_grammar_path)
+        .map_err(|error| format!("cannot read deep grammar: {error}"))?;
+    let tailored = semalume::tailor::tailor_source(&deep_source)?;
+    let artifact = semalume::tailor::compile_tailored(&tailored.source)?;
+
+    let out_dir = PathBuf::from(
+        args.get("out-dir")
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("tailored/{language}")),
+    );
+    std::fs::create_dir_all(&out_dir).map_err(|error| format!("cannot create out-dir: {error}"))?;
+    let grammar_name = args
+        .get("grammar-name")
+        .map(str::to_string)
+        .unwrap_or_else(|| format!("{language}.parg"));
+    let grammar_path = out_dir.join(&grammar_name);
+    std::fs::write(&grammar_path, &tailored.source)
+        .map_err(|error| format!("cannot write tailored grammar: {error}"))?;
+
+    let mut alignment = Vec::new();
+    if let Some(path) = args.get("semalume-corpus") {
+        alignment.extend(read_role_cases_from_semalume_corpus(path)?);
+    }
+
+    let lite_runtime = match (args.get("lite-grammar"), args.get("lite-classification")) {
+        (Some(grammar), Some(classification)) => {
+            let mut lexicon = Lexicon::new();
+            lexicon
+                .load_language(
+                    &language,
+                    &PathBuf::from(grammar),
+                    &PathBuf::from(classification),
+                )
+                .map_err(|error| error.to_string())?;
+            Some(lexicon)
+        }
+        _ => None,
+    };
+
+    let mut seen_inputs: std::collections::HashSet<String> =
+        alignment.iter().map(|case| case.input.clone()).collect();
+    if let Some(path) = args.get("deep-corpus") {
+        for (name, input) in read_deep_corpus_inputs(path)? {
+            if !seen_inputs.insert(input.clone()) {
+                continue;
+            }
+            let tokens = match &lite_runtime {
+                Some(lexicon) => match lexicon.tokenize(&language, None, &input) {
+                    Ok(stream) => stream
+                        .tokens
+                        .into_iter()
+                        .map(|token| semalume::tailor::RoleSpan {
+                            offset: token.offset,
+                            length: token.length,
+                            role: token.role,
+                        })
+                        .collect(),
+                    Err(_) => continue,
+                },
+                None => continue,
+            };
+            alignment.push(semalume::tailor::AlignmentCase {
+                name,
+                input,
+                tokens,
+            });
+        }
+    }
+
+    let vocabulary =
+        Vocabulary::load(&PathBuf::from(&vocabulary_path)).map_err(|error| error.to_string())?;
+    let report = semalume::tailor::derive_bindings(
+        &artifact,
+        &tailored.entry,
+        &alignment,
+        &vocabulary,
+        &tailored,
+    );
+    let semantics = semalume::tailor::render_semantics(
+        &language,
+        &grammar_name,
+        &tailored.entry,
+        &report.bindings,
+    );
+    let semantics_path = out_dir.join(format!("{language}.smls"));
+    std::fs::write(&semantics_path, semantics)
+        .map_err(|error| format!("cannot write tailored semantics: {error}"))?;
+
+    let report_json = serde_json::json!({
+        "kind": "semalume.lite-tailoring-report",
+        "schema_version": "1.0.0",
+        "language": language,
+        "deep_grammar": {
+            "path": deep_grammar_path,
+            "sha256": sha256_file(&deep_grammar_path)?,
+        },
+        "inputs": alignment.len(),
+        "parsed_inputs": report.parsed_inputs,
+        "parse_failures": report.failures,
+        "tailored_grammar": {
+            "path": grammar_path.display().to_string(),
+            "sha256": sha256_file(grammar_path.to_str().unwrap_or_default())?,
+            "captures": tailored.captures,
+            "literal_captures": report.literal_captures,
+            "token_captures": report.token_captures,
+        },
+        "bindings": report.bindings,
+        "mixed_role_captures": report.mixed,
+        "unbound_captures": report.unbound,
+    });
+    let report_path = out_dir.join("tailoring-report.json");
+    std::fs::write(
+        &report_path,
+        serde_json::to_string_pretty(&report_json).map_err(|error| error.to_string())? + "\n",
+    )
+    .map_err(|error| format!("cannot write tailoring report: {error}"))?;
+    println!(
+        "tailored {language}: grammar={} bindings={} parsed={}/{} mixed={} report={}",
+        grammar_path.display(),
+        report.bindings.len(),
+        report.parsed_inputs,
+        alignment.len(),
+        report.mixed.len(),
+        report_path.display()
+    );
+    Ok(())
 }
 
 fn main() {
@@ -408,6 +633,7 @@ fn main() {
         "lsp" => cmd_lsp(&args),
         "mcp" => cmd_mcp(&args),
         "smp" => cmd_smp(&args),
+        "tailor" => cmd_tailor(&args),
         other => Err(format!("unknown command: {other}")),
     };
     if let Err(error) = result {
@@ -465,7 +691,10 @@ fn cmd_css(args: &Args) -> Result<(), String> {
     let theme = load_theme(args)?;
     let vocabulary = load_vocabulary(args)?;
     let profile = load_profile(args)?;
-    print!("{}", serialize::render_css(&theme, &vocabulary, profile.as_ref()));
+    print!(
+        "{}",
+        serialize::render_css(&theme, &vocabulary, profile.as_ref())
+    );
     Ok(())
 }
 
@@ -487,7 +716,18 @@ fn cmd_ansi(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
-fn styled_input(args: &Args) -> Result<(semalume::TokenStream, String, ThemeArtifact, Vocabulary, Option<AppearanceProfile>), String> {
+fn styled_input(
+    args: &Args,
+) -> Result<
+    (
+        semalume::TokenStream,
+        String,
+        ThemeArtifact,
+        Vocabulary,
+        Option<AppearanceProfile>,
+    ),
+    String,
+> {
     let lexicon = load_language(args)?;
     let language = language_id(args);
     let theme = load_theme(args)?;
@@ -564,7 +804,10 @@ fn cmd_editor_tokens(args: &Args) -> Result<(), String> {
         .tokenize(&language, args.get("entry"), &input)
         .map_err(|error| error.to_string())?;
     let value = render_editor_tokens(&stream, &input, encoding);
-    println!("{}", serde_json::to_string(&value).map_err(|error| error.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string(&value).map_err(|error| error.to_string())?
+    );
     Ok(())
 }
 
@@ -601,7 +844,10 @@ fn cmd_format(args: &Args) -> Result<(), String> {
         "edits": edits,
         "formatted": formatted,
     });
-    println!("{}", serde_json::to_string(&value).map_err(|error| error.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string(&value).map_err(|error| error.to_string())?
+    );
     Ok(())
 }
 
@@ -628,7 +874,9 @@ fn cmd_incremental(args: &Args) -> Result<(), String> {
             .get("changes")
             .and_then(serde_json::Value::as_array)
             .or_else(|| step.as_array())
-            .ok_or_else(|| "each edit step must be a changes array or {changes:[...]}".to_string())?;
+            .ok_or_else(|| {
+                "each edit step must be a changes array or {changes:[...]}".to_string()
+            })?;
         let changes: Vec<TextChange> = change_values
             .iter()
             .map(|value| serde_json::from_value(value.clone()))
@@ -670,7 +918,10 @@ fn cmd_incremental(args: &Args) -> Result<(), String> {
         "revision": engine.revision(),
         "memoEntries": engine.memo_size(),
     });
-    println!("{}", serde_json::to_string_pretty(&receipt).map_err(|error| error.to_string())?);
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&receipt).map_err(|error| error.to_string())?
+    );
     Ok(())
 }
 
@@ -701,13 +952,13 @@ fn cmd_index(args: &Args) -> Result<(), String> {
             Some((uri, path)) => (uri.to_string(), path.to_string()),
             None => (format!("file://{spec}"), spec.to_string()),
         };
-        let text =
-            std::fs::read_to_string(&path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        let text = std::fs::read_to_string(&path)
+            .map_err(|error| format!("cannot read {path}: {error}"))?;
         docs.insert(uri, (language.clone(), text));
     }
     for path in args.all("input") {
-        let text =
-            std::fs::read_to_string(path).map_err(|error| format!("cannot read {path}: {error}"))?;
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| format!("cannot read {path}: {error}"))?;
         let uri = format!("file://{path}");
         docs.insert(uri, (language.clone(), text));
     }
@@ -729,7 +980,11 @@ fn cmd_index(args: &Args) -> Result<(), String> {
     let value = match args.get("format").unwrap_or("scip") {
         "scip" => index.export_scip(),
         "lsif" => index.export_lsif(),
-        other => return Err(format!("unknown index format: {other} (expected scip or lsif)")),
+        other => {
+            return Err(format!(
+                "unknown index format: {other} (expected scip or lsif)"
+            ))
+        }
     };
     let rendered = serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?;
     match args.get("output") {
@@ -793,19 +1048,21 @@ fn cmd_validate(args: &Args) -> Result<(), String> {
     let grammar_path = PathBuf::from(args.require("grammar"));
     let classification = semalume::ClassificationArtifact::load(&classification_path)
         .map_err(|error| error.to_string())?;
-    let grammar = semalume::LoadedGrammar::load(&grammar_path)
-        .map_err(|error| error.to_string())?;
+    let grammar =
+        semalume::LoadedGrammar::load(&grammar_path).map_err(|error| error.to_string())?;
     semalume::artifact::verify_pairing(&classification, &grammar)
         .map_err(|error| error.to_string())?;
     if let Some(theme_path) = args.get("theme") {
-        ThemeArtifact::load(&PathBuf::from(theme_path))
-            .map_err(|error| error.to_string())?;
+        ThemeArtifact::load(&PathBuf::from(theme_path)).map_err(|error| error.to_string())?;
     }
     if let Some(lint_path) = args.get("lint") {
         semalume::SemanticLintArtifact::load(&PathBuf::from(lint_path))
             .map_err(|error| error.to_string())?;
     }
-    println!("valid: {} ({})", classification.language, classification.checksum);
+    println!(
+        "valid: {} ({})",
+        classification.language, classification.checksum
+    );
     Ok(())
 }
 

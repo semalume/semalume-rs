@@ -20,6 +20,7 @@ pub mod semstream;
 pub mod semtokens;
 pub mod serialize;
 pub mod smp;
+pub mod tailor;
 pub mod tokenize;
 pub mod vocabulary;
 

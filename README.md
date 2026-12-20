@@ -63,6 +63,12 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   documents, CST queries, semantic tokens, diagnostics, hover/symbols, workspace semantic-index
   queries `smp/workspaceSymbols`/`smp/definition`/`smp/references`/`smp/rename`, format, diff, subscribe
   push streams, transactional batch, cancellation, invalidation).
+- `tailor` — derive a Semalume lite grammar and `.smls` appearance bindings from a deep PARG
+  grammar in parsanol/grammars: wraps lexer token references and literal terminals in explicit
+  captures, parses deep-corpus and Semalume-corpus inputs with the tailored grammar, aligns
+  capture leaves to roles from the current lite runtime (weighted overlap, majority/LCA
+  resolution for mixed roles), and emits the tailored grammar, semantics source and
+  `semalume.lite-tailoring-report`.
 
 ## CLI (`semalume-rs`)
 
@@ -82,6 +88,7 @@ lint      --grammar G --classification C --lint L [--entry E] --input FILE
 lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]
 mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]
 smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]
+tailor    --language ID --deep-grammar FILE --vocabulary FILE [--deep-corpus FILE] [--semalume-corpus FILE] [--lite-grammar G --lite-classification C] [--out-dir DIR] [--grammar-name NAME]
 validate  --classification C --grammar G [--theme T] [--lint L]
 ```
 
