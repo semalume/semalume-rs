@@ -53,6 +53,9 @@ jobs:
       - name: Install parsanol
         run: gem install parsanol --no-document
 
+      - name: Materialize grammar sources from parsanol/grammars
+        run: ruby "$WORKSPACE/grammars/tools/parsanol_sync.rb" --root "$WORKSPACE/grammars" --fetch-pin "$RUNNER_TEMP/parsanol-grammars" --materialize --check
+
       - name: Build artifacts for integration tests
         run: |
           set -euo pipefail
