@@ -26,6 +26,10 @@ pub enum Normalize {
     Exact,
     Lowercase,
     Uppercase,
+    /// Trims whitespace and strips matching surrounding quotes (`"A"` and
+    /// `A` compare equal) — for grammars with quoted and unquoted spellings
+    /// of the same identifier.
+    Unquoted,
 }
 
 impl Normalize {
@@ -34,6 +38,7 @@ impl Normalize {
             Normalize::Exact => value.to_string(),
             Normalize::Lowercase => value.to_lowercase(),
             Normalize::Uppercase => value.to_uppercase(),
+            Normalize::Unquoted => crate::semantic_index::normalize_name(value),
         }
     }
 }
@@ -742,4 +747,18 @@ fn find_path(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Normalize;
+
+    #[test]
+    fn unquoted_normalization_strips_matching_quotes() {
+        assert_eq!(Normalize::Unquoted.apply("\"Quoted\""), "Quoted");
+        assert_eq!(Normalize::Unquoted.apply("Plain"), "Plain");
+        assert_eq!(Normalize::Unquoted.apply("\"A"), "\"A");
+        assert_eq!(Normalize::Unquoted.apply("'single'"), "single");
+        assert_eq!(Normalize::Exact.apply("\"Quoted\""), "\"Quoted\"");
+    }
 }
