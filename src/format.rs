@@ -363,8 +363,20 @@ impl FormattingModel {
                 ],
                 separators: vec![",".into()],
                 space_after: vec![":".into()],
-                no_space_before: vec![",".into(), ";".into()],
-                no_space_after: vec![".".into()],
+                no_space_before: vec![
+                    ",".into(),
+                    ";".into(),
+                    "(".into(),
+                    ")".into(),
+                    "}".into(),
+                    "]".into(),
+                ],
+                no_space_after: vec![
+                    ".".into(),
+                    "(".into(),
+                    "{".into(),
+                    "[".into(),
+                ],
                 on_type_triggers: vec![
                     "}".into(),
                     "]".into(),
@@ -1600,5 +1612,20 @@ mod tests {
         // `[`/`]` pair suppresses only its inner padding (space before `[`
         // remains).
         assert_eq!(render(&doc, 80), "f(a, b) [1]");
+    }
+
+    #[test]
+    fn generic_model_keeps_json_compact() {
+        let model = FormattingModel::generic("json");
+        let ctx = FormatCtx { model: &model };
+        let tokens = sig_tokens(&[
+            ("{", "punctuation"),
+            ("\"a\"", "string"),
+            (":", "punctuation"),
+            ("1", "number"),
+            ("}", "punctuation"),
+        ]);
+        let doc = build_docs(&tokens, &ctx).expect("balanced");
+        assert_eq!(render(&doc, 80), "{\"a\": 1}");
     }
 }
