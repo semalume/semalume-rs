@@ -500,7 +500,21 @@ impl Sequence {
         }
     }
 
-    fn push(&mut self, doc: Doc, first_text: Option<&str>, ctx: &FormatCtx) {
+    fn push(&mut self, doc: Doc, text: Option<&str>, ctx: &FormatCtx) {
+        self.push_bounded(doc, text, text, ctx);
+    }
+
+    /// Push a nested doc whose boundary text differs from the atom text (a
+    /// pair container: the open delimiter leads it and the close delimiter
+    /// trails it), so the surrounding spacing rules apply across the
+    /// boundary: space before the open delimiter and after the close one.
+    fn push_bounded(
+        &mut self,
+        doc: Doc,
+        first_text: Option<&str>,
+        last_text: Option<&str>,
+        ctx: &FormatCtx,
+    ) {
         let needs_space = if self.empty {
             false
         } else if let (Some(last), Some(first)) = (&self.last_text, first_text) {
@@ -512,7 +526,7 @@ impl Sequence {
             self.items.push(Doc::Text(" ".to_string()));
         }
         self.items.push(doc);
-        self.last_text = first_text.map(str::to_string);
+        self.last_text = last_text.map(str::to_string);
         self.empty = false;
     }
 
@@ -553,23 +567,45 @@ fn build_docs(
             }
             let open = &ctx.model.constructs.pairs[pair_index].open;
             let close = &ctx.model.constructs.pairs[pair_index].close;
+            // A separator leaves a trailing Line that already renders a
+            // flat space; suppress the adjacent pad there (no double space
+            // before the close delimiter).
+            let starts_break = matches!(sequence.items.first(), Some(Doc::Line));
+            let ends_break = matches!(sequence.items.last(), Some(Doc::Line));
             let inner = sequence.into_doc();
             let container = if matches!(inner, Doc::Nil) {
                 Doc::Text(format!("{open}{close}"))
             } else {
                 let indent = ctx.model.options.indent_width;
+                // A space inside the pair while the group stays flat
+                // (`{ a }`); a newline + indent once it breaks. The model
+                // can suppress the flat padding via `no_space_after` the
+                // open delimiter or `no_space_before` the close delimiter
+                // (`(a, b)`, `[1, 2, 3]`).
+                let left_pad = !ctx.is_no_space_after(open);
+                let right_pad = !ctx.is_no_space_before(close);
+                let pad = |already_spaced: bool, allowed: bool| {
+                    Doc::IfBreak(
+                        Box::new(Doc::SoftLine),
+                        Box::new(if already_spaced || !allowed {
+                            Doc::Text(String::new())
+                        } else {
+                            Doc::Text(" ".to_string())
+                        }),
+                    )
+                };
                 Doc::Group(Box::new(Doc::Concat(vec![
                     Doc::Text(open.clone()),
                     Doc::Nest(
                         indent,
-                        Box::new(Doc::Concat(vec![Doc::SoftLine, inner])),
+                        Box::new(Doc::Concat(vec![pad(starts_break, left_pad), inner])),
                     ),
-                    Doc::SoftLine,
+                    pad(ends_break, right_pad),
                     Doc::Text(close.clone()),
                 ])))
             };
             let parent = &mut frames.last_mut().unwrap().1;
-            parent.push(container, None, ctx);
+            parent.push_bounded(container, Some(open), Some(close), ctx);
             continue;
         }
         let pending_blank = token.blank_before;
@@ -1455,5 +1491,114 @@ mod tests {
             Doc::Text("c".into()),
         ])));
         assert_eq!(render(&doc, 80), "aB\nc");
+    }
+
+    fn demo_model() -> FormattingModel {
+        FormattingModel {
+            kind: "semalume.formatting".into(),
+            schema_version: "1.0.0".into(),
+            language: "demo".into(),
+            options: FormattingOptions::default(),
+            constructs: Constructs {
+                pairs: vec![Pair {
+                    open: "{".into(),
+                    close: "}".into(),
+                }],
+                separators: vec![";".into()],
+                no_space_before: vec![";".into()],
+                ..Constructs::default()
+            },
+        }
+    }
+
+    fn sig_tokens<'a>(pairs: &'a [(&'a str, &'a str)]) -> Vec<SigToken<'a>> {
+        pairs
+            .iter()
+            .map(|(text, role)| SigToken {
+                offset: 0,
+                length: text.len(),
+                text,
+                role,
+                blank_before: false,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn pair_containers_take_boundary_spacing_and_flat_padding() {
+        let model = demo_model();
+        let ctx = FormatCtx { model: &model };
+        let tokens = sig_tokens(&[
+            ("class", "text"),
+            ("A", "text"),
+            ("{", "punctuation"),
+            ("int", "text"),
+            ("x", "text"),
+            ("=", "text"),
+            ("1", "number"),
+            (";", "punctuation"),
+            ("}", "punctuation"),
+        ]);
+        let doc = build_docs(&tokens, &ctx).expect("balanced");
+        // Space before the open delimiter, around the flat contents and
+        // after the close delimiter; a separator's trailing Line already
+        // renders the flat space before `}` (no double space).
+        assert_eq!(render(&doc, 80), "class A { int x = 1; }");
+    }
+
+    #[test]
+    fn pair_containers_break_when_the_group_overflows() {
+        let model = demo_model();
+        let ctx = FormatCtx { model: &model };
+        let tokens = sig_tokens(&[
+            ("class", "text"),
+            ("A", "text"),
+            ("{", "punctuation"),
+            ("int", "text"),
+            ("x", "text"),
+            ("}", "punctuation"),
+        ]);
+        let doc = build_docs(&tokens, &ctx).expect("balanced");
+        assert_eq!(render(&doc, 80), "class A { int x }");
+        assert_eq!(render(&doc, 10), "class A {\n  int x\n}");
+    }
+
+    #[test]
+    fn flat_padding_is_model_driven() {
+        let mut model = demo_model();
+        model.constructs.pairs.push(Pair {
+            open: "(".into(),
+            close: ")".into(),
+        });
+        model.constructs.pairs.push(Pair {
+            open: "[".into(),
+            close: "]".into(),
+        });
+        model.constructs.separators.push(",".into());
+        model.constructs.no_space_before.extend(
+            ["(", ")", ",", "]"].into_iter().map(str::to_string),
+        );
+        model
+            .constructs
+            .no_space_after
+            .extend(["(", "["].into_iter().map(str::to_string));
+        let ctx = FormatCtx { model: &model };
+        let tokens = sig_tokens(&[
+            ("f", "text"),
+            ("(", "punctuation"),
+            ("a", "text"),
+            (",", "punctuation"),
+            ("b", "text"),
+            (")", "punctuation"),
+            ("[", "punctuation"),
+            ("1", "punctuation"),
+            ("]", "punctuation"),
+        ]);
+        let doc = build_docs(&tokens, &ctx).expect("balanced");
+        // `no_space_before "("` keeps `f(` together; `no_space_after "("`
+        // and `no_space_before ")"` suppress the flat inner padding; the
+        // `[`/`]` pair suppresses only its inner padding (space before `[`
+        // remains).
+        assert_eq!(render(&doc, 80), "f(a, b) [1]");
     }
 }

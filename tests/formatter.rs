@@ -370,7 +370,7 @@ fn whitespace_only_tokens_of_text_role_are_trivia() {
     let edits = format_document(&stream, input, &model).unwrap();
     assert_eq!(edits.len(), 1);
     let formatted = apply_edits(input, &edits);
-    assert_eq!(formatted, "const a =[1, 2, 3];\n");
+    assert_eq!(formatted, "const a = [1, 2, 3];\n");
     assert_eq!(
         non_whitespace_signature(input),
         non_whitespace_signature(&formatted)
