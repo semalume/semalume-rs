@@ -1,0 +1,52 @@
+name: publish
+
+# crates.io Trusted Publishing (OIDC): the crate owner registers this
+# repository + workflow filename at crates.io -> crate Settings -> Trusted
+# Publishing, then a manual dispatch publishes with a short-lived OIDC token
+# (no long-lived crates.io token). The first-ever publish of the crate must
+# use an API token (crates.io only allows trusted publishing for an existing
+# crate); set CARGO_REGISTRY_TOKEN for that run or run `cargo publish` once
+# locally. Once the trusted publisher is registered, no secret is required.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to publish (x.y.Z; stamped into Cargo.toml)"
+        required: true
+        type: string
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    env:
+      VERSION: ${{ inputs.version }}
+      CARGO_REGISTRY_TOKEN_SECRET: ${{ secrets.CARGO_REGISTRY_TOKEN }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Stamp the release version
+        run: |
+          perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
+          grep -q "^version = \"${VERSION}\"" Cargo.toml
+
+      - name: Verify the package builds
+        run: cargo package --allow-dirty
+
+      - name: Exchange OIDC for a short-lived crates.io token
+        id: auth
+        if: env.CARGO_REGISTRY_TOKEN_SECRET == ''
+        uses: rust-lang/crates-io-auth-action@v1
+
+      - name: Publish to crates.io (API token)
+        if: env.CARGO_REGISTRY_TOKEN_SECRET != ''
+        run: cargo publish --allow-dirty --token "$CARGO_REGISTRY_TOKEN_SECRET"
+
+      - name: Publish to crates.io (Trusted Publishing)
+        if: env.CARGO_REGISTRY_TOKEN_SECRET == ''
+        run: cargo publish --allow-dirty --token "${{ steps.auth.outputs.token }}"
