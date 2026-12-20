@@ -65,14 +65,28 @@ fn write_string(text: &str, out: &mut String) {
 }
 
 pub fn checksum(envelope: &Value, excluded: &[&str]) -> String {
-    let mut payload = envelope.clone();
-    if let Value::Object(map) = &mut payload {
-        for key in excluded {
-            map.remove(*key);
+    let mut out = String::new();
+    match envelope {
+        Value::Object(map) => {
+            let mut keys: Vec<&String> = map
+                .keys()
+                .filter(|key| !excluded.contains(&key.as_str()))
+                .collect();
+            keys.sort();
+            out.push('{');
+            for (index, key) in keys.iter().enumerate() {
+                if index > 0 {
+                    out.push(',');
+                }
+                write_string(key, &mut out);
+                out.push(':');
+                write_value(&map[*key], &mut out);
+            }
+            out.push('}');
         }
+        other => write_value(other, &mut out),
     }
-    let canonical = canonical_json(&payload);
-    let digest = Sha256::digest(canonical.as_bytes());
+    let digest = Sha256::digest(out.as_bytes());
     let mut hex = String::with_capacity(digest.len() * 2);
     for byte in digest {
         use std::fmt::Write;

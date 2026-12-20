@@ -254,6 +254,7 @@ pub fn validate_classification_artifact(
             vocabulary,
             source_dir,
             grammar_override,
+            None,
             &mut diagnostics,
         );
     }
@@ -281,6 +282,7 @@ pub fn validate_compiled_pair(
             vocabulary,
             None,
             Some(grammar_path),
+            None,
             &mut diagnostics,
         );
     }
@@ -671,9 +673,8 @@ fn validate_build(
     let mut semantics_checksum = None;
 
     if parg_out.is_file() && smls_out.is_file() {
-        if let Some(grammar) = load_grammar_artifact(&parg_out, &smls_out, diagnostics) {
-            grammar_checksum = Some(grammar.checksum);
-        }
+        let grammar = load_grammar_artifact(&parg_out, &smls_out, diagnostics);
+        grammar_checksum = grammar.as_ref().map(|artifact| artifact.checksum.clone());
         if let Some(smls) = load_json_plain(&smls_out, "compiled semantics package", diagnostics) {
             semantics_checksum = smls
                 .get("checksum")
@@ -686,6 +687,7 @@ fn validate_build(
                 Some(vocabulary),
                 Some(language_dir),
                 None,
+                grammar.as_ref(),
                 diagnostics,
             );
             if let Some(value) = smls.get("language").and_then(Value::as_str) {
@@ -1313,6 +1315,7 @@ fn validate_semantics_contents(
     vocabulary: Option<&Vocabulary>,
     source_dir: Option<&Path>,
     grammar_override: Option<&Path>,
+    preloaded_grammar: Option<&GrammarArtifactData>,
     diagnostics: &mut Vec<ValidationDiagnostic>,
 ) {
     if envelope.get("kind").and_then(Value::as_str) != Some("semalume.semantics") {
@@ -1407,11 +1410,16 @@ fn validate_semantics_contents(
         .get("file")
         .and_then(Value::as_str)
         .unwrap_or("");
-    let grammar_path = match grammar_override {
-        Some(path) => absolute(path),
-        None => resolve_grammar_path(grammar_file, base_dir, source_dir),
+    let fallback_grammar = if preloaded_grammar.is_none() {
+        let grammar_path = match grammar_override {
+            Some(path) => absolute(path),
+            None => resolve_grammar_path(grammar_file, base_dir, source_dir),
+        };
+        load_grammar_artifact(&grammar_path, artifact_path, diagnostics)
+    } else {
+        None
     };
-    if let Some(grammar) = load_grammar_artifact(&grammar_path, artifact_path, diagnostics) {
+    if let Some(grammar) = preloaded_grammar.or(fallback_grammar.as_ref()) {
         if grammar_ref.get("checksum").and_then(Value::as_str) != Some(grammar.checksum.as_str()) {
             diagnostics.push(diag_error(
                 "grammar-checksum-mismatch",
