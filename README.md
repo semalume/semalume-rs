@@ -69,6 +69,13 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   capture leaves to roles from the current lite runtime (weighted overlap, majority/LCA
   resolution for mixed roles), and emits the tailored grammar, semantics source and
   `semalume.lite-tailoring-report`.
+- `validate` — validation parity with semalume-ruby's `ArtifactValidator` and
+  `LanguageValidator`: compiled semantics artifact checks (kind/schema/checksum, vocabulary
+  version, binding roles/modifiers, paired grammar checksum/source_hash/entry, selector
+  resolution against grammar captures, embeds, delegate declarations, source hash) and
+  language directory checks (manifest contract/provenance, DSL source references + hashes,
+  `grammar_source` pin, build-tree compiled packages, semantic-lint package, corpus
+  invariants). Diagnostics carry the same severity/code/file/message as the Ruby validator.
 
 ## CLI (`semalume-rs`)
 
@@ -89,7 +96,8 @@ lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [
 mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]
 smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]
 tailor    --language ID --deep-grammar FILE --vocabulary FILE [--deep-corpus FILE] [--semalume-corpus FILE] [--lite-grammar G --lite-classification C] [--out-dir DIR] [--grammar-name NAME]
-validate  --classification C --grammar G [--theme T] [--lint L]
+validate  --language-dir DIR --vocabulary V [--build-dir D]
+        | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L]
 ```
 
 Commands that take `--grammar G --classification C` also accept

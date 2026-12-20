@@ -32,7 +32,8 @@ fn usage() -> ! {
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
            index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
-           validate  --classification C --grammar G [--theme T] [--lint L]\n\
+           validate  --language-dir DIR --vocabulary V [--build-dir D]\n\
+                     | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L]\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
            mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
@@ -1043,27 +1044,60 @@ fn cmd_smp(args: &Args) -> Result<(), String> {
     .map_err(|error| error.to_string())
 }
 
+fn print_validation_report(report: &semalume::validate::ValidationReport) {
+    for diagnostic in &report.diagnostics {
+        eprintln!("{}", diagnostic.render());
+    }
+}
+
 fn cmd_validate(args: &Args) -> Result<(), String> {
+    if let Some(language_dir) = args.get("language-dir") {
+        let vocabulary = args.require("vocabulary");
+        let report = semalume::validate::validate_language_dir(
+            &PathBuf::from(language_dir),
+            &PathBuf::from(vocabulary),
+            args.get("build-dir").map(PathBuf::from).as_deref(),
+        );
+        print_validation_report(&report);
+        if report.ok {
+            println!("language valid");
+            return Ok(());
+        }
+        println!("language invalid");
+        std::process::exit(1);
+    }
     let classification_path = PathBuf::from(args.require("classification"));
     let grammar_path = PathBuf::from(args.require("grammar"));
-    let classification = semalume::ClassificationArtifact::load(&classification_path)
-        .map_err(|error| error.to_string())?;
-    let grammar =
-        semalume::LoadedGrammar::load(&grammar_path).map_err(|error| error.to_string())?;
-    semalume::artifact::verify_pairing(&classification, &grammar)
-        .map_err(|error| error.to_string())?;
+    let vocabulary = args
+        .get("vocabulary")
+        .map(|path| Vocabulary::load(&PathBuf::from(path)).map_err(|error| error.to_string()))
+        .transpose()?;
+    let report = semalume::validate::validate_compiled_pair(
+        &classification_path,
+        &grammar_path,
+        vocabulary.as_ref(),
+    );
+    print_validation_report(&report);
+    let mut ok = report.ok;
     if let Some(theme_path) = args.get("theme") {
-        ThemeArtifact::load(&PathBuf::from(theme_path)).map_err(|error| error.to_string())?;
+        if let Err(error) = ThemeArtifact::load(&PathBuf::from(theme_path)) {
+            eprintln!("{theme_path}: error: [theme-artifact] {error}");
+            ok = false;
+        }
     }
     if let Some(lint_path) = args.get("lint") {
-        semalume::SemanticLintArtifact::load(&PathBuf::from(lint_path))
-            .map_err(|error| error.to_string())?;
+        if let Err(error) = semalume::SemanticLintArtifact::load(&PathBuf::from(lint_path)) {
+            eprintln!("{lint_path}: error: [lint-artifact] {error}");
+            ok = false;
+        }
     }
-    println!(
-        "valid: {} ({})",
-        classification.language, classification.checksum
-    );
-    Ok(())
+    if ok {
+        println!("artifact valid");
+        Ok(())
+    } else {
+        println!("artifact invalid");
+        std::process::exit(1);
+    }
 }
 
 fn cmd_lint(args: &Args) -> Result<(), String> {

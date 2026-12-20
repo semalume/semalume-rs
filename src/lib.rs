@@ -22,6 +22,7 @@ pub mod serialize;
 pub mod smp;
 pub mod tailor;
 pub mod tokenize;
+pub mod validate;
 pub mod vocabulary;
 
 pub use artifact::{
