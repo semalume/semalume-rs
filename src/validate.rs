@@ -645,13 +645,25 @@ fn validate_grammar_source(
             Some(manifest_path),
         ));
     }
-    if let Some(actual) = source_hashes.get("grammar") {
-        if object.get("sha256").and_then(Value::as_str) != Some(actual.as_str()) {
+    let profile = object.get("profile").and_then(Value::as_str);
+    if let Some(profile) = profile {
+        if !matches!(profile, "tokenizer" | "parser") {
             diagnostics.push(diag_error(
                 "grammar-source",
-                "grammar_source.sha256 does not match materialized grammar source",
+                "grammar_source.profile must be tokenizer or parser",
                 Some(manifest_path),
             ));
+        }
+    }
+    if profile != Some("parser") {
+        if let Some(actual) = source_hashes.get("grammar") {
+            if object.get("sha256").and_then(Value::as_str) != Some(actual.as_str()) {
+                diagnostics.push(diag_error(
+                    "grammar-source",
+                    "grammar_source.sha256 does not match materialized grammar source",
+                    Some(manifest_path),
+                ));
+            }
         }
     }
 }
