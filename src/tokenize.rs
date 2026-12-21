@@ -659,6 +659,7 @@ impl Lexicon {
                     parsed_ok,
                     defaults,
                     base_offset,
+                    diagnostics,
                 );
             }
             let (role, modifiers) = bind_role(&language.classification, &leaf.path, &leaf.capture);
@@ -698,6 +699,7 @@ impl Lexicon {
                 parsed_ok,
                 defaults,
                 base_offset,
+                diagnostics,
             );
         }
         Ok(work)
@@ -804,6 +806,7 @@ fn push_gap(
     parsed_ok: bool,
     defaults: &crate::artifact::Defaults,
     base_offset: usize,
+    diagnostics: &mut Vec<Diagnostic>,
 ) {
     if end <= start {
         return;
@@ -846,6 +849,14 @@ fn push_gap(
         let (role, modifiers) = if whitespace {
             (defaults.whitespace_role.clone(), defaults.modifiers.clone())
         } else if parsed_ok {
+            diagnostics.push(Diagnostic {
+                code: "unparsed-region".to_string(),
+                severity: "warning".to_string(),
+                message: "grammar parse left a non-whitespace span uncovered (unparsed); check for duplicate capture names across nested scopes".to_string(),
+                offset: Some(start + run_start + base_offset),
+                end_offset: Some(start + run_end + base_offset),
+                ..Diagnostic::default()
+            });
             (defaults.unparsed_role.clone(), defaults.modifiers.clone())
         } else {
             (defaults.invalid_role.clone(), recovered_modifiers.clone())
@@ -1448,5 +1459,61 @@ mod tests {
             insertions[1].1.iter().map(|token| token.length).sum::<usize>(),
             chunks[1].len()
         );
+    }
+
+    fn gap_defaults() -> crate::artifact::Defaults {
+        crate::artifact::Defaults {
+            role: "text".to_string(),
+            whitespace_role: "whitespace".to_string(),
+            unparsed_role: "unparsed".to_string(),
+            invalid_role: "invalid".to_string(),
+            modifiers: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn unparsed_gap_emits_warning_only_when_parse_succeeded() {
+        let defaults = gap_defaults();
+        let mut tokens = Vec::new();
+        let mut diagnostics = Vec::new();
+        push_gap(&mut tokens, 0, 3, "a: ", true, &defaults, 10, &mut diagnostics);
+        assert_eq!(tokens.len(), 2);
+        assert_eq!(tokens[0].role, "unparsed");
+        assert_eq!(tokens[0].offset, 10);
+        assert_eq!(tokens[1].role, "whitespace");
+        assert_eq!(diagnostics.len(), 1);
+        assert_eq!(diagnostics[0].code, "unparsed-region");
+        assert_eq!(diagnostics[0].severity, "warning");
+        assert_eq!(diagnostics[0].offset, Some(10));
+        assert_eq!(diagnostics[0].end_offset, Some(12));
+
+        let mut failed_tokens = Vec::new();
+        let mut failed_diagnostics = Vec::new();
+        push_gap(
+            &mut failed_tokens,
+            0,
+            2,
+            "a:",
+            false,
+            &defaults,
+            0,
+            &mut failed_diagnostics,
+        );
+        assert!(failed_diagnostics.is_empty());
+        assert_eq!(failed_tokens[0].role, "invalid");
+
+        let mut whitespace_tokens = Vec::new();
+        let mut whitespace_diagnostics = Vec::new();
+        push_gap(
+            &mut whitespace_tokens,
+            0,
+            1,
+            " ",
+            true,
+            &defaults,
+            0,
+            &mut whitespace_diagnostics,
+        );
+        assert!(whitespace_diagnostics.is_empty());
     }
 }
