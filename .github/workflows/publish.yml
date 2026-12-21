@@ -3,10 +3,7 @@ name: publish
 # crates.io Trusted Publishing (OIDC): the crate owner registers this
 # repository + workflow filename at crates.io -> crate Settings -> Trusted
 # Publishing, then a manual dispatch publishes with a short-lived OIDC token
-# (no long-lived crates.io token). The first-ever publish of the crate must
-# use an API token (crates.io only allows trusted publishing for an existing
-# crate); set CARGO_REGISTRY_TOKEN for that run or run `cargo publish` once
-# locally. Once the trusted publisher is registered, no secret is required.
+# (no long-lived crates.io token or secret).
 on:
   workflow_dispatch:
     inputs:
@@ -24,7 +21,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.version }}
-      CARGO_REGISTRY_TOKEN_SECRET: ${{ secrets.CARGO_REGISTRY_TOKEN }}
     steps:
       - uses: actions/checkout@v4
 
@@ -40,13 +36,7 @@ jobs:
 
       - name: Exchange OIDC for a short-lived crates.io token
         id: auth
-        if: env.CARGO_REGISTRY_TOKEN_SECRET == ''
         uses: rust-lang/crates-io-auth-action@v1
 
-      - name: Publish to crates.io (API token)
-        if: env.CARGO_REGISTRY_TOKEN_SECRET != ''
-        run: cargo publish --allow-dirty --token "$CARGO_REGISTRY_TOKEN_SECRET"
-
       - name: Publish to crates.io (Trusted Publishing)
-        if: env.CARGO_REGISTRY_TOKEN_SECRET == ''
         run: cargo publish --allow-dirty --token "${{ steps.auth.outputs.token }}"
