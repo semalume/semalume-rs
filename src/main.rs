@@ -38,7 +38,7 @@ fn usage() -> ! {
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
            mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
            smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
-           tailor    --language ID --deep-grammar FILE --vocabulary FILE [--deep-corpus FILE] [--semalume-corpus FILE] [--lite-grammar G --lite-classification C] [--out-dir DIR] [--grammar-name NAME]\n\
+           tailor    --language ID --deep-grammar FILE --smls FILE [--out-dir DIR] [--grammar-name NAME]\n\
            version\n\
          artifact resolution (instead of explicit --grammar/--classification):\n\
            --bundle <semalume.bundle.json> --language <id>\n\
@@ -379,82 +379,6 @@ fn load_format_model(args: &Args, language: &str) -> Result<FormattingModel, Str
     }
 }
 
-fn read_role_cases_from_semalume_corpus(
-    path: &str,
-) -> Result<Vec<semalume::tailor::AlignmentCase>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read Semalume corpus: {error}"))?;
-    let value: serde_json::Value =
-        serde_json::from_str(&text).map_err(|error| format!("invalid corpus JSON: {error}"))?;
-    let mut cases = Vec::new();
-    for (index, entry) in value
-        .get("cases")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        let input = match entry.get("input").and_then(serde_json::Value::as_str) {
-            Some(input) => input.to_string(),
-            None => continue,
-        };
-        let name = entry
-            .get("name")
-            .and_then(serde_json::Value::as_str)
-            .map(str::to_string)
-            .unwrap_or_else(|| format!("case-{index}"));
-        let tokens: Vec<semalume::tailor::RoleSpan> = entry
-            .get("tokens")
-            .and_then(serde_json::Value::as_array)
-            .into_iter()
-            .flatten()
-            .filter_map(|token| {
-                let offset = token.get("offset").and_then(serde_json::Value::as_u64)? as usize;
-                let length = token.get("length").and_then(serde_json::Value::as_u64)? as usize;
-                let role = token
-                    .get("role")
-                    .and_then(serde_json::Value::as_str)?
-                    .to_string();
-                Some(semalume::tailor::RoleSpan {
-                    offset,
-                    length,
-                    role,
-                })
-            })
-            .collect();
-        cases.push(semalume::tailor::AlignmentCase {
-            name,
-            input,
-            tokens,
-        });
-    }
-    Ok(cases)
-}
-
-fn read_deep_corpus_inputs(path: &str) -> Result<Vec<(String, String)>, String> {
-    let text = std::fs::read_to_string(path)
-        .map_err(|error| format!("cannot read deep corpus: {error}"))?;
-    let value: serde_json::Value = serde_json::from_str(&text)
-        .map_err(|error| format!("invalid deep corpus JSON: {error}"))?;
-    let mut cases = Vec::new();
-    for (index, entry) in value
-        .get("cases")
-        .and_then(serde_json::Value::as_array)
-        .into_iter()
-        .flatten()
-        .enumerate()
-    {
-        if entry.get("kind").and_then(serde_json::Value::as_str) == Some("reject") {
-            continue;
-        }
-        let Some(input) = entry.get("input").and_then(serde_json::Value::as_str) else {
-            continue;
-        };
-        cases.push((format!("deep-{index}"), input.to_string()));
-    }
-    Ok(cases)
-}
-
 fn sha256_file(path: &str) -> Result<String, String> {
     let bytes = std::fs::read(path).map_err(|error| format!("cannot read {path}: {error}"))?;
     use sha2::{Digest, Sha256};
@@ -472,19 +396,25 @@ fn cmd_tailor(args: &Args) -> Result<(), String> {
         .get("deep-grammar")
         .ok_or_else(|| "missing --deep-grammar".to_string())?
         .to_string();
-    let vocabulary_path = args
-        .get("vocabulary")
-        .ok_or_else(|| "missing --vocabulary".to_string())?
+    let smls_path = args
+        .get("smls")
+        .or_else(|| args.get("bindings"))
+        .ok_or_else(|| "missing --smls".to_string())?
         .to_string();
     let deep_source = std::fs::read_to_string(&deep_grammar_path)
         .map_err(|error| format!("cannot read deep grammar: {error}"))?;
-    let tailored = semalume::tailor::tailor_source(&deep_source)?;
-    let artifact = semalume::tailor::compile_tailored(&tailored.source)?;
+    let smls_source = std::fs::read_to_string(&smls_path)
+        .map_err(|error| format!("cannot read appearance bindings: {error}"))?;
+    let selectors = semalume::tailor::parse_smls_selectors(&smls_source)?;
+    let extracted =
+        semalume::tailor::extract_tokenizer_grammar(&deep_source, &selectors)?;
+    semalume::tailor::compile_tailored(&extracted.source)
+        .map_err(|error| format!("extracted grammar does not compile: {error}"))?;
 
     let out_dir = PathBuf::from(
         args.get("out-dir")
             .map(str::to_string)
-            .unwrap_or_else(|| format!("tailored/{language}")),
+            .unwrap_or_else(|| format!("extracted/{language}")),
     );
     std::fs::create_dir_all(&out_dir).map_err(|error| format!("cannot create out-dir: {error}"))?;
     let grammar_name = args
@@ -492,113 +422,42 @@ fn cmd_tailor(args: &Args) -> Result<(), String> {
         .map(str::to_string)
         .unwrap_or_else(|| format!("{language}.parg"));
     let grammar_path = out_dir.join(&grammar_name);
-    std::fs::write(&grammar_path, &tailored.source)
-        .map_err(|error| format!("cannot write tailored grammar: {error}"))?;
-
-    let mut alignment = Vec::new();
-    if let Some(path) = args.get("semalume-corpus") {
-        alignment.extend(read_role_cases_from_semalume_corpus(path)?);
-    }
-
-    let lite_runtime = match (args.get("lite-grammar"), args.get("lite-classification")) {
-        (Some(grammar), Some(classification)) => {
-            let mut lexicon = Lexicon::new();
-            lexicon
-                .load_language(
-                    &language,
-                    &PathBuf::from(grammar),
-                    &PathBuf::from(classification),
-                )
-                .map_err(|error| error.to_string())?;
-            Some(lexicon)
-        }
-        _ => None,
-    };
-
-    let mut seen_inputs: std::collections::HashSet<String> =
-        alignment.iter().map(|case| case.input.clone()).collect();
-    if let Some(path) = args.get("deep-corpus") {
-        for (name, input) in read_deep_corpus_inputs(path)? {
-            if !seen_inputs.insert(input.clone()) {
-                continue;
-            }
-            let tokens = match &lite_runtime {
-                Some(lexicon) => match lexicon.tokenize(&language, None, &input) {
-                    Ok(stream) => stream
-                        .tokens
-                        .into_iter()
-                        .map(|token| semalume::tailor::RoleSpan {
-                            offset: token.offset,
-                            length: token.length,
-                            role: token.role,
-                        })
-                        .collect(),
-                    Err(_) => continue,
-                },
-                None => continue,
-            };
-            alignment.push(semalume::tailor::AlignmentCase {
-                name,
-                input,
-                tokens,
-            });
-        }
-    }
-
-    let vocabulary =
-        Vocabulary::load(&PathBuf::from(&vocabulary_path)).map_err(|error| error.to_string())?;
-    let report = semalume::tailor::derive_bindings(
-        &artifact,
-        &tailored.entry,
-        &alignment,
-        &vocabulary,
-        &tailored,
-    );
-    let semantics = semalume::tailor::render_semantics(
-        &language,
-        &grammar_name,
-        &tailored.entry,
-        &report.bindings,
-    );
-    let semantics_path = out_dir.join(format!("{language}.smls"));
-    std::fs::write(&semantics_path, semantics)
-        .map_err(|error| format!("cannot write tailored semantics: {error}"))?;
+    std::fs::write(&grammar_path, &extracted.source)
+        .map_err(|error| format!("cannot write extracted grammar: {error}"))?;
 
     let report_json = serde_json::json!({
-        "kind": "semalume.lite-tailoring-report",
+        "kind": "semalume.lite-extraction-report",
         "schema_version": "1.0.0",
         "language": language,
         "deep_grammar": {
             "path": deep_grammar_path,
             "sha256": sha256_file(&deep_grammar_path)?,
         },
-        "inputs": alignment.len(),
-        "parsed_inputs": report.parsed_inputs,
-        "parse_failures": report.failures,
-        "tailored_grammar": {
-            "path": grammar_path.display().to_string(),
-            "sha256": sha256_file(grammar_path.to_str().unwrap_or_default())?,
-            "captures": tailored.captures,
-            "literal_captures": report.literal_captures,
-            "token_captures": report.token_captures,
+        "bindings": {
+            "path": smls_path,
+            "sha256": sha256_file(&smls_path)?,
+            "selectors": extracted.selectors,
         },
-        "bindings": report.bindings,
-        "mixed_role_captures": report.mixed,
-        "unbound_captures": report.unbound,
+        "selected_captures": extracted.selected_captures,
+        "kept_captures": extracted.kept_captures,
+        "grammar": {
+            "path": grammar_path.display().to_string(),
+            "grammar_name": extracted.grammar_name,
+            "entry": extracted.entry,
+            "sha256": sha256_file(grammar_path.to_str().unwrap_or_default())?,
+        },
     });
-    let report_path = out_dir.join("tailoring-report.json");
+    let report_path = out_dir.join("extraction-report.json");
     std::fs::write(
         &report_path,
         serde_json::to_string_pretty(&report_json).map_err(|error| error.to_string())? + "\n",
     )
-    .map_err(|error| format!("cannot write tailoring report: {error}"))?;
+    .map_err(|error| format!("cannot write extraction report: {error}"))?;
     println!(
-        "tailored {language}: grammar={} bindings={} parsed={}/{} mixed={} report={}",
+        "extracted {language}: grammar={} selectors={} kept_captures={} report={}",
         grammar_path.display(),
-        report.bindings.len(),
-        report.parsed_inputs,
-        alignment.len(),
-        report.mixed.len(),
+        extracted.selectors.len(),
+        extracted.kept_captures.len(),
         report_path.display()
     );
     Ok(())
@@ -634,7 +493,7 @@ fn main() {
         "lsp" => cmd_lsp(&args),
         "mcp" => cmd_mcp(&args),
         "smp" => cmd_smp(&args),
-        "tailor" => cmd_tailor(&args),
+        "tailor" | "extract" => cmd_tailor(&args),
         other => Err(format!("unknown command: {other}")),
     };
     if let Err(error) = result {
