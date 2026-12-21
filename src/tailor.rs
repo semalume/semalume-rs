@@ -1,64 +1,165 @@
-//! Deep-grammar tailoring for Semalume lite grammars (semalume/grammars#117).
+//! Deterministic extraction of Semalume tokenizer (lite) grammars from deep
+//! PARG grammars and appearance bindings (semalume/grammars#117).
 //!
-//! The canonical grammar source is the deep PARG grammar in parsanol/grammars.
-//! A Semalume lite tokenizer is derived from it as a filtered projection:
+//! The deep grammar is the canonical source and exposes the complete lexical
+//! and structural CST. `.smls` appearance bindings select which captures and
+//! capture paths become tokens and assign their roles. The lite grammar is the
+//! deterministic projection of the deep grammar under those bindings:
 //!
-//! 1. [`tailor_source`] adds explicit captures on lexer token references and
-//!    literal terminals of a deep PARG grammar, preserving the grammar's own
-//!    captures and parser-rule paths, and renders the tailored PARG source.
-//! 2. [`derive_bindings`] parses alignment inputs with the tailored artifact
-//!    and aligns capture paths to roles observed in the current Semalume lite
-//!    runtime (or corpus), producing `.smls` appearance bindings.
-//! 3. [`render_semantics`] emits the Semalume semantics DSL source.
+//! * every capture wrapper selected by a `rule`, `path` or `embed` selector is
+//!   preserved verbatim (the same capture name, not a generated one);
+//! * structural capture ancestors needed to keep a selected capture's path are
+//!   preserved;
+//! * unselected capture wrappers are inlined, leaving the deep grammar's
+//!   parsing structure unchanged;
+//! * no corpus alignment, runtime heuristics or generated capture names are
+//!   involved.
+//!
+//! The appearance bindings are an input, not an output: `extract_tokenizer_grammar`
+//! preserves their selectors exactly and only yields the projected grammar.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 
 use parsanol::parg::frontend::envelope::compile_source;
 use parsanol::parg::frontend::parser::{self, Node};
 use parsanol::PargArtifact;
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::Serialize;
 
-use crate::vocabulary::Vocabulary;
+/// One appearance-binding selector read from a `.smls` source.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct BindingSelector {
+    pub kind: String,
+    pub selector: String,
+}
 
-/// One tailored lite grammar source plus its capture bookkeeping.
+/// One extracted tokenizer grammar source plus capture bookkeeping.
 #[derive(Debug, Clone, Serialize)]
 pub struct TailoredGrammar {
     pub source: String,
     pub grammar_name: String,
     pub entry: String,
-    pub captures: Vec<String>,
-    pub literal_captures: usize,
-    pub token_captures: usize,
+    pub selectors: Vec<BindingSelector>,
+    pub selected_captures: Vec<String>,
+    pub kept_captures: Vec<String>,
 }
 
-/// Compile a tailored grammar source into a PARG artifact.
+/// Compile an extracted grammar source into a PARG artifact.
 pub fn compile_tailored(source: &str) -> Result<PargArtifact, String> {
     let envelope = compile_source(source)?;
     let text = serde_json::to_string(&envelope).map_err(|e| e.to_string())?;
     PargArtifact::from_json(&text).map_err(|e| e.to_string())
 }
 
-/// Tailor a deep PARG grammar source: wrap lexer token references and literal
-/// terminals with explicit captures, keep parser-rule captures/paths, and
-/// render the resulting PARG source.
-pub fn tailor_source(deep_source: &str) -> Result<TailoredGrammar, String> {
+/// Parse the `rule`, `path`, and `embed` selectors from a `.smls` source.
+pub fn parse_smls_selectors(source: &str) -> Result<Vec<BindingSelector>, String> {
+    let mut selectors = Vec::new();
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    for (index, raw) in source.lines().enumerate() {
+        let line = raw.split('#').next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        let keyword = tokens[0];
+        if !matches!(keyword, "rule" | "path" | "embed") {
+            continue;
+        }
+        let selector = tokens.get(1).ok_or_else(|| {
+            format!(
+                "line {}: {} selector is missing",
+                index + 1,
+                keyword
+            )
+        })?;
+        let kind = match keyword {
+            "rule" => {
+                if selector.contains('.') {
+                    return Err(format!(
+                        "line {}: rule selector {selector:?} must be a single capture name",
+                        index + 1
+                    ));
+                }
+                "rule"
+            }
+            "path" => {
+                let segments: Vec<&str> = selector.split('.').collect();
+                if segments.len() < 2 || segments.iter().any(|segment| segment.is_empty()) {
+                    return Err(format!(
+                        "line {}: path selector {selector:?} must have at least two non-empty segments",
+                        index + 1
+                    ));
+                }
+                "path"
+            }
+            "embed" => {
+                if selector.contains('.') {
+                    "path"
+                } else {
+                    "rule"
+                }
+            }
+            _ => unreachable!(),
+        };
+        let key = (kind.to_string(), selector.to_string());
+        if seen.insert(key) {
+            selectors.push(BindingSelector {
+                kind: kind.to_string(),
+                selector: selector.to_string(),
+            });
+        }
+    }
+    if selectors.is_empty() {
+        return Err("no rule, path or embed selectors found in .smls source".to_string());
+    }
+    Ok(selectors)
+}
+
+/// Deterministically extract a tokenizer grammar from a deep PARG grammar
+/// under the given appearance-binding selectors.
+pub fn extract_tokenizer_grammar(
+    deep_source: &str,
+    selectors: &[BindingSelector],
+) -> Result<TailoredGrammar, String> {
     let (parsed, _mode, _glue, states) =
         parser::parse_grammar_with_state(deep_source).map_err(|e| e.to_string())?;
     if !states.is_empty() {
         return Err(
-            "deep grammar declares state slots; tailoring preserves stateless grammars only"
+            "deep grammar declares state slots; extraction preserves stateless grammars only"
                 .to_string(),
         );
     }
     let document = parsed.document;
     let atomic_rules: HashSet<String> = parsed.atomic_rules.iter().cloned().collect();
-    let mut rules: Vec<(String, Node)> = document.rules.clone();
     let rule_map: HashMap<String, Node> = document
         .rules
         .iter()
         .map(|(name, node)| (name.clone(), node.clone()))
         .collect();
+
+    let mut all_captures: BTreeSet<String> = BTreeSet::new();
+    for (_, node) in &document.rules {
+        collect_capture_names(node, &mut all_captures);
+    }
+
+    let mut required: HashSet<String> = HashSet::new();
+    let mut selected: BTreeSet<String> = BTreeSet::new();
+    for selector in selectors {
+        let segments: Vec<&str> = if selector.kind == "path" {
+            selector.selector.split('.').collect()
+        } else {
+            vec![selector.selector.as_str()]
+        };
+        for segment in segments {
+            if segment.is_empty() || !all_captures.contains(segment) {
+                return Err(format!(
+                    "{} selector {:?} names capture {:?}, which the deep grammar does not expose",
+                    selector.kind, selector.selector, segment
+                ));
+            }
+            required.insert(segment.to_string());
+            selected.insert(segment.to_string());
+        }
+    }
 
     let mut skip_seeds = Vec::new();
     if let Some(skip) = &document.skip_declaration {
@@ -66,45 +167,42 @@ pub fn tailor_source(deep_source: &str) -> Result<TailoredGrammar, String> {
     }
     let skip_closure = closure(skip_seeds, &rule_map);
 
-    let mut parser_refs = Vec::new();
-    for (name, node) in &document.rules {
-        if atomic_rules.contains(name) || skip_closure.contains(name) {
-            continue;
-        }
-        collect_refs(node, &mut parser_refs);
-    }
-    let atomic_refs: HashSet<String> = parser_refs
-        .into_iter()
-        .filter(|name| {
-            atomic_rules.contains(name)
-                && rule_map.contains_key(name)
-                && !skip_closure.contains(name)
-        })
+    // Compute which rules can produce a selected capture (through refs), so
+    // structural capture ancestors of selected leaves are preserved.
+    let mut rule_has_required: HashMap<String, bool> = document
+        .rules
+        .iter()
+        .map(|(name, _)| (name.clone(), false))
         .collect();
-
-    let mut used_names = BTreeSet::new();
-    for (_, node) in &document.rules {
-        collect_capture_names(node, &mut used_names);
-    }
-    let mut transformer = Transformer {
-        atomic_refs,
-        rule_map: rule_map.clone(),
-        used: used_names.into_iter().collect(),
-        literal_captures: 0,
-        token_captures: 0,
-    };
-
-    for (name, node) in rules.iter_mut() {
-        if atomic_rules.contains(name) || skip_closure.contains(name) {
-            continue;
+    loop {
+        let mut changed = false;
+        for (name, node) in &document.rules {
+            if *rule_has_required.get(name).unwrap_or(&false) {
+                continue;
+            }
+            if expr_has_required(node, &required, &rule_has_required) {
+                rule_has_required.insert(name.clone(), true);
+                changed = true;
+            }
         }
-        let inlined = inline_alias_caps(node.clone(), &rule_map, 0);
-        *node = transformer.transform_expr(inlined, false);
+        if !changed {
+            break;
+        }
     }
 
-    let mut capture_names: BTreeSet<String> = BTreeSet::new();
-    for (_, node) in &rules {
-        collect_captures_sorted(node, &mut capture_names);
+    let mut transformed_rules: Vec<(String, Node)> = Vec::with_capacity(document.rules.len());
+    for (name, node) in &document.rules {
+        if skip_closure.contains(name) {
+            transformed_rules.push((name.clone(), node.clone()));
+        } else {
+            let (filtered, _) = project_node(node.clone(), &required, &rule_has_required);
+            transformed_rules.push((name.clone(), filtered));
+        }
+    }
+
+    let mut kept_captures: BTreeSet<String> = BTreeSet::new();
+    for (_, node) in &transformed_rules {
+        collect_capture_names(node, &mut kept_captures);
     }
 
     let entry = document
@@ -114,8 +212,11 @@ pub fn tailor_source(deep_source: &str) -> Result<TailoredGrammar, String> {
         .unwrap_or_else(|| "main".to_string());
 
     let mut source = String::new();
-    source.push_str("# Semalume lite grammar derived from a deep PARG grammar.\n");
-    source.push_str("# Generated by semalume-rs tailor -- edit the deep grammar, not this file.\n");
+    source.push_str("# Semalume tokenizer grammar extracted from a deep PARG grammar.\n");
+    source.push_str(
+        "# Generated deterministically by semalume-rs tailor from the deep grammar and .smls\n",
+    );
+    source.push_str("# appearance bindings -- edit the deep grammar or bindings, not this file.\n");
     source.push_str(&format!(
         "grammar {} version \"{}\" edition 2 {{\n",
         document.grammar_name, document.version
@@ -123,16 +224,16 @@ pub fn tailor_source(deep_source: &str) -> Result<TailoredGrammar, String> {
     if let Some(skip) = &document.skip_declaration {
         source.push_str(&format!("  skip = {}\n", render_node(skip)?));
     }
-    for (name, node) in &rules {
+    for (name, node) in &transformed_rules {
         let prefix = if atomic_rules.contains(name) {
             "atomic "
         } else {
             ""
         };
-        source.push_str(&format!("  {}{} = {}\n", prefix, name, render_node(node)?));
+        source.push_str(&format!("  {prefix}{name} = {}\n", render_node(node)?));
     }
     for (name, target) in &document.entries {
-        source.push_str(&format!("  entry {}: {}\n", name, target));
+        source.push_str(&format!("  entry {name}: {target}\n"));
     }
     source.push_str("}\n");
 
@@ -140,9 +241,9 @@ pub fn tailor_source(deep_source: &str) -> Result<TailoredGrammar, String> {
         source,
         grammar_name: document.grammar_name.clone(),
         entry,
-        captures: capture_names.into_iter().collect(),
-        literal_captures: transformer.literal_captures,
-        token_captures: transformer.token_captures,
+        selectors: selectors.to_vec(),
+        selected_captures: selected.into_iter().collect(),
+        kept_captures: kept_captures.into_iter().collect(),
     })
 }
 
@@ -225,189 +326,139 @@ fn collect_capture_names(node: &Node, out: &mut BTreeSet<String>) {
     }
 }
 
-fn collect_captures_sorted(node: &Node, out: &mut BTreeSet<String>) {
-    collect_capture_names(node, out);
-}
-
-fn unique_capture(used: &mut HashSet<String>, base: &str) -> String {
-    let mut candidate = base.to_string();
-    let mut suffix = 1usize;
-    while used.contains(&candidate) {
-        suffix += 1;
-        candidate = format!("{base}_{suffix}");
-    }
-    used.insert(candidate.clone());
-    candidate
-}
-
-fn cap_node(name: String, child: Node) -> Node {
-    let mut node = Node::default();
-    node.kind = "cap".to_string();
-    node.name = Some(name);
-    node.child = Some(Box::new(child));
-    node
-}
-
-struct Transformer {
-    atomic_refs: HashSet<String>,
-    rule_map: HashMap<String, Node>,
-    used: HashSet<String>,
-    literal_captures: usize,
-    token_captures: usize,
-}
-
-impl Transformer {
-    fn transform_expr(&mut self, node: Node, in_pred: bool) -> Node {
-        match node.kind.as_str() {
-            "lit" => {
-                if in_pred {
-                    return node;
-                }
-                let text = node.text.clone().unwrap_or_default();
-                if text.is_empty() {
-                    return node;
-                }
-                self.literal_captures += 1;
-                let hex: String = text.as_bytes().iter().map(|b| format!("{b:02x}")).collect();
-                let name = unique_capture(
-                    &mut self.used,
-                    &format!("lit_{hex}_{}", self.literal_captures),
-                );
-                cap_node(name, node)
-            }
-            "ref" => {
-                let name = node.name.clone().unwrap_or_default();
-                if in_pred
-                    || !self.atomic_refs.contains(&name)
-                    || !self.rule_map.contains_key(&name)
-                {
-                    return node;
-                }
-                self.token_captures += 1;
-                let capture = unique_capture(
-                    &mut self.used,
-                    &format!("tok_{name}_{}", self.token_captures),
-                );
-                cap_node(capture, node)
-            }
-            "seq" | "alt" => {
-                let mut node = node;
-                if node.kind == "seq" {
-                    if let Some(items) = node.items.take() {
-                        node.items = Some(
-                            items
-                                .into_iter()
-                                .map(|item| self.transform_expr(item, in_pred))
-                                .collect(),
-                        );
-                    }
-                } else if let Some(branches) = node.branches.take() {
-                    node.branches = Some(
-                        branches
-                            .into_iter()
-                            .map(|branch| self.transform_expr(branch, in_pred))
-                            .collect(),
-                    );
-                }
-                node
-            }
-            "rep" | "lazy_rep" | "opt" | "lazy_opt" => {
-                let mut node = node;
-                node.child = node
-                    .child
-                    .take()
-                    .map(|child| Box::new(self.transform_expr(*child, in_pred)));
-                node
-            }
-            "cap" => {
-                let mut node = node;
-                node.child = node
-                    .child
-                    .take()
-                    .map(|child| Box::new(self.transform_expr(*child, in_pred)));
-                node
-            }
-            "pred" => {
-                let mut node = node;
-                node.child = node
-                    .child
-                    .take()
-                    .map(|child| Box::new(self.transform_expr(*child, true)));
-                node
-            }
-            _ => node,
-        }
-    }
-}
-
-fn inline_alias_caps(node: Node, rules: &HashMap<String, Node>, depth: usize) -> Node {
-    if depth > 8 {
-        return node;
-    }
+fn expr_has_required(
+    node: &Node,
+    required: &HashSet<String>,
+    rule_has_required: &HashMap<String, bool>,
+) -> bool {
     match node.kind.as_str() {
         "cap" => {
-            let mut node = node;
-            let name = node.name.clone();
+            node.name
+                .as_ref()
+                .map(|name| required.contains(name))
+                .unwrap_or(false)
+                || node
+                    .child
+                    .as_deref()
+                    .map(|child| expr_has_required(child, required, rule_has_required))
+                    .unwrap_or(false)
+        }
+        "ref" => node
+            .name
+            .as_ref()
+            .and_then(|name| rule_has_required.get(name))
+            .copied()
+            .unwrap_or(false),
+        "seq" => node
+            .items
+            .as_ref()
+            .map(|items| {
+                items
+                    .iter()
+                    .any(|item| expr_has_required(item, required, rule_has_required))
+            })
+            .unwrap_or(false),
+        "alt" => node
+            .branches
+            .as_ref()
+            .map(|branches| {
+                branches
+                    .iter()
+                    .any(|branch| expr_has_required(branch, required, rule_has_required))
+            })
+            .unwrap_or(false),
+        "rep" | "lazy_rep" | "opt" | "lazy_opt" | "pred" => node
+            .child
+            .as_deref()
+            .map(|child| expr_has_required(child, required, rule_has_required))
+            .unwrap_or(false),
+        _ => false,
+    }
+}
+
+fn project_node(
+    mut node: Node,
+    required: &HashSet<String>,
+    rule_has_required: &HashMap<String, bool>,
+) -> (Node, bool) {
+    let kind = node.kind.clone();
+    match kind.as_str() {
+        "cap" => {
+            let name = node.name.clone().unwrap_or_default();
             let child = node.child.take();
-            if let Some(child_node) = child {
-                if child_node.kind == "ref" {
-                    if let Some(target_name) = &child_node.name {
-                        if let Some(target) = rules.get(target_name) {
-                            if target.kind == "cap" && target.name != name {
-                                if let Some(inner) = target.child.clone() {
-                                    let mut out = Node::default();
-                                    out.kind = "cap".to_string();
-                                    out.name = name;
-                                    out.child =
-                                        Some(Box::new(inline_alias_caps(*inner, rules, depth + 1)));
-                                    return out;
-                                }
-                            }
-                        }
-                    }
+            let (new_child, child_has) = match child {
+                Some(child) => {
+                    let (filtered, has) =
+                        project_node(*child, required, rule_has_required);
+                    (Some(Box::new(filtered)), has)
                 }
-                let mut out = Node::default();
-                out.kind = "cap".to_string();
-                out.name = name;
-                out.child = Some(Box::new(inline_alias_caps(*child_node, rules, depth)));
-                out
+                None => (None, false),
+            };
+            let selected = required.contains(&name);
+            if selected || child_has {
+                let mut out = node;
+                out.name = Some(name);
+                out.child = new_child;
+                (out, true)
             } else {
-                node
+                let inner = new_child.map(|boxed| *boxed).unwrap_or_default();
+                (inner, false)
             }
         }
         "seq" => {
             let mut node = node;
+            let mut any = false;
             if let Some(items) = node.items.take() {
-                node.items = Some(
-                    items
-                        .into_iter()
-                        .map(|item| inline_alias_caps(item, rules, depth))
-                        .collect(),
-                );
+                let filtered = items
+                    .into_iter()
+                    .map(|item| {
+                        let (node, has) = project_node(item, required, rule_has_required);
+                        any |= has;
+                        node
+                    })
+                    .collect();
+                node.items = Some(filtered);
             }
-            node
+            (node, any)
         }
         "alt" => {
             let mut node = node;
+            let mut any = false;
             if let Some(branches) = node.branches.take() {
-                node.branches = Some(
-                    branches
-                        .into_iter()
-                        .map(|branch| inline_alias_caps(branch, rules, depth))
-                        .collect(),
-                );
+                let filtered = branches
+                    .into_iter()
+                    .map(|branch| {
+                        let (node, has) = project_node(branch, required, rule_has_required);
+                        any |= has;
+                        node
+                    })
+                    .collect();
+                node.branches = Some(filtered);
             }
-            node
+            (node, any)
         }
         "rep" | "lazy_rep" | "opt" | "lazy_opt" | "pred" => {
             let mut node = node;
-            node.child = node
-                .child
-                .take()
-                .map(|child| Box::new(inline_alias_caps(*child, rules, depth)));
-            node
+            let (child, has) = match node.child.take() {
+                Some(child) => {
+                    let (filtered, has) = project_node(*child, required, rule_has_required);
+                    (Some(Box::new(filtered)), has)
+                }
+                None => (None, false),
+            };
+            node.child = child;
+            (node, has)
         }
-        _ => node,
+        "ref" => {
+            let has = node
+                .name
+                .as_ref()
+                .and_then(|name| rule_has_required.get(name))
+                .copied()
+                .unwrap_or(false);
+            (node, has)
+        }
+        _ => (node, false),
     }
 }
 
@@ -531,7 +582,7 @@ fn render_node(node: &Node) -> Result<String, String> {
             node.name.clone().unwrap_or_default()
         )),
         other => Err(format!(
-            "unsupported PARG node kind {other:?} in tailored grammar"
+            "unsupported PARG node kind {other:?} in extracted grammar"
         )),
     }
 }
@@ -552,351 +603,137 @@ fn quote_parg(text: &str) -> String {
     out
 }
 
-/// A role-labeled byte span used to transfer learned roles onto the deep CST.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct RoleSpan {
-    pub offset: usize,
-    pub length: usize,
-    pub role: String,
-}
-
-/// One alignment input with the role spans from the current lite runtime.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct AlignmentCase {
-    pub name: String,
-    pub input: String,
-    pub tokens: Vec<RoleSpan>,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct MixedRole {
-    pub roles: BTreeMap<String, f64>,
-    pub lca: Option<String>,
-    pub top: String,
-}
-
-#[derive(Debug, Clone, Serialize)]
-pub struct DeriveReport {
-    pub bindings: BTreeMap<String, String>,
-    pub mixed: BTreeMap<String, MixedRole>,
-    pub unbound: Vec<String>,
-    pub parsed_inputs: usize,
-    pub failures: Vec<String>,
-    pub capture_count: usize,
-    pub literal_captures: usize,
-    pub token_captures: usize,
-}
-
-struct ShapeLeaf {
-    capture: String,
-    offset: usize,
-    length: usize,
-}
-
-fn collect_shape_leaves(value: &Value, path: &mut Vec<String>, out: &mut Vec<ShapeLeaf>) {
-    match value {
-        Value::Object(map) => {
-            if let (Some(offset), Some(text)) = (
-                map.get("offset").and_then(Value::as_u64),
-                map.get("value").and_then(Value::as_str),
-            ) {
-                out.push(ShapeLeaf {
-                    capture: path.last().cloned().unwrap_or_default(),
-                    offset: offset as usize,
-                    length: text.len(),
-                });
-                return;
-            }
-            let mut keys: Vec<&String> = map.keys().collect();
-            keys.sort();
-            for key in keys {
-                path.push(key.clone());
-                collect_shape_leaves(&map[key], path, out);
-                path.pop();
-            }
-        }
-        Value::Array(items) => {
-            for item in items {
-                collect_shape_leaves(item, path, out);
-            }
-        }
-        _ => {}
-    }
-}
-
-fn role_lca(roles: &[String], vocabulary: &Vocabulary) -> Option<String> {
-    if roles.is_empty() {
-        return None;
-    }
-    let first = vocabulary.role_chain(&roles[0]);
-    let mut common_len = first.len();
-    for role in &roles[1..] {
-        let chain = vocabulary.role_chain(role);
-        let mut prefix = 0;
-        while prefix < common_len && prefix < chain.len() && first[prefix] == chain[prefix] {
-            prefix += 1;
-        }
-        common_len = prefix;
-    }
-    if common_len == 0 {
-        None
-    } else {
-        Some(first[common_len - 1].clone())
-    }
-}
-
-/// Align capture paths from the tailored grammar against role spans produced
-/// by the existing Semalume lite runtime or corpus.
-pub fn derive_bindings(
-    artifact: &PargArtifact,
-    entry: &str,
-    inputs: &[AlignmentCase],
-    vocabulary: &Vocabulary,
-    tailored: &TailoredGrammar,
-) -> DeriveReport {
-    let mut evidence: HashMap<String, HashMap<String, f64>> = HashMap::new();
-    let mut parsed_inputs = 0usize;
-    let mut failures = Vec::new();
-
-    for case in inputs {
-        let shape = match artifact.parse_shape(entry, &case.input) {
-            Ok(shape) => shape,
-            Err(error) => {
-                failures.push(format!("{}: {}", case.name, error));
-                continue;
-            }
-        };
-        parsed_inputs += 1;
-        let mut leaves = Vec::new();
-        collect_shape_leaves(&shape, &mut Vec::new(), &mut leaves);
-        for leaf in leaves {
-            let end = leaf.offset.saturating_add(leaf.length);
-            let exact = case
-                .tokens
-                .iter()
-                .find(|t| t.offset == leaf.offset && t.length == leaf.length);
-            let overlaps: Vec<(usize, &str)> = case
-                .tokens
-                .iter()
-                .filter_map(|t| {
-                    let t_end = t.offset.saturating_add(t.length);
-                    let lo = leaf.offset.max(t.offset);
-                    let hi = end.min(t_end);
-                    if hi > lo {
-                        Some((hi - lo, t.role.as_str()))
-                    } else {
-                        None
-                    }
-                })
-                .collect();
-            if overlaps.is_empty() {
-                continue;
-            }
-            let (role, purity) = if let Some(token) = exact {
-                (token.role.clone(), 1.0f64)
-            } else {
-                let mut agg: HashMap<&str, usize> = HashMap::new();
-                for (bytes, role) in &overlaps {
-                    *agg.entry(role).or_insert(0) += *bytes;
-                }
-                let (best_role, best_bytes) = agg
-                    .iter()
-                    .max_by(|(ra, wa), (rb, wb)| wa.cmp(wb).then_with(|| rb.cmp(ra)))
-                    .map(|(role, weight)| (*role, *weight))
-                    .unwrap_or(("text", 0));
-                let total: usize = overlaps.iter().map(|(bytes, _)| *bytes).sum();
-                (
-                    best_role.to_string(),
-                    best_bytes as f64 / total.max(1) as f64,
-                )
-            };
-            if !vocabulary.roles.contains_key(&role) {
-                continue;
-            }
-            let weight = leaf.length as f64 * purity;
-            if weight > 0.0 {
-                *evidence
-                    .entry(leaf.capture)
-                    .or_default()
-                    .entry(role)
-                    .or_insert(0.0) += weight;
-            }
-        }
-    }
-
-    let mut bindings = BTreeMap::new();
-    let mut mixed = BTreeMap::new();
-    for (capture, roles) in &evidence {
-        let total: f64 = roles.values().sum();
-        if total <= 0.0 {
-            continue;
-        }
-        let (top_role, top_weight) = roles
-            .iter()
-            .max_by(|(ra, wa), (rb, wb)| {
-                wa.partial_cmp(wb)
-                    .unwrap_or(std::cmp::Ordering::Equal)
-                    .then_with(|| rb.cmp(ra))
-            })
-            .map(|(role, weight)| (role.clone(), *weight))
-            .unwrap();
-        let chosen = if roles.len() == 1 || top_weight / total >= 0.9 {
-            top_role.clone()
-        } else {
-            let role_names: Vec<String> = roles.keys().cloned().collect();
-            let lca = role_lca(&role_names, vocabulary);
-            mixed.insert(
-                capture.clone(),
-                MixedRole {
-                    roles: roles.clone().into_iter().collect(),
-                    lca: lca.clone(),
-                    top: top_role.clone(),
-                },
-            );
-            lca.unwrap_or(top_role)
-        };
-        if vocabulary.roles.contains_key(&chosen) {
-            bindings.insert(capture.clone(), chosen);
-        }
-    }
-
-    let unbound = tailored
-        .captures
-        .iter()
-        .filter(|capture| !bindings.contains_key(*capture))
-        .cloned()
-        .collect();
-
-    DeriveReport {
-        bindings: bindings.into_iter().collect(),
-        mixed,
-        unbound,
-        parsed_inputs,
-        failures,
-        capture_count: tailored.captures.len(),
-        literal_captures: tailored.literal_captures,
-        token_captures: tailored.token_captures,
-    }
-}
-
-/// Render a Semalume semantics DSL source (`.smls`) from role bindings.
-pub fn render_semantics(
-    language: &str,
-    grammar_name: &str,
-    entry: &str,
-    bindings: &BTreeMap<String, String>,
-) -> String {
-    let mut out = String::new();
-    out.push_str(&format!(
-        "semalume_semantics \"1.0\" language {language} {{\n"
-    ));
-    out.push_str(&format!("  grammar \"{grammar_name}\" entry \"{entry}\"\n"));
-    for (capture, role) in bindings {
-        out.push_str(&format!("  rule {capture} -> scope {role}\n"));
-    }
-    out.push_str("}\n");
-    out
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use parsanol::PargArtifact;
 
     const DEEP_GRAMMAR: &str = r#"grammar T version "1.0.0" edition 2 {
   ws = *( %x20 )
   atomic WORD = 1*( %x61-7A )
-  value = word / "!"
-  word = WORD
+  value = word
+  word = ( ( WORD ) as word_capture ) ( "!" ) as bang_capture ( "?" ) as unbound_capture
   entry main: value
 }
 "#;
 
-    fn test_vocabulary() -> Vocabulary {
-        Vocabulary::from_json(
-            r#"{"version":"1.0.0","roles":[
-                {"name":"text","parent":null},
-                {"name":"whitespace","parent":"text"},
-                {"name":"string","parent":"text"},
-                {"name":"number","parent":"text"},
-                {"name":"number.integer","parent":"number"},
-                {"name":"number.float","parent":"number"},
-                {"name":"keyword.control","parent":"text"}
-            ],"modifiers":[]}"#,
-        )
-        .unwrap()
-    }
-
-    #[test]
-    fn tailors_token_refs_and_literals_into_captures() {
-        let tailored = tailor_source(DEEP_GRAMMAR).expect("tailor succeeds");
-        assert!(tailored.source.contains("tok_WORD_"));
-        assert!(tailored.source.contains("lit_21_"));
-        assert!(tailored.captures.iter().any(|c| c.starts_with("tok_WORD_")));
-        assert!(tailored.captures.iter().any(|c| c.starts_with("lit_21_")));
-        assert!(tailored.entry == "main");
-        let artifact = compile_tailored(&tailored.source).expect("tailored grammar compiles");
-        let shape = artifact.parse_shape("main", "abc").unwrap();
-        let mut leaves = Vec::new();
-        collect_shape_leaves(&shape, &mut Vec::new(), &mut leaves);
-        assert_eq!(leaves.len(), 1);
-        assert!(leaves[0].capture.starts_with("tok_WORD_"));
-        let shape = artifact.parse_shape("main", "!").unwrap();
-        let mut leaves = Vec::new();
-        collect_shape_leaves(&shape, &mut Vec::new(), &mut leaves);
-        assert_eq!(leaves.len(), 1);
-        assert!(leaves[0].capture.starts_with("lit_21_"));
-    }
-
-    #[test]
-    fn derives_lca_for_mixed_capture_roles() {
-        let grammar = r#"
-grammar N version "1.0.0" edition 2 {
-  atomic NUMBER = 1*( %x30-39 ) [ ( "." 1*( %x30-39 ) ) ]
-  value = NUMBER
-  entry main: value
-}
-"#;
-        let tailored = tailor_source(grammar).unwrap();
-        let artifact = compile_tailored(&tailored.source).unwrap();
-        let vocab = test_vocabulary();
-        let capture = tailored
-            .captures
+    fn selectors(pairs: &[(&str, &str)]) -> Vec<BindingSelector> {
+        pairs
             .iter()
-            .find(|c| c.starts_with("tok_NUMBER_"))
-            .unwrap()
-            .clone();
-        let inputs = vec![
-            AlignmentCase {
-                name: "int".to_string(),
-                input: "123".to_string(),
-                tokens: vec![RoleSpan {
-                    offset: 0,
-                    length: 3,
-                    role: "number.integer".to_string(),
-                }],
-            },
-            AlignmentCase {
-                name: "float".to_string(),
-                input: "4.5".to_string(),
-                tokens: vec![RoleSpan {
-                    offset: 0,
-                    length: 3,
-                    role: "number.float".to_string(),
-                }],
-            },
-        ];
-        let report = derive_bindings(&artifact, "main", &inputs, &vocab, &tailored);
-        assert_eq!(report.parsed_inputs, 2);
-        assert_eq!(report.bindings.get(&capture), Some(&"number".to_string()));
-        assert!(report.mixed.contains_key(&capture));
+            .map(|(kind, selector)| BindingSelector {
+                kind: kind.to_string(),
+                selector: selector.to_string(),
+            })
+            .collect()
     }
 
     #[test]
-    fn renders_semantics_bindings() {
-        let mut bindings = BTreeMap::new();
-        bindings.insert("tok_X_1".to_string(), "keyword.control".to_string());
-        let smls = render_semantics("demo", "demo.parg", "main", &bindings);
-        assert!(smls.contains("grammar \"demo.parg\" entry \"main\""));
-        assert!(smls.contains("rule tok_X_1 -> scope keyword.control"));
+    fn parses_rule_path_and_embed_selectors() {
+        let source = r#"
+semalume_semantics "1.0" language demo {
+  grammar "demo.parg" entry "main"
+  rule word_capture -> scope keyword
+  path group.word_capture -> scope entity.name
+  embed stream with grammar "../json/json.parg" entry "main"
+}
+"#;
+        let parsed = parse_smls_selectors(source).expect("selectors parse");
+        assert_eq!(
+            parsed,
+            selectors(&[
+                ("rule", "word_capture"),
+                ("path", "group.word_capture"),
+                ("rule", "stream"),
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_path_selector_with_one_segment() {
+        let source = "semalume_semantics \"1.0\" language demo {\n  path lone -> scope text\n}\n";
+        assert!(parse_smls_selectors(source).is_err());
+    }
+
+    #[test]
+    fn extracts_only_selected_captures_deterministically() {
+        let bindings = selectors(&[("rule", "word_capture"), ("rule", "bang_capture")]);
+        let extracted = extract_tokenizer_grammar(DEEP_GRAMMAR, &bindings).expect("extract");
+        assert!(extracted.source.contains("as word_capture"));
+        assert!(extracted.source.contains("as bang_capture"));
+        assert!(!extracted.source.contains("unbound_capture"));
+        assert_eq!(extracted.entry, "main");
+        assert_eq!(
+            extracted.selected_captures,
+            vec!["bang_capture".to_string(), "word_capture".to_string()]
+        );
+
+        let again = extract_tokenizer_grammar(DEEP_GRAMMAR, &bindings).expect("extract again");
+        assert_eq!(extracted.source, again.source);
+
+        let artifact = compile_tailored(&extracted.source).expect("extracted grammar compiles");
+        let shape = artifact.parse_shape("main", "abc!?").expect("shape");
+        let mut leaves = Vec::new();
+        let mut path = Vec::new();
+        collect_shape_leaf_captures(&shape, &mut path, &mut leaves);
+        assert_eq!(leaves, vec!["bang_capture".to_string(), "word_capture".to_string()]);
+    }
+
+    #[test]
+    fn preserves_structural_capture_ancestors_of_selected_leaves() {
+        let deep = r#"grammar T version "1.0.0" edition 2 {
+  ws = *( %x20 )
+  item = ( "a" ) as selected
+  group = ( item ) as container
+  document = group
+  entry main: document
+}
+"#;
+        let extracted = extract_tokenizer_grammar(
+            deep,
+            &selectors(&[("path", "container.selected")]),
+        )
+        .expect("extract path");
+        assert!(extracted.source.contains("as container"));
+        assert!(extracted.source.contains("as selected"));
+        let artifact: PargArtifact =
+            compile_tailored(&extracted.source).expect("extracted path grammar compiles");
+        assert!(artifact.parse_shape("main", "a").is_ok());
+    }
+
+    #[test]
+    fn rejects_selector_missing_from_deep_grammar() {
+        let error = extract_tokenizer_grammar(DEEP_GRAMMAR, &selectors(&[("rule", "missing")]))
+            .expect_err("missing capture must fail");
+        assert!(error.contains("missing"));
+    }
+
+    fn collect_shape_leaf_captures(
+        value: &serde_json::Value,
+        path: &mut Vec<String>,
+        out: &mut Vec<String>,
+    ) {
+        match value {
+            serde_json::Value::Object(map) => {
+                if map.get("offset").is_some() && map.get("value").is_some() {
+                    if let Some(capture) = path.last() {
+                        out.push(capture.clone());
+                    }
+                    return;
+                }
+                let mut keys: Vec<&String> = map.keys().collect();
+                keys.sort();
+                for key in keys {
+                    path.push(key.clone());
+                    collect_shape_leaf_captures(&map[key], path, out);
+                    path.pop();
+                }
+            }
+            serde_json::Value::Array(items) => {
+                for item in items {
+                    collect_shape_leaf_captures(item, path, out);
+                }
+            }
+            _ => {}
+        }
     }
 }
