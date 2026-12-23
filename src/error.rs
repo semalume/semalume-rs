@@ -1,5 +1,8 @@
 use std::fmt;
 
+/// Stable schema version for machine-readable engine error payloads.
+pub const ERROR_SCHEMA_VERSION: &str = "1.0.0";
+
 /// Core error taxonomy shared by every runtime surface.
 #[derive(Debug, Clone)]
 pub enum SemalumeError {
@@ -19,6 +22,7 @@ pub enum SemalumeError {
     InvalidDelegate { detail: String },
     UnknownDocument { uri: String },
     InvalidEdit { detail: String },
+    UnsupportedEncoding { encoding: String },
     /// An artifact the caller needs is not installed locally. Carries the
     /// artifact identity plus a suggested install command (`semalume data
     /// install <id>`).
@@ -79,6 +83,9 @@ impl fmt::Display for SemalumeError {
             }
             SemalumeError::UnknownDocument { uri } => write!(f, "unknown document: {uri}"),
             SemalumeError::InvalidEdit { detail } => write!(f, "invalid edit: {detail}"),
+            SemalumeError::UnsupportedEncoding { encoding } => {
+                write!(f, "unsupported encoding: {encoding}")
+            }
             SemalumeError::ArtifactNotInstalled { kind, id, version, command } => match version {
                 Some(version) => {
                     write!(f, "{kind} `{id}` version {version} is not installed; run `{command}`")
@@ -135,6 +142,127 @@ impl fmt::Display for SemalumeError {
 }
 
 impl std::error::Error for SemalumeError {}
+
+impl SemalumeError {
+    /// Stable machine-readable error code shared by every binding and CLI.
+    pub fn code(&self) -> &'static str {
+        match self {
+            SemalumeError::Io(_) => "io",
+            SemalumeError::Json(_) => "json",
+            SemalumeError::ArtifactKind { .. } => "artifact_kind",
+            SemalumeError::UnsupportedSchema { .. } => "unsupported_schema",
+            SemalumeError::ChecksumMismatch { .. } => "checksum_mismatch",
+            SemalumeError::GrammarPairing { .. } => "grammar_pairing",
+            SemalumeError::UnknownEntry { .. } => "unknown_entry",
+            SemalumeError::UnknownLanguage { .. } => "unknown_language",
+            SemalumeError::MissingField { .. } => "missing_field",
+            SemalumeError::ParseFailed { .. } => "parse_failed",
+            SemalumeError::InvalidTheme { .. } => "invalid_theme",
+            SemalumeError::InvalidLint { .. } => "invalid_lint",
+            SemalumeError::InvalidDelegate { .. } => "invalid_delegate",
+            SemalumeError::UnknownDocument { .. } => "unknown_document",
+            SemalumeError::InvalidEdit { .. } => "invalid_edit",
+            SemalumeError::UnsupportedEncoding { .. } => "unsupported_encoding",
+            SemalumeError::ArtifactNotInstalled { .. } => "artifact_not_installed",
+            SemalumeError::BlobChecksumMismatch { .. } => "blob_checksum_mismatch",
+            SemalumeError::ArtifactChecksumMismatch { .. } => "artifact_checksum_mismatch",
+            SemalumeError::InvalidManifest { .. } => "invalid_manifest",
+            SemalumeError::UnsupportedManifestSchema { .. } => "unsupported_manifest_schema",
+            SemalumeError::RuntimeIncompatible { .. } => "runtime_incompatible",
+            SemalumeError::VocabularyVersionMismatch { .. } => "vocabulary_version_mismatch",
+            SemalumeError::VersionConstraint { .. } => "version_constraint",
+            SemalumeError::LockMismatch { .. } => "lock_mismatch",
+            SemalumeError::InvalidCanonical { .. } => "invalid_canonical",
+        }
+    }
+
+    /// Variant fields for the stable error payload.
+    pub fn details(&self) -> serde_json::Value {
+        use serde_json::json;
+        match self {
+            SemalumeError::Io(detail) | SemalumeError::Json(detail) => json!({ "detail": detail }),
+            SemalumeError::ArtifactKind { expected, actual } => {
+                json!({ "expected": expected, "actual": actual })
+            }
+            SemalumeError::UnsupportedSchema { got } => json!({ "got": got }),
+            SemalumeError::ChecksumMismatch { stored, computed } => {
+                json!({ "stored": stored, "computed": computed })
+            }
+            SemalumeError::GrammarPairing { detail }
+            | SemalumeError::ParseFailed { detail }
+            | SemalumeError::InvalidTheme { detail }
+            | SemalumeError::InvalidLint { detail }
+            | SemalumeError::InvalidDelegate { detail }
+            | SemalumeError::InvalidEdit { detail }
+            | SemalumeError::InvalidCanonical { detail } => json!({ "detail": detail }),
+            SemalumeError::UnknownEntry { entry } => json!({ "entry": entry }),
+            SemalumeError::UnknownLanguage { language } => json!({ "language": language }),
+            SemalumeError::MissingField { field } => json!({ "field": field }),
+            SemalumeError::UnknownDocument { uri } => json!({ "uri": uri }),
+            SemalumeError::UnsupportedEncoding { encoding } => json!({ "encoding": encoding }),
+            SemalumeError::ArtifactNotInstalled {
+                kind,
+                id,
+                version,
+                command,
+            } => json!({
+                "kind": kind,
+                "id": id,
+                "version": version,
+                "command": command,
+            }),
+            SemalumeError::BlobChecksumMismatch {
+                path,
+                expected,
+                actual,
+            } => json!({ "path": path, "expected": expected, "actual": actual }),
+            SemalumeError::ArtifactChecksumMismatch {
+                kind,
+                id,
+                expected,
+                actual,
+            } => json!({
+                "kind": kind,
+                "id": id,
+                "expected": expected,
+                "actual": actual,
+            }),
+            SemalumeError::InvalidManifest { kind, detail } => {
+                json!({ "kind": kind, "detail": detail })
+            }
+            SemalumeError::UnsupportedManifestSchema {
+                kind,
+                got,
+                supported,
+            } => json!({ "kind": kind, "got": got, "supported": supported }),
+            SemalumeError::RuntimeIncompatible { runtime, min, max } => {
+                json!({ "runtime": runtime, "min": min, "max": max })
+            }
+            SemalumeError::VocabularyVersionMismatch { expected, actual } => {
+                json!({ "expected": expected, "actual": actual })
+            }
+            SemalumeError::VersionConstraint { constraint, detail } => {
+                json!({ "constraint": constraint, "detail": detail })
+            }
+            SemalumeError::LockMismatch { detail } => json!({ "detail": detail }),
+        }
+    }
+
+    /// Stable JSON error payload emitted by bindings and the CLI.
+    pub fn payload(&self) -> serde_json::Value {
+        serde_json::json!({
+            "schema_version": ERROR_SCHEMA_VERSION,
+            "code": self.code(),
+            "message": self.to_string(),
+            "details": self.details(),
+        })
+    }
+
+    /// Serialized JSON form of [`Self::payload`].
+    pub fn payload_json(&self) -> String {
+        self.payload().to_string()
+    }
+}
 
 impl From<std::io::Error> for SemalumeError {
     fn from(value: std::io::Error) -> Self {
