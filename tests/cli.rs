@@ -148,3 +148,52 @@ fn explain_reports_capture_binding_and_style() {
     }
     let _ = std::fs::remove_file(input);
 }
+
+#[test]
+fn validate_emits_machine_readable_json_and_sarif() {
+    let Some((grammar, classification)) = json_artifacts() else {
+        return;
+    };
+    let (ok, stdout, stderr) = run(&[
+        "validate",
+        "--classification",
+        classification.to_str().unwrap(),
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--format",
+        "json",
+    ]);
+    assert!(ok, "validate --format json failed: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("validation report JSON");
+    assert_eq!(value["kind"], "semalume.validation-report");
+    assert_eq!(value["schema_version"], "1.0.0");
+    assert_eq!(value["ok"], true);
+    assert!(value["diagnostics"].is_array());
+
+    let (ok, stdout, stderr) = run(&[
+        "validate",
+        "--classification",
+        classification.to_str().unwrap(),
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--format",
+        "sarif",
+    ]);
+    assert!(ok, "validate --format sarif failed: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("SARIF JSON");
+    assert_eq!(value["version"], "2.1.0");
+    assert_eq!(value["runs"][0]["tool"]["driver"]["name"], "semalume");
+    assert!(value["runs"][0]["results"].is_array());
+
+    let (ok, _stdout, stderr) = run(&[
+        "validate",
+        "--classification",
+        classification.to_str().unwrap(),
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--format",
+        "bogus",
+    ]);
+    assert!(!ok, "unsupported format must fail");
+    assert!(stderr.contains("unsupported validate format"), "{stderr}");
+}

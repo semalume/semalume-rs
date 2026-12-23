@@ -37,6 +37,7 @@ fn usage() -> ! {
            index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
            validate  --language-dir DIR --vocabulary V [--build-dir D]\n\
                      | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L]\n\
+                     [--format text|json|sarif]  (json: semalume.validation-report; sarif: SARIF 2.1.0)\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
            lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
            mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
@@ -1069,7 +1070,81 @@ fn print_validation_report(report: &semalume::validate::ValidationReport) {
     }
 }
 
+fn validation_sarif(report: &semalume::validate::ValidationReport) -> serde_json::Value {
+    let results: Vec<serde_json::Value> = report
+        .diagnostics
+        .iter()
+        .map(|diagnostic| {
+            let level = match diagnostic.severity.as_str() {
+                "error" => "error",
+                "warning" => "warning",
+                _ => "note",
+            };
+            let mut result = serde_json::json!({
+                "ruleId": diagnostic.code,
+                "level": level,
+                "message": { "text": diagnostic.message },
+            });
+            if let Some(file) = &diagnostic.file {
+                result["locations"] = serde_json::json!([{
+                    "physicalLocation": { "artifactLocation": { "uri": file } }
+                }]);
+            }
+            result
+        })
+        .collect();
+    serde_json::json!({
+        "$schema": "https://json.schemastore.org/sarif-2.1.0.json",
+        "version": "2.1.0",
+        "runs": [{
+            "tool": {
+                "driver": { "name": "semalume", "version": env!("CARGO_PKG_VERSION") }
+            },
+            "results": results,
+        }]
+    })
+}
+
+/// Emits the validation report in the requested format. Text keeps the
+/// existing stderr rendering; json/sarif print one machine-readable
+/// document on stdout (stable codes, severity, message, optional file).
+fn emit_validation_report(
+    report: &semalume::validate::ValidationReport,
+    format: &str,
+) -> Result<(), String> {
+    match format {
+        "json" => {
+            let value = serde_json::json!({
+                "kind": "semalume.validation-report",
+                "schema_version": "1.0.0",
+                "ok": report.ok,
+                "diagnostics": report.diagnostics,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
+            );
+        }
+        "sarif" => {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&validation_sarif(report))
+                    .map_err(|error| error.to_string())?
+            );
+        }
+        _ => print_validation_report(report),
+    }
+    Ok(())
+}
+
 fn cmd_validate(args: &Args) -> Result<(), String> {
+    let format = args.get("format").unwrap_or("text");
+    if !matches!(format, "text" | "json" | "sarif") {
+        return Err(format!(
+            "unsupported validate format {format:?} (use text, json or sarif)"
+        ));
+    }
+    let text = format == "text";
     if let Some(language_dir) = args.get("language-dir") {
         let vocabulary = args.require("vocabulary");
         let report = semalume::validate::validate_language_dir(
@@ -1077,12 +1152,16 @@ fn cmd_validate(args: &Args) -> Result<(), String> {
             &PathBuf::from(vocabulary),
             args.get("build-dir").map(PathBuf::from).as_deref(),
         );
-        print_validation_report(&report);
+        emit_validation_report(&report, format)?;
         if report.ok {
-            println!("language valid");
+            if text {
+                println!("language valid");
+            }
             return Ok(());
         }
-        println!("language invalid");
+        if text {
+            println!("language invalid");
+        }
         std::process::exit(1);
     }
     let classification_path = PathBuf::from(args.require("classification"));
@@ -1091,30 +1170,43 @@ fn cmd_validate(args: &Args) -> Result<(), String> {
         .get("vocabulary")
         .map(|path| Vocabulary::load(&PathBuf::from(path)).map_err(|error| error.to_string()))
         .transpose()?;
-    let report = semalume::validate::validate_compiled_pair(
+    let mut report = semalume::validate::validate_compiled_pair(
         &classification_path,
         &grammar_path,
         vocabulary.as_ref(),
     );
-    print_validation_report(&report);
-    let mut ok = report.ok;
     if let Some(theme_path) = args.get("theme") {
         if let Err(error) = ThemeArtifact::load(&PathBuf::from(theme_path)) {
-            eprintln!("{theme_path}: error: [theme-artifact] {error}");
-            ok = false;
+            report.diagnostics.push(semalume::validate::ValidationDiagnostic {
+                severity: "error".to_string(),
+                code: "theme-artifact".to_string(),
+                message: error.to_string(),
+                file: Some(theme_path.to_string()),
+            });
+            report.ok = false;
         }
     }
     if let Some(lint_path) = args.get("lint") {
         if let Err(error) = semalume::SemanticLintArtifact::load(&PathBuf::from(lint_path)) {
-            eprintln!("{lint_path}: error: [lint-artifact] {error}");
-            ok = false;
+            report.diagnostics.push(semalume::validate::ValidationDiagnostic {
+                severity: "error".to_string(),
+                code: "lint-artifact".to_string(),
+                message: error.to_string(),
+                file: Some(lint_path.to_string()),
+            });
+            report.ok = false;
         }
     }
-    if ok {
-        println!("artifact valid");
+    emit_validation_report(&report, format)?;
+    if report.ok {
+        if text {
+            println!("artifact valid");
+        }
         Ok(())
     } else {
-        println!("artifact invalid");
+        if text {
+            println!("artifact invalid");
+        }
         std::process::exit(1);
     }
 }
