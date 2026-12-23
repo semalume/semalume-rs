@@ -371,7 +371,7 @@ impl ResolvedBundleArtifact {
 }
 
 pub fn runtime_version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    crate::VERSION
 }
 
 /// Validates a `runtime_compat` range against a concrete runtime version

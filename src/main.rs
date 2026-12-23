@@ -499,7 +499,7 @@ fn main() {
     }
     let command = argv.remove(0);
     if command == "version" {
-        println!("semalume-rs {}", env!("CARGO_PKG_VERSION"));
+        println!("semalume-rs {}", semalume::VERSION);
         return;
     }
     let args = Args::parse(argv);
@@ -1098,7 +1098,7 @@ fn validation_sarif(report: &semalume::validate::ValidationReport) -> serde_json
         "version": "2.1.0",
         "runs": [{
             "tool": {
-                "driver": { "name": "semalume", "version": env!("CARGO_PKG_VERSION") }
+                "driver": { "name": "semalume", "version": semalume::VERSION }
             },
             "results": results,
         }]

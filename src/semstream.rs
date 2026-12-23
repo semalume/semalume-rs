@@ -10,7 +10,7 @@ use crate::tokenize::TokenStream;
 pub const KIND: &str = "semalume.semantic-stream";
 pub const SCHEMA_VERSION: &str = "1.0.0";
 pub const ENGINE_NAME: &str = "semalume-rs";
-pub const ENGINE_VERSION: &str = env!("CARGO_PKG_VERSION");
+pub const ENGINE_VERSION: &str = crate::VERSION;
 
 fn sha256_prefixed(bytes: &[u8]) -> String {
     use sha2::{Digest, Sha256};
