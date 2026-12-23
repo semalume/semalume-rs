@@ -1,6 +1,6 @@
 [package]
 name = "semalume"
-version = "0.1.20"
+version = "0.1.23"
 edition = "2021"
 description = "Semalume Rust engine: sealed PARG/classification artifact loading, semantic tokenization, theme resolution, and serializers"
 license = "BSD-2-Clause"
