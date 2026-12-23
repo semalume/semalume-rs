@@ -250,6 +250,8 @@ impl<'a> SemanticIndex<'a> {
             // `keyword.declaration` (and declaration keywords emitted as plain
             // `keyword`) declare the following identifier token.
             let mut paired_definitions = vec![false; stream.tokens.len()];
+            let mut paired_declaration_kinds: Vec<Option<&'static str>> =
+                vec![None; stream.tokens.len()];
             for (index, token) in stream.tokens.iter().enumerate() {
                 let token_text = text
                     .get(token.offset..token.offset + token.length)
@@ -259,6 +261,10 @@ impl<'a> SemanticIndex<'a> {
                         next_identifier_token(&stream.tokens, &spans, index, text)
                     {
                         paired_definitions[target] = true;
+                        if paired_declaration_kinds[target].is_none() {
+                            paired_declaration_kinds[target] =
+                                keyword_declaration_kind(token_text);
+                        }
                     }
                 }
             }
@@ -305,11 +311,17 @@ impl<'a> SemanticIndex<'a> {
                     && !paired
                     && matches!(symbol_kind(&token.role), "function" | "method")
                     && next_significant_is_open_paren(&stream.tokens, index, text);
+                let role_kind = symbol_kind(&token.role);
+                let kind = if paired && role_kind == "variable" {
+                    paired_declaration_kinds[index].unwrap_or(role_kind)
+                } else {
+                    role_kind
+                };
                 local.push(Occurrence {
                     uri: uri.clone(),
                     language: language.clone(),
                     name: span.name.clone(),
-                    kind: symbol_kind(&token.role).to_string(),
+                    kind: kind.to_string(),
                     syntax_kind: token.role.clone(),
                     range,
                     enclosing_range: full_range,
@@ -1078,6 +1090,21 @@ fn next_significant_is_open_paren(tokens: &[Token], index: usize, text: &str) ->
     false
 }
 
+fn keyword_declaration_kind(text: &str) -> Option<&'static str> {
+    match text.trim().to_ascii_lowercase().as_str() {
+        "def" | "fn" | "func" | "function" => Some("function"),
+        "macro_rules" => Some("macro"),
+        "class" => Some("class"),
+        "struct" => Some("struct"),
+        "enum" => Some("enum"),
+        "trait" => Some("trait"),
+        "interface" => Some("interface"),
+        "type" => Some("type"),
+        "namespace" | "module" | "mod" => Some("namespace"),
+        _ => None,
+    }
+}
+
 fn is_keyword_declaration(role: &str, text: &str) -> bool {
     let lower_role = role.to_ascii_lowercase();
     if lower_role.starts_with("keyword.declaration") {
@@ -1229,5 +1256,14 @@ mod tests {
         assert!(is_keyword_declaration("keyword", "fn"));
         assert!(!is_keyword_declaration("keyword", "return"));
         assert!(!is_keyword_declaration("text", "def"));
+    }
+
+    #[test]
+    fn declaration_keywords_supply_generic_symbol_kinds() {
+        assert_eq!(keyword_declaration_kind("function"), Some("function"));
+        assert_eq!(keyword_declaration_kind("def"), Some("function"));
+        assert_eq!(keyword_declaration_kind("class"), Some("class"));
+        assert_eq!(keyword_declaration_kind("const"), None);
+        assert_eq!(keyword_declaration_kind("let"), None);
     }
 }

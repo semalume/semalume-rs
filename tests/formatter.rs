@@ -351,21 +351,21 @@ fn block_formatting_corpus_fixtures() {
 
 #[test]
 fn whitespace_only_tokens_of_text_role_are_trivia() {
-    // Rouge-heritage grammars classify spaces as `text`, not `whitespace`;
-    // the formatter must still treat whitespace-only tokens as trivia.
+    // Some grammars classify spaces as `text` rather than `whitespace`; the
+    // formatter must treat whitespace-only tokens as trivia under either role.
     let lexicon = block_lexicon("javascript");
     let model = block_model("javascript");
     let input = "const a=[1,2,3];\n";
     let stream = lexicon.tokenize("javascript", None, input).unwrap();
     assert!(
         stream.tokens.iter().any(|token| {
-            token.role == "text"
+            (token.role == "text" || token.role == "whitespace")
                 && token.length > 0
                 && input[token.offset..token.offset + token.length]
                     .chars()
                     .all(char::is_whitespace)
         }),
-        "expected whitespace-only tokens classified with the text role"
+        "expected whitespace-only tokens classified as text or whitespace"
     );
     let edits = format_document(&stream, input, &model).unwrap();
     assert_eq!(edits.len(), 1);

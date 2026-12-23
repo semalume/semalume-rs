@@ -77,11 +77,88 @@ pub fn parse_shape_leaves(
             Err(_) => return Some(Err(())),
         }
     };
-    let shaped = to_parslet_compatible(&raw, &mut arena, input);
     let mut leaves = Vec::new();
     let mut path = Vec::new();
-    collect(&shaped, &arena, input, &mut path, &mut leaves);
+    collect_captures(&raw, &mut arena, input, &mut path, &mut leaves);
     Some(Ok(leaves))
+}
+
+/// Walk the raw derivation so captures sharing a name in one flattened
+/// sequence all survive. Parslet flattening merges same-named capture keys
+/// (last wins), which drops earlier tokens (e.g. `function foo(x)` losing
+/// `foo` to the parameter `x`). Each capture value is shaped in isolation
+/// and walked with the same leaf semantics as the transformed shape.
+fn collect_captures(
+    node: &AstNode,
+    arena: &mut AstArena,
+    input: &str,
+    path: &mut Vec<String>,
+    out: &mut Vec<ShapeLeaf>,
+) {
+    match node {
+        AstNode::Hash { pool_index, length } => {
+            let pairs = arena.get_hash_items(*pool_index as usize, *length as usize);
+            for (key, value) in pairs {
+                let shaped = to_parslet_compatible(&value, arena, input);
+                path.push(key);
+                collect(&shaped, arena, input, path, out);
+                path.pop();
+            }
+        }
+        AstNode::Array { pool_index, length } => {
+            let items = arena.get_array(*pool_index as usize, *length as usize);
+            for item in items {
+                if is_tag_node(&item, arena) {
+                    continue;
+                }
+                collect_captures(&item, arena, input, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn is_tag_node(node: &AstNode, arena: &AstArena) -> bool {
+    match node {
+        AstNode::StringRef { pool_index } => {
+            arena.get_string(*pool_index as usize).starts_with(':')
+        }
+        _ => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use parsanol::parg::frontend::envelope::compile_source;
+
+    fn artifact(source: &str) -> PargArtifact {
+        let envelope = compile_source(source).expect("compile grammar");
+        let text = serde_json::to_string(&envelope).expect("serialize envelope");
+        PargArtifact::from_json(&text).expect("compile artifact")
+    }
+
+    #[test]
+    fn keeps_same_named_captures_in_one_sequence() {
+        let source = r#"grammar G version "1.0.0" edition 2 {
+  ws = *( " " )
+  atomic WORD = 1*( %x61-7A )
+  decl = ws "function" ws ( WORD ) as name ws "(" ws ( WORD ) as name ws ")" ws
+  entry main: decl
+}"#;
+        let artifact = artifact(source);
+        let cache = ParseCache::new();
+        let input = "function foo(x)";
+        let leaves = parse_shape_leaves(&artifact, &cache, "main", input)
+            .expect("fast path")
+            .expect("parse");
+        let names: Vec<&str> = leaves
+            .iter()
+            .filter(|leaf| leaf.capture == "name")
+            .map(|leaf| &input[leaf.offset..leaf.offset + leaf.length])
+            .collect();
+        assert_eq!(names, vec!["foo", "x"]);
+    }
 }
 
 fn collect(
