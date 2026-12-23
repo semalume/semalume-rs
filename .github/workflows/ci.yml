@@ -40,18 +40,25 @@ jobs:
         working-directory: semalume-rs
         run: cargo test --lib
 
-      - name: Checkout sibling repositories
+      - name: Checkout sibling repositories (pinned commits)
+        working-directory: semalume-rs
         run: |
-          git clone --depth 1 https://github.com/semalume/grammars.git "$WORKSPACE/grammars"
-          git clone --depth 1 https://github.com/semalume/themes.git "$WORKSPACE/themes"
-          git clone --depth 1 https://github.com/semalume/semalume-ruby.git "$WORKSPACE/semalume-ruby"
+          bash .github/scripts/clone_pinned.sh grammars "$WORKSPACE/grammars"
+          bash .github/scripts/clone_pinned.sh themes "$WORKSPACE/themes"
+          bash .github/scripts/clone_pinned.sh semalume-ruby "$WORKSPACE/semalume-ruby"
+
+      - name: Read toolchain pins
+        id: pins
+        working-directory: semalume-rs
+        run: echo "ruby=$(python3 -c 'import json; print(json.load(open(".github/pins.json"))["ruby"])')" >> "$GITHUB_OUTPUT"
 
       - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
         with:
-          ruby-version: "3.4"
+          ruby-version: ${{ steps.pins.outputs.ruby }}
 
-      - name: Install parsanol
-        run: gem install parsanol --no-document
+      - name: Install parsanol (pinned)
+        working-directory: semalume-rs
+        run: gem install parsanol --no-document -v "$(python3 -c 'import json; print(json.load(open(".github/pins.json"))["gems"]["parsanol"])')"
 
       - name: Materialize grammar sources from parsanol/grammars
         run: ruby "$WORKSPACE/grammars/tools/parsanol_sync.rb" --root "$WORKSPACE/grammars" --fetch-pin "$RUNNER_TEMP/parsanol-grammars" --materialize --check
