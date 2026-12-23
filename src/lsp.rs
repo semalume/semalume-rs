@@ -697,7 +697,7 @@ impl LspState {
                 }
                 respond(&mut out, json!({
                     "capabilities": capabilities,
-                    "serverInfo": {"name": "semalume-rs", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "semalume-rs", "version": crate::VERSION},
                 }));
             }
             "initialized" => {}

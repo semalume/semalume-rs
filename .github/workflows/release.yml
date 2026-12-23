@@ -107,6 +107,7 @@ jobs:
       id-token: write
       attestations: write
     steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
       - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
         with:
           pattern: semalume-*
@@ -114,6 +115,20 @@ jobs:
           merge-multiple: true
       - name: List the release artifacts
         run: ls -l dist
+      - name: Tag the release with stamped version files
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
+          perl -0777 -pi -e 's/(name = "semalume"\nversion = ")[^"]+"/$1$ENV{VERSION}"/' Cargo.lock
+          grep -q "^version = \"${VERSION}\"" Cargo.toml
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add Cargo.toml Cargo.lock
+          git commit -m "Release v${VERSION}"
+          git tag "v${VERSION}"
+          git push origin "refs/tags/v${VERSION}"
       - name: Export dependency-graph SBOM
         env:
           GH_TOKEN: ${{ github.token }}
@@ -143,8 +158,8 @@ jobs:
         run: |
           if [ "${{ inputs.draft }}" = "true" ]; then
             gh release create "v${VERSION}" -R "$GITHUB_REPOSITORY" dist/* \
-              --draft --title "v${VERSION}" --notes "Precompiled binary release ${VERSION}"
+              --verify-tag --draft --title "v${VERSION}" --notes "Precompiled binary release ${VERSION}"
           else
             gh release create "v${VERSION}" -R "$GITHUB_REPOSITORY" dist/* \
-              --title "v${VERSION}" --notes "Precompiled binary release ${VERSION}"
+              --verify-tag --title "v${VERSION}" --notes "Precompiled binary release ${VERSION}"
           fi

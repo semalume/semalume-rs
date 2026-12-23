@@ -1,6 +1,8 @@
 //! Semalume core engine: sealed artifact loading, semantic tokenization,
 //! theme resolution, and presentation serializers.
 
+pub const VERSION: &str = env!("SEMALUME_VERSION");
+
 pub mod artifact;
 pub mod bundle;
 pub mod cache;

@@ -295,7 +295,7 @@ impl McpServer {
         json!({
             "protocolVersion": protocol_version,
             "capabilities": {"tools": {}},
-            "serverInfo": {"name": "semalume-rs", "version": env!("CARGO_PKG_VERSION")},
+            "serverInfo": {"name": "semalume-rs", "version": crate::VERSION},
         })
     }
 

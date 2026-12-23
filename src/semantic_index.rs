@@ -776,7 +776,7 @@ impl<'a> SemanticIndex<'a> {
             "schema_version": SCIP_SCHEMA_VERSION,
             "metadata": {
                 "tool": "semalume-rs",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::VERSION,
                 "schema_version": SCIP_SCHEMA_VERSION,
                 "position_encoding": INDEX_POSITION_ENCODING.name(),
                 "languages": languages,
@@ -902,7 +902,7 @@ impl<'a> SemanticIndex<'a> {
             "lsif_version": LSIF_SCHEMA_VERSION,
             "metadata": {
                 "tool": "semalume-rs",
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::VERSION,
                 "lsif_version": LSIF_SCHEMA_VERSION,
                 "position_encoding": INDEX_POSITION_ENCODING.name(),
                 "languages": languages,

@@ -614,7 +614,7 @@ fn bundle_missing_language_error_is_actionable() {
 
 #[test]
 fn bundle_rejects_runtime_compat_mismatch_with_both_versions() {
-    let runtime = env!("CARGO_PKG_VERSION");
+    let runtime = semalume::VERSION;
     let fx = build_bundle_fixture();
     let mut manifest = fx.manifest_value.clone();
     manifest["runtime_compat"] = json!({"min": "0.2.0", "max": "1.0.0"});
