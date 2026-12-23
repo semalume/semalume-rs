@@ -1,0 +1,20 @@
+{
+  "siblings": {
+    "grammars": {
+      "repository": "semalume/grammars",
+      "commit": "0ab5c72159c8b0b797932f38379c57e0baa55c04"
+    },
+    "themes": {
+      "repository": "semalume/themes",
+      "commit": "31904b1aa62fc902d7185e94369170b198f09531"
+    },
+    "semalume-ruby": {
+      "repository": "semalume/semalume-ruby",
+      "commit": "7d2c81a6e0e25f566803fc3e8469031cec5334c1"
+    }
+  },
+  "gems": {
+    "parsanol": "1.8.20.7"
+  },
+  "ruby": "3.4.11"
+}
