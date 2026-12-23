@@ -11,8 +11,8 @@ use semalume::present::{
     render_presentation_json, StyleContext,
 };
 use semalume::{
-    serialize, AppearanceProfile, IncrementalEngine, Lexicon, PositionEncoding, TextChange,
-    ThemeArtifact, Vocabulary,
+    cst, semtokens, serialize, AppearanceProfile, IncrementalEngine, Lexicon, PositionEncoding,
+    TextChange, ThemeArtifact, Vocabulary,
 };
 
 fn usage() -> ! {
@@ -29,6 +29,8 @@ fn usage() -> ! {
            pdf       --grammar G --classification C --theme T --vocabulary V --input FILE [--profile P]\n\
            docx      --grammar G --classification C --theme T --vocabulary V --input FILE [--profile P] [--output FILE]\n\
            editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]\n\
+           semantic-tokens --grammar G --classification C --input FILE [--encoding utf-16] [--entry E]\n\
+           cst       --grammar G --classification C --input FILE [--entry E]\n\
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
            index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
@@ -52,6 +54,15 @@ struct Args {
     lists: std::collections::HashMap<String, Vec<String>>,
 }
 
+/// Every value-taking option the CLI understands; anything else is rejected.
+const KNOWN_OPTIONS: &[&str] = &[
+    "bindings", "build-dir", "bundle", "cache", "changes", "classification", "collection",
+    "deep-grammar", "dir", "edits", "encoding", "entry", "file", "format", "grammar",
+    "grammar-name", "input", "language", "language-dir", "lint", "lockfile", "mode", "model",
+    "offset", "on-type", "out-dir", "output", "profile", "range", "smls", "theme",
+    "vocabulary",
+];
+
 impl Args {
     fn parse(rest: Vec<String>) -> Self {
         let mut values = std::collections::HashMap::new();
@@ -59,14 +70,30 @@ impl Args {
             std::collections::HashMap::new();
         let mut iter = rest.into_iter();
         while let Some(key) = iter.next() {
-            if let Some(name) = key.strip_prefix("--") {
-                let value = iter.next().unwrap_or_default();
-                lists
-                    .entry(name.to_string())
-                    .or_default()
-                    .push(value.clone());
-                values.insert(name.to_string(), value);
+            let Some(name) = key.strip_prefix("--") else {
+                eprintln!("error: unexpected argument: {key}");
+                usage();
+            };
+            if !KNOWN_OPTIONS.contains(&name) {
+                eprintln!("error: unknown option: --{name}");
+                usage();
             }
+            let value = match iter.next() {
+                Some(value) if !value.starts_with("--") => value,
+                Some(next) => {
+                    eprintln!("error: missing value for --{name} (found {next})");
+                    usage();
+                }
+                None => {
+                    eprintln!("error: missing value for --{name}");
+                    usage();
+                }
+            };
+            lists
+                .entry(name.to_string())
+                .or_default()
+                .push(value.clone());
+            values.insert(name.to_string(), value);
         }
         Self { values, lists }
     }
@@ -485,6 +512,8 @@ fn main() {
         "pdf" => cmd_pdf(&args),
         "docx" => cmd_docx(&args),
         "editor-tokens" => cmd_editor_tokens(&args),
+        "semantic-tokens" => cmd_semantic_tokens(&args),
+        "cst" => cmd_cst(&args),
         "format" => cmd_format(&args),
         "incremental" => cmd_incremental(&args),
         "index" => cmd_index(&args),
@@ -494,7 +523,10 @@ fn main() {
         "mcp" => cmd_mcp(&args),
         "smp" => cmd_smp(&args),
         "tailor" | "extract" => cmd_tailor(&args),
-        other => Err(format!("unknown command: {other}")),
+        other => {
+            eprintln!("error: unknown command: {other}");
+            usage();
+        }
     };
     if let Err(error) = result {
         eprintln!("error: {error}");
@@ -532,6 +564,72 @@ fn cmd_semantic_stream(args: &Args) -> Result<(), String> {
             &loaded.grammar,
         )
     );
+    Ok(())
+}
+
+fn cmd_semantic_tokens(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let input = read_input(args)?;
+    let encoding = args.get("encoding").unwrap_or("utf-16");
+    let encoding = PositionEncoding::parse(encoding)
+        .ok_or_else(|| format!("unsupported encoding: {encoding}"))?;
+    let stream = lexicon
+        .tokenize(&language, args.get("entry"), &input)
+        .map_err(|error| error.to_string())?;
+    let data = semtokens::encode_full(&stream.tokens, &input, encoding);
+    let value = serde_json::json!({
+        "kind": "semalume.semantic-tokens",
+        "encoding": encoding.name(),
+        "resultId": semtokens::result_id(&cst::text_hash(&input), encoding),
+        "legend": {
+            "tokenTypes": semtokens::TOKEN_TYPES,
+            "tokenModifiers": semtokens::TOKEN_MODIFIERS,
+        },
+        "data": data,
+    });
+    println!("{value}");
+    Ok(())
+}
+
+fn cmd_cst(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let input = read_input(args)?;
+    let stream = lexicon
+        .tokenize(&language, args.get("entry"), &input)
+        .map_err(|error| error.to_string())?;
+    let loaded = lexicon
+        .language(&language)
+        .ok_or_else(|| format!("unknown language: {language}"))?;
+    let entry_name = stream.entry.clone();
+    let (shape, complete) = match loaded.grammar.artifact.parse_shape(&entry_name, &input) {
+        Ok(shape) => (Some(shape), true),
+        Err(_) => match loaded.grammar.artifact.parse_shape_recovering(&entry_name, &input) {
+            Ok(envelope) => {
+                if envelope.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
+                    (envelope.get("shape").cloned(), true)
+                } else {
+                    (
+                        envelope
+                            .get("shape")
+                            .cloned()
+                            .or_else(|| envelope.get("partial").cloned()),
+                        false,
+                    )
+                }
+            }
+            Err(_) => (None, false),
+        },
+    };
+    let tree = cst::build(
+        &stream,
+        &input,
+        shape.as_ref(),
+        complete,
+        Some(&loaded.classification),
+    );
+    println!("{}", tree.to_value());
     Ok(())
 }
 
