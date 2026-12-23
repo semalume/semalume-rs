@@ -1,6 +1,6 @@
 use std::path::PathBuf;
 
-use semalume::canonical::{canonical_json, checksum};
+use semalume::canonical::{canonical_json, checksum, validate};
 use serde_json::json;
 
 fn json_lexicon() -> Option<Lexicon> {
@@ -50,12 +50,16 @@ fn canonical_json_orders_astral_keys_by_code_point() {
 }
 
 #[test]
-fn canonical_json_preserves_large_integer_text() {
-    let value = json!({ "n": 9007199254740993u64, "negative": -9007199254740993i64 });
+fn canonical_json_safe_integer_bounds() {
+    let safe = json!({ "n": 9007199254740991u64, "negative": -9007199254740991i64 });
     assert_eq!(
-        canonical_json(&value),
-        r#"{"n":9007199254740993,"negative":-9007199254740993}"#
+        canonical_json(&safe),
+        r#"{"n":9007199254740991,"negative":-9007199254740991}"#
     );
+    assert!(validate(&safe).is_ok());
+    assert!(validate(&json!({ "n": 9007199254740992u64 })).is_err());
+    assert!(validate(&json!({ "n": -9007199254740992i64 })).is_err());
+    assert!(validate(&json!({ "n": 1.5 })).is_err());
 }
 
 #[test]

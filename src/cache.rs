@@ -599,6 +599,7 @@ impl Cache {
                 actual: value_kind.to_string(),
             });
         }
+        canonical::validate(&value).map_err(|detail| SemalumeError::InvalidCanonical { detail })?;
         let computed = canonical::checksum(&value, &["checksum"]);
         if computed != entry.checksum {
             return Err(SemalumeError::ArtifactChecksumMismatch {

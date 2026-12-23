@@ -1,8 +1,53 @@
 //! Canonical JSON and checksums, byte-compatible with the Ruby tooling
-//! (`Semalume::CanonicalJSON` / Parsanol's `canonical_json`).
+//! (`Semalume::CanonicalJSON` / Parsanol's `canonical_json`) and the shared
+//! conformance fixture `grammars/conformance/canonical-json.json`: keys sorted
+//! by Unicode code point, no insignificant whitespace, UTF-8 strings, integers
+//! only within the IEEE-754 safe range (+/- (2**53 - 1)).
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
+
+pub const MAX_SAFE_INTEGER: i64 = 9_007_199_254_740_991;
+
+/// Validates a JSON value against the normative canonical JSON profile.
+pub fn validate(value: &Value) -> Result<(), String> {
+    match value {
+        Value::Number(number) => {
+            if let Some(integer) = number.as_i64() {
+                if !(-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(&integer) {
+                    return Err(format!(
+                        "canonical JSON integers must be within the safe range (+/-{MAX_SAFE_INTEGER}), got {integer}"
+                    ));
+                }
+                Ok(())
+            } else if let Some(integer) = number.as_u64() {
+                if integer > MAX_SAFE_INTEGER as u64 {
+                    return Err(format!(
+                        "canonical JSON integers must be within the safe range (+/-{MAX_SAFE_INTEGER}), got {integer}"
+                    ));
+                }
+                Ok(())
+            } else {
+                Err(format!(
+                    "canonical JSON forbids floating-point numbers, got {number}"
+                ))
+            }
+        }
+        Value::Array(items) => {
+            for (index, item) in items.iter().enumerate() {
+                validate(item).map_err(|error| format!("{error} (at [{index}])"))?;
+            }
+            Ok(())
+        }
+        Value::Object(map) => {
+            for (key, item) in map {
+                validate(item).map_err(|error| format!("{error} (at .{key})"))?;
+            }
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
 
 pub fn canonical_json(value: &Value) -> String {
     let mut out = String::new();
