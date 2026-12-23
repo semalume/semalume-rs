@@ -1,0 +1,105 @@
+use std::path::PathBuf;
+use std::process::Command;
+
+fn root() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("..")
+}
+
+fn json_artifacts() -> Option<(PathBuf, PathBuf)> {
+    let dir = root().join("build/artifacts/languages/json");
+    let grammar = dir.join("json.parg.json");
+    let classification = dir.join("json.smls.json");
+    if grammar.is_file() && classification.is_file() {
+        Some((grammar, classification))
+    } else {
+        eprintln!("skipping CLI parity tests: json build artifacts are not present");
+        None
+    }
+}
+
+fn run(args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_semalume-rs"))
+        .args(args)
+        .output()
+        .expect("run semalume-rs");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
+#[test]
+fn unknown_options_are_rejected() {
+    let (ok, _stdout, stderr) = run(&["tokenize", "--bogus", "value"]);
+    assert!(!ok, "unknown option must fail");
+    assert!(stderr.contains("unknown option: --bogus"), "{stderr}");
+}
+
+#[test]
+fn options_must_not_swallow_the_next_flag() {
+    let (ok, _stdout, stderr) = run(&["tokenize", "--grammar"]);
+    assert!(!ok, "missing option value must fail");
+    assert!(stderr.contains("missing value for --grammar"), "{stderr}");
+
+    let (ok, _stdout, stderr) = run(&["tokenize", "--grammar", "--input", "file"]);
+    assert!(!ok, "a flag must not be consumed as an option value");
+    assert!(stderr.contains("missing value for --grammar"), "{stderr}");
+}
+
+#[test]
+fn unexpected_positional_arguments_are_rejected() {
+    let (ok, _stdout, stderr) = run(&["tokenize", "stray", "--grammar", "g"]);
+    assert!(!ok, "positional argument must fail");
+    assert!(stderr.contains("unexpected argument: stray"), "{stderr}");
+}
+
+#[test]
+fn usage_lists_binding_parity_commands() {
+    let (_ok, _stdout, stderr) = run(&["bogus-command"]);
+    assert!(stderr.contains("semantic-tokens"), "{stderr}");
+    assert!(stderr.contains("cst"), "{stderr}");
+}
+
+#[test]
+fn semantic_tokens_and_cst_match_the_binding_payloads() {
+    let Some((grammar, classification)) = json_artifacts() else {
+        return;
+    };
+    let input = std::env::temp_dir().join(format!("semalume-cli-{}.json", std::process::id()));
+    std::fs::write(&input, "{\"a\": 1}").expect("write input");
+
+    let (ok, stdout, stderr) = run(&[
+        "semantic-tokens",
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--classification",
+        classification.to_str().unwrap(),
+        "--input",
+        input.to_str().unwrap(),
+        "--encoding",
+        "utf-8",
+    ]);
+    assert!(ok, "semantic-tokens failed: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("semantic tokens JSON");
+    assert_eq!(value["kind"], "semalume.semantic-tokens");
+    assert_eq!(value["encoding"], "utf-8");
+    assert!(value["legend"]["tokenTypes"].is_array());
+    assert!(value["data"].is_array());
+
+    let (ok, stdout, stderr) = run(&[
+        "cst",
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--classification",
+        classification.to_str().unwrap(),
+        "--input",
+        input.to_str().unwrap(),
+    ]);
+    assert!(ok, "cst failed: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("cst JSON");
+    assert_eq!(value["kind"], "semalume.cst");
+    assert_eq!(value["complete"], true);
+    assert!(value["nodes"].is_array());
+    let _ = std::fs::remove_file(input);
+}
