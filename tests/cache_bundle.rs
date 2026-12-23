@@ -614,6 +614,7 @@ fn bundle_missing_language_error_is_actionable() {
 
 #[test]
 fn bundle_rejects_runtime_compat_mismatch_with_both_versions() {
+    let runtime = env!("CARGO_PKG_VERSION");
     let fx = build_bundle_fixture();
     let mut manifest = fx.manifest_value.clone();
     manifest["runtime_compat"] = json!({"min": "0.2.0", "max": "1.0.0"});
@@ -624,20 +625,20 @@ fn bundle_rejects_runtime_compat_mismatch_with_both_versions() {
         "unexpected error: {error}"
     );
     let message = error.to_string();
-    assert!(message.contains("0.1.4"), "{message}");
+    assert!(message.contains(runtime), "{message}");
     assert!(message.contains("0.2.0"), "{message}");
 
     // max is exclusive: a runtime equal to max is rejected.
     let mut manifest = fx.manifest_value.clone();
-    manifest["runtime_compat"] = json!({"min": "0.1.0", "max": "0.1.4"});
+    manifest["runtime_compat"] = json!({"min": "0.1.0", "max": runtime});
     let path = write_bundle_manifest(&fx.temp, &manifest);
     let error = Bundle::load(&path).unwrap_err();
     assert!(matches!(error, SemalumeError::RuntimeIncompatible { .. }));
-    assert!(error.to_string().contains("0.1.4"), "{error}");
+    assert!(error.to_string().contains(runtime), "{error}");
 
     // Boundary min inclusive is accepted.
     let mut manifest = fx.manifest_value.clone();
-    manifest["runtime_compat"] = json!({"min": "0.1.4", "max": "1.0.0"});
+    manifest["runtime_compat"] = json!({"min": runtime, "max": "1.0.0"});
     let path = write_bundle_manifest(&fx.temp, &manifest);
     assert!(Bundle::load(&path).is_ok());
 }
