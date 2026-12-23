@@ -103,3 +103,48 @@ fn semantic_tokens_and_cst_match_the_binding_payloads() {
     assert!(value["nodes"].is_array());
     let _ = std::fs::remove_file(input);
 }
+
+#[test]
+fn explain_reports_capture_binding_and_style() {
+    let Some((grammar, classification)) = json_artifacts() else {
+        return;
+    };
+    let input = std::env::temp_dir().join(format!("semalume-explain-{}.json", std::process::id()));
+    std::fs::write(&input, "{\"a\": 1}").expect("write input");
+    let mut args = vec![
+        "explain",
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--classification",
+        classification.to_str().unwrap(),
+        "--input",
+        input.to_str().unwrap(),
+        "--offset",
+        "2",
+    ];
+    let theme = root().join("build/artifacts/themes/example-flavor.smlt.json");
+    let vocabulary = root().join("grammars/vocabulary/semalume-vocabulary.json");
+    let with_style = theme.is_file() && vocabulary.is_file();
+    if with_style {
+        args.extend([
+            "--theme",
+            theme.to_str().unwrap(),
+            "--vocabulary",
+            vocabulary.to_str().unwrap(),
+        ]);
+    }
+    let (ok, stdout, stderr) = run(&args);
+    assert!(ok, "explain failed: {stderr}");
+    let value: serde_json::Value = serde_json::from_str(&stdout).expect("explain JSON");
+    assert_eq!(value["kind"], "semalume.explain");
+    assert_eq!(value["text"], "\"a\"");
+    assert_eq!(value["capture"], "key_string");
+    assert_eq!(value["binding"]["selector"], "key_string");
+    assert_eq!(value["binding"]["role"], "entity.name.label");
+    assert_eq!(value["token"]["role"], value["binding"]["role"]);
+    assert_eq!(value["defaulted"], false);
+    if with_style {
+        assert!(value["style"]["foreground"].is_string(), "style resolved: {value}");
+    }
+    let _ = std::fs::remove_file(input);
+}

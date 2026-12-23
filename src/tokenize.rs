@@ -341,6 +341,75 @@ impl Lexicon {
         self.tokenize_composed(language_id, entry, input, 0)
     }
 
+    /// Explain how the token covering `offset` was produced: the grammar
+    /// capture and capture path, the SMLS binding that assigned its role (or
+    /// null when the language defaults applied), and the resulting token.
+    /// This is the CST capture path -> SMLS selector -> role chain an editor
+    /// or playground inspector shows.
+    pub fn explain(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+        offset: usize,
+    ) -> Result<Value> {
+        let language = self
+            .languages
+            .get(language_id)
+            .ok_or_else(|| SemalumeError::UnknownLanguage {
+                language: language_id.to_string(),
+            })?;
+        let entry = language.classification.grammar_entry_for(entry)?;
+        let mut diagnostics = Vec::new();
+        let mut stack = vec![language_id.to_string()];
+        let work = self.tokenize_region(
+            language_id,
+            &entry,
+            input,
+            0,
+            0,
+            &mut stack,
+            &mut diagnostics,
+        )?;
+        let token = work
+            .iter()
+            .find(|item| offset >= item.offset && offset < item.offset + item.length)
+            .or_else(|| {
+                work.iter()
+                    .find(|item| item.offset <= offset && offset <= item.offset + item.length)
+            });
+        let Some(token) = token else {
+            return Ok(serde_json::json!({
+                "kind": "semalume.explain",
+                "schema_version": "1.0.0",
+                "language": language_id,
+                "offset": offset,
+                "token": null,
+            }));
+        };
+        let path = token.path.clone().unwrap_or_default();
+        let capture = token.capture.clone().unwrap_or_default();
+        let binding = explain_binding(&language.classification, &path, &capture);
+        Ok(serde_json::json!({
+            "kind": "semalume.explain",
+            "schema_version": "1.0.0",
+            "language": language_id,
+            "offset": offset,
+            "text": input.get(token.offset..token.offset + token.length).unwrap_or(""),
+            "capture": capture,
+            "path": path,
+            "binding": binding,
+            "defaulted": binding.is_none(),
+            "token": {
+                "offset": token.offset,
+                "length": token.length,
+                "role": token.role,
+                "modifiers": token.modifiers,
+                "language": token.language,
+            },
+        }))
+    }
+
     fn tokenize_composed(
         &self,
         language_id: &str,
@@ -871,6 +940,41 @@ fn push_gap(
             capture: None,
         });
     }
+}
+
+/// The binding that `bind_role` would pick for `(path, capture)`, as the
+/// explanation payload entry (None when the language defaults apply).
+fn explain_binding(
+    artifact: &ClassificationArtifact,
+    path: &str,
+    capture: &str,
+) -> Option<Value> {
+    let mut chosen: Option<(&crate::artifact::Binding, u8)> = None;
+    for binding in &artifact.bindings {
+        let score = if binding.kind == "path" && binding.selector == path {
+            2
+        } else if binding.kind == "rule" && binding.selector == capture {
+            1
+        } else {
+            0
+        };
+        if score == 0 {
+            continue;
+        }
+        match chosen {
+            Some((_, best)) if best >= score => {}
+            _ => chosen = Some((binding, score)),
+        }
+    }
+    chosen.map(|(binding, _)| {
+        serde_json::json!({
+            "kind": binding.kind,
+            "selector": binding.selector,
+            "role": binding.role,
+            "modifiers": binding.modifiers,
+            "language": binding.language,
+        })
+    })
 }
 
 pub(crate) fn bind_role(artifact: &ClassificationArtifact, path: &str, capture: &str) -> (String, Vec<String>) {
