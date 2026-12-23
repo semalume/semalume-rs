@@ -31,6 +31,7 @@ fn usage() -> ! {
            editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]\n\
            semantic-tokens --grammar G --classification C --input FILE [--encoding utf-16] [--entry E]\n\
            cst       --grammar G --classification C --input FILE [--entry E]\n\
+           explain   --grammar G --classification C --input FILE --offset N [--entry E] [--theme T --vocabulary V [--profile P]]\n\
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
            index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
@@ -514,6 +515,7 @@ fn main() {
         "editor-tokens" => cmd_editor_tokens(&args),
         "semantic-tokens" => cmd_semantic_tokens(&args),
         "cst" => cmd_cst(&args),
+        "explain" => cmd_explain(&args),
         "format" => cmd_format(&args),
         "incremental" => cmd_incremental(&args),
         "index" => cmd_index(&args),
@@ -765,6 +767,58 @@ fn cmd_editor_tokens(args: &Args) -> Result<(), String> {
     println!(
         "{}",
         serde_json::to_string(&value).map_err(|error| error.to_string())?
+    );
+    Ok(())
+}
+
+fn cmd_explain(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let input = read_input(args)?;
+    let offset: usize = args
+        .get("offset")
+        .ok_or_else(|| "missing --offset".to_string())?
+        .parse()
+        .map_err(|_| "offset must be a byte index".to_string())?;
+    let mut value = lexicon
+        .explain(&language, args.get("entry"), &input, offset)
+        .map_err(|error| error.to_string())?;
+    if args.get("theme").is_some() && args.get("vocabulary").is_some() {
+        let theme = load_theme(args)?;
+        let vocabulary = load_vocabulary(args)?;
+        let profile = load_profile(args)?;
+        let context = StyleContext {
+            theme: &theme,
+            vocabulary: &vocabulary,
+            profile: profile.as_ref(),
+        };
+        if let Some(token) = value.get("token").filter(|token| !token.is_null()) {
+            let role = token
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("");
+            let modifiers: Vec<String> = token
+                .get("modifiers")
+                .and_then(serde_json::Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter_map(|item| item.as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
+            let style = context.resolve(role, &modifiers);
+            if let Some(object) = value.as_object_mut() {
+                object.insert(
+                    "style".to_string(),
+                    semalume::present::resolved_style_value(&style),
+                );
+            }
+        }
+    }
+    println!(
+        "{}",
+        serde_json::to_string_pretty(&value).map_err(|error| error.to_string())?
     );
     Ok(())
 }
