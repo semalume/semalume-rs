@@ -44,6 +44,9 @@ pub enum SemalumeError {
     VersionConstraint { constraint: String, detail: String },
     /// Lock pins disagree with what resolution finds.
     LockMismatch { detail: String },
+    /// A value is outside the normative canonical JSON profile (float,
+    /// out-of-range integer, lone surrogate).
+    InvalidCanonical { detail: String },
 }
 
 impl fmt::Display for SemalumeError {
@@ -124,6 +127,9 @@ impl fmt::Display for SemalumeError {
                 write!(f, "invalid version constraint `{constraint}`: {detail}")
             }
             SemalumeError::LockMismatch { detail } => write!(f, "lockfile mismatch: {detail}"),
+            SemalumeError::InvalidCanonical { detail } => {
+                write!(f, "invalid canonical JSON: {detail}")
+            }
         }
     }
 }

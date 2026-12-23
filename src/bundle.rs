@@ -454,6 +454,8 @@ impl Bundle {
             })?;
         check_schema_major("semalume.bundle", schema)?;
         if let Some(stored) = value.get("checksum").and_then(Value::as_str) {
+            canonical::validate(&value)
+                .map_err(|detail| SemalumeError::InvalidCanonical { detail })?;
             let computed = canonical::checksum(&value, &["checksum"]);
             if stored != computed {
                 return Err(SemalumeError::ChecksumMismatch {
@@ -929,6 +931,7 @@ pub(crate) fn verify_formatting_value(entry: &ArtifactRef, value: &Value) -> Res
             actual: kind.to_string(),
         });
     }
+    canonical::validate(value).map_err(|detail| SemalumeError::InvalidCanonical { detail })?;
     if let Some(stored) = value.get("checksum").and_then(Value::as_str) {
         let computed = canonical::checksum(value, &["checksum"]);
         if stored != computed {

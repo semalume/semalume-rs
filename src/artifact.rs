@@ -258,6 +258,7 @@ pub fn verify_envelope(value: &Value, expected_kind: &str) -> Result<String> {
         .get("checksum")
         .and_then(Value::as_str)
         .ok_or_else(|| SemalumeError::MissingField { field: "checksum".to_string() })?;
+    canonical::validate(value).map_err(|detail| SemalumeError::InvalidCanonical { detail })?;
     let computed = canonical::checksum(value, &["checksum"]);
     if stored != computed {
         return Err(SemalumeError::ChecksumMismatch {
@@ -454,6 +455,8 @@ impl AppearanceProfile {
             });
         }
         if let Some(checksum) = value.get("checksum").and_then(Value::as_str) {
+            canonical::validate(&value)
+                .map_err(|detail| SemalumeError::InvalidCanonical { detail })?;
             let computed = canonical::checksum(&value, &["checksum"]);
             if checksum != computed {
                 return Err(SemalumeError::ChecksumMismatch {

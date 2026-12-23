@@ -840,6 +840,9 @@ fn validate_semantic_lint(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if let Err(detail) = canonical::validate(&lint) {
+                diagnostics.push(diag_error("canonical-json", detail, Some(&lint_out)));
+            }
             let computed = canonical::checksum(&lint, &["checksum"]);
             if stored != computed {
                 diagnostics.push(diag_error(
@@ -1262,6 +1265,9 @@ fn load_grammar_artifact(
         ));
         return None;
     }
+    if let Err(detail) = canonical::validate(&value) {
+        diagnostics.push(diag_error("canonical-json", detail, Some(artifact_path)));
+    }
     let computed = canonical::checksum(&value, &["checksum", "byte_checksum"]);
     if stored != computed {
         diagnostics.push(diag_error(
@@ -1349,6 +1355,9 @@ fn validate_semantics_contents(
             ),
             Some(artifact_path),
         ));
+    }
+    if let Err(detail) = canonical::validate(envelope) {
+        diagnostics.push(diag_error("canonical-json", detail, Some(artifact_path)));
     }
     let recomputed = canonical::checksum(envelope, &["checksum"]);
     if envelope.get("checksum").and_then(Value::as_str) != Some(recomputed.as_str()) {
