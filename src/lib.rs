@@ -34,7 +34,7 @@ pub use bundle::{
 };
 pub use cache::{Cache, ResolvedArtifact};
 pub use cst::Cst;
-pub use error::{Result, SemalumeError};
+pub use error::{Result, SemalumeError, ERROR_SCHEMA_VERSION};
 pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChange};
 pub use position::{LineIndex, Position, PositionEncoding, Range};
 pub use semantic_index::{
