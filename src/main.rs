@@ -679,6 +679,13 @@ fn cmd_format(args: &Args) -> Result<(), String> {
         .tokenize(&language, args.get("entry"), &input)
         .map_err(|error| error.to_string())?;
     let model = load_format_model(args, &language)?;
+    let mode = if args.get("range").is_some() {
+        "range"
+    } else if args.get("on-type").is_some() {
+        "on-type"
+    } else {
+        "full"
+    };
     let edits = if let Some(range) = args.get("range") {
         let (start, end) = range
             .split_once(':')
@@ -701,6 +708,7 @@ fn cmd_format(args: &Args) -> Result<(), String> {
         "kind": "semalume.format-edits",
         "schema_version": "1.0.0",
         "language": language,
+        "mode": mode,
         "edits": edits,
         "formatted": formatted,
     });
