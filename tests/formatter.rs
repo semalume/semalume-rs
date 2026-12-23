@@ -100,6 +100,31 @@ fn narrow_width_breaks_groups() {
 }
 
 #[test]
+fn string_tokens_stay_contiguous_and_blank_lines_are_idempotent() {
+    let lexicon = json_lexicon();
+    let model = json_model();
+    let input = "{\"a\":\"x\",\"b\":\"line\\nbreak\"}\n";
+    let stream = lexicon.tokenize("json", None, input).unwrap();
+    let edits = format_document(&stream, input, &model).unwrap();
+    let formatted = apply_edits(input, &edits);
+    assert_eq!(formatted, "{\"a\": \"x\", \"b\": \"line\\nbreak\"}\n");
+    let formatted_stream = lexicon.tokenize("json", None, &formatted).unwrap();
+    assert!(format_document(&formatted_stream, &formatted, &model).unwrap().is_empty());
+
+    let spaced = "\n\n{\n\n\"z\"\t:\t-524\n,\n\"～\"\n\n:\n\n9007199254740991\r\n}\r\n";
+    let first_stream = lexicon.tokenize("json", None, spaced).unwrap();
+    let first_edits = format_document(&first_stream, spaced, &model).unwrap();
+    let first = apply_edits(spaced, &first_edits);
+    let second_stream = lexicon.tokenize("json", None, &first).unwrap();
+    let second_edits = format_document(&second_stream, &first, &model).unwrap();
+    assert!(second_edits.is_empty(), "expected idempotence, got {second_edits:?} for {first:?}");
+    assert_eq!(
+        semantic_signature(&first_stream, spaced),
+        semantic_signature(&second_stream, &first)
+    );
+}
+
+#[test]
 fn malformed_input_is_left_untouched() {
     let lexicon = json_lexicon();
     let model = json_model();

@@ -427,6 +427,7 @@ struct SigToken<'a> {
     text: &'a str,
     role: &'a str,
     blank_before: bool,
+    space_before: bool,
 }
 
 fn significant<'a>(stream: &'a TokenStream, input: &'a str) -> Vec<SigToken<'a>> {
@@ -447,6 +448,9 @@ fn significant<'a>(stream: &'a TokenStream, input: &'a str) -> Vec<SigToken<'a>>
                     .unwrap_or(false)
             })
             .unwrap_or(false);
+        let space_before = previous_end
+            .map(|end| end < token.offset)
+            .unwrap_or(false);
         previous_end = Some(token.offset + token.length);
         out.push(SigToken {
             offset: token.offset,
@@ -454,6 +458,7 @@ fn significant<'a>(stream: &'a TokenStream, input: &'a str) -> Vec<SigToken<'a>>
             text,
             role: &token.role,
             blank_before,
+            space_before,
         });
     }
     out
@@ -500,6 +505,10 @@ struct Sequence {
     items: Vec<Doc>,
     /// Last plain atom text, for spacing decisions.
     last_text: Option<String>,
+    /// Last plain atom role: contiguous tokens of the same role are one
+    /// lexical unit (e.g. the quote/content/quote tokens of a string) and
+    /// stay together without synthetic spaces.
+    last_role: Option<String>,
     empty: bool,
 }
 
@@ -508,12 +517,20 @@ impl Sequence {
         Self {
             items: Vec::new(),
             last_text: None,
+            last_role: None,
             empty: true,
         }
     }
 
-    fn push(&mut self, doc: Doc, text: Option<&str>, ctx: &FormatCtx) {
-        self.push_bounded(doc, text, text, ctx);
+    fn push(
+        &mut self,
+        doc: Doc,
+        text: Option<&str>,
+        ctx: &FormatCtx,
+        space_before: bool,
+        role: Option<&str>,
+    ) {
+        self.push_bounded(doc, text, text, role, role, ctx, space_before);
     }
 
     /// Push a nested doc whose boundary text differs from the atom text (a
@@ -525,12 +542,19 @@ impl Sequence {
         doc: Doc,
         first_text: Option<&str>,
         last_text: Option<&str>,
+        first_role: Option<&str>,
+        last_role: Option<&str>,
         ctx: &FormatCtx,
+        space_before: bool,
     ) {
+        let joined_role = |role: &str| role.starts_with("string") || role.starts_with("comment");
+        let same_role = !space_before
+            && self.last_role.as_deref().is_some_and(joined_role)
+            && first_role.is_some_and(joined_role);
         let needs_space = if self.empty {
             false
         } else if let (Some(last), Some(first)) = (&self.last_text, first_text) {
-            !ctx.is_no_space_after(last) && !ctx.is_no_space_before(first)
+            !same_role && !ctx.is_no_space_after(last) && !ctx.is_no_space_before(first)
         } else {
             false
         };
@@ -539,12 +563,27 @@ impl Sequence {
         }
         self.items.push(doc);
         self.last_text = last_text.map(str::to_string);
+        self.last_role = last_role.map(str::to_string);
         self.empty = false;
     }
 
     fn push_break(&mut self, doc: Doc) {
         self.items.push(doc);
         self.last_text = None;
+        self.last_role = None;
+        self.empty = false;
+    }
+
+    fn push_blank_line(&mut self) {
+        if !matches!(
+            self.items.last(),
+            Some(Doc::Line | Doc::SoftLine | Doc::HardLine)
+        ) {
+            self.items.push(Doc::HardLine);
+        }
+        self.items.push(Doc::HardLine);
+        self.last_text = None;
+        self.last_role = None;
         self.empty = false;
     }
 
@@ -563,15 +602,15 @@ fn build_docs(
     tokens: &[SigToken],
     ctx: &FormatCtx,
 ) -> Result<Doc, String> {
-    let mut frames: Vec<(usize, Sequence)> = vec![(0, Sequence::new())];
+    let mut frames: Vec<(usize, Sequence, bool, String)> = vec![(0, Sequence::new(), false, String::new())];
     for token in tokens {
         let text = token.text;
         if let Some(pair_index) = ctx.pair_for_open(text) {
-            frames.push((pair_index, Sequence::new()));
+            frames.push((pair_index, Sequence::new(), token.space_before, token.role.to_string()));
             continue;
         }
         if let Some(pair_index) = ctx.pair_for_close(text) {
-            let Some((open_pair, sequence)) = frames.pop() else {
+            let Some((open_pair, sequence, open_space_before, open_role)) = frames.pop() else {
                 return Err("unmatched closing delimiter".to_string());
             };
             if open_pair != pair_index || frames.is_empty() {
@@ -617,14 +656,22 @@ fn build_docs(
                 ])))
             };
             let parent = &mut frames.last_mut().unwrap().1;
-            parent.push_bounded(container, Some(open), Some(close), ctx);
+            parent.push_bounded(
+                container,
+                Some(open),
+                Some(close),
+                Some(&open_role),
+                Some(token.role),
+                ctx,
+                open_space_before,
+            );
             continue;
         }
         let pending_blank = token.blank_before;
         let frame = &mut frames.last_mut().unwrap().1;
         if is_comment(token.role) {
             if pending_blank && ctx.model.options.max_blank_lines > 0 {
-                frame.push_break(Doc::HardLine);
+                frame.push_blank_line();
             }
             frame.push_break(Doc::Text(text.to_string()));
             if !text.contains('\n') {
@@ -633,18 +680,30 @@ fn build_docs(
             continue;
         }
         if ctx.is_separator(text) {
-            frame.push(Doc::Text(text.to_string()), Some(text), ctx);
+            frame.push(Doc::Text(text.to_string()), Some(text), ctx, token.space_before, Some(token.role));
             frame.push_break(Doc::Line);
             continue;
         }
         if ctx.is_space_after(text) {
-            frame.push(Doc::Text(format!("{text} ")), None, ctx);
+            frame.push(
+                Doc::Text(format!("{text} ")),
+                None,
+                ctx,
+                token.space_before,
+                Some(token.role),
+            );
             continue;
         }
         if pending_blank && ctx.model.options.max_blank_lines > 0 && !frame.empty {
-            frame.push_break(Doc::HardLine);
+            frame.push_blank_line();
         }
-        frame.push(Doc::Text(text.to_string()), Some(text), ctx);
+        frame.push(
+            Doc::Text(text.to_string()),
+            Some(text),
+            ctx,
+            token.space_before,
+            Some(token.role),
+        );
     }
     if frames.len() != 1 {
         return Err("unclosed delimiter".to_string());
@@ -1526,12 +1585,14 @@ mod tests {
     fn sig_tokens<'a>(pairs: &'a [(&'a str, &'a str)]) -> Vec<SigToken<'a>> {
         pairs
             .iter()
-            .map(|(text, role)| SigToken {
+            .enumerate()
+            .map(|(index, (text, role))| SigToken {
                 offset: 0,
                 length: text.len(),
                 text,
                 role,
                 blank_before: false,
+                space_before: index > 0,
             })
             .collect()
     }
