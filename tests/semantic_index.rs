@@ -628,3 +628,568 @@ fn scip_export_conforms_to_contract_and_lsif_export_is_consistent() {
     );
     assert_eq!(lsif, index.export_lsif(), "LSIF export is deterministic");
 }
+
+fn fixture_dir() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("tests")
+        .join("fixtures")
+        .join("semantic_index")
+}
+
+fn fixture(name: &str) -> String {
+    std::fs::read_to_string(fixture_dir().join(name)).expect("read semantic index fixture")
+}
+
+fn javascript_docs(docs: &[(&str, &str)]) -> BTreeMap<String, (String, String)> {
+    docs.iter()
+        .map(|(uri, text)| {
+            (
+                uri.to_string(),
+                ("javascript".to_string(), text.to_string()),
+            )
+        })
+        .collect()
+}
+
+/// Asserts that the incremental index is observably identical to a full
+/// rebuild over `docs`: symbols, definitions, references, renames, and both
+/// export formats.
+fn assert_matches_rebuild(
+    index: &SemanticIndex<'_>,
+    lexicon: &Lexicon,
+    docs: &BTreeMap<String, (String, String)>,
+    probes: &[(&str, usize)],
+) {
+    let fresh = SemanticIndex::from_documents(lexicon, docs).expect("full rebuild");
+    assert_eq!(index.document_uris(), fresh.document_uris());
+    for uri in fresh.document_uris() {
+        assert_eq!(
+            index.document_symbols(&uri),
+            fresh.document_symbols(&uri),
+            "document symbols for {uri}"
+        );
+    }
+    assert_eq!(index.workspace_symbols(""), fresh.workspace_symbols(""));
+    assert_eq!(index.workspace_symbols("x"), fresh.workspace_symbols("x"));
+    assert_eq!(
+        index.export_scip(),
+        fresh.export_scip(),
+        "SCIP export matches a full rebuild"
+    );
+    assert_eq!(
+        index.export_lsif(),
+        fresh.export_lsif(),
+        "LSIF export matches a full rebuild"
+    );
+    for &(uri, offset) in probes {
+        assert_eq!(
+            index.definition(uri, offset),
+            fresh.definition(uri, offset),
+            "definition at {uri}@{offset}"
+        );
+        assert_eq!(
+            index.references(uri, offset, true),
+            fresh.references(uri, offset, true),
+            "references at {uri}@{offset}"
+        );
+        assert_eq!(
+            index.references(uri, offset, false),
+            fresh.references(uri, offset, false),
+            "references without declarations at {uri}@{offset}"
+        );
+        assert_eq!(
+            index.rename_edits(uri, offset, "renamed"),
+            fresh.rename_edits(uri, offset, "renamed"),
+            "rename at {uri}@{offset}"
+        );
+    }
+}
+
+fn symbol_table<'a>(scip: &'a Value, name: &str) -> Vec<&'a Value> {
+    scip["symbols"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|symbol| symbol["name"] == name)
+        .collect()
+}
+
+const URI_A: &str = "file:///duplicate_a.js";
+const URI_B: &str = "file:///duplicate_b.js";
+const URI_C: &str = "file:///consumer.js";
+const URI_SHADOW: &str = "file:///shadow.js";
+const URI_SHADOW_CONSUMER: &str = "file:///shadow_consumer.js";
+
+fn duplicate_fixture_docs(a: &str, b: &str, c: &str) -> BTreeMap<String, (String, String)> {
+    javascript_docs(&[(URI_A, a), (URI_B, b), (URI_C, c)])
+}
+
+fn duplicate_probes(a: &str, b: &str, c: &str) -> Vec<(&'static str, usize)> {
+    vec![
+        (URI_A, a.find("shared").unwrap()),
+        (URI_A, a.find("return x").unwrap() + 7),
+        (URI_B, b.find("shared").unwrap()),
+        (URI_C, c.find("shared").unwrap()),
+        (URI_C, c.find("const x").unwrap() + 6),
+        (URI_C, c.find("shared(x)").unwrap() + 7),
+    ]
+}
+
+#[test]
+fn adversarial_duplicates_and_shadows_resolve_and_rename_across_files() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let a = fixture("duplicate_a.js");
+    let b = fixture("duplicate_b.js");
+    let c = fixture("consumer.js");
+
+    // Insert out of URI order so slot allocation differs from a full rebuild.
+    let mut index = SemanticIndex::new(&lexicon);
+    index.update_document(URI_C, "javascript", &c).expect("index consumer");
+    index.update_document(URI_B, "javascript", &b).expect("index duplicate_b");
+    index.update_document(URI_A, "javascript", &a).expect("index duplicate_a");
+
+    let scip = index.export_scip();
+
+    // Duplicate definitions of `shared` in two files unify into one symbol.
+    let shared_symbols = symbol_table(&scip, "shared");
+    assert_eq!(shared_symbols.len(), 1);
+    assert_eq!(shared_symbols[0]["symbol"], "semalume:shared");
+    assert_eq!(shared_symbols[0]["definitions"].as_array().unwrap().len(), 2);
+    assert_eq!(shared_symbols[0]["references"], 2);
+
+    // The depth-1 `x` definitions in both files unify into one shadowed
+    // symbol; the consumer's top-level `x` keeps a distinct deterministic id.
+    // `consumer.js` sorts before `duplicate_*.js`, so it takes the base id.
+    let x_symbols = symbol_table(&scip, "x");
+    assert_eq!(x_symbols.len(), 2);
+    let consumer_x = x_symbols
+        .iter()
+        .find(|symbol| symbol["symbol"] == "semalume:x")
+        .expect("consumer x symbol");
+    let unified_x = x_symbols
+        .iter()
+        .find(|symbol| symbol["symbol"] == "semalume:x#2")
+        .expect("unified shadowed x symbol");
+    assert_eq!(unified_x["definitions"].as_array().unwrap().len(), 2);
+    assert_eq!(unified_x["references"], 2);
+    assert_eq!(consumer_x["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(consumer_x["references"], 1);
+
+    // Cross-file definition falls back deterministically to URI_A.
+    let shared_call_c = c.find("shared").unwrap();
+    let definition = index.definition(URI_C, shared_call_c);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].uri, URI_A);
+    assert_eq!(
+        definition[0].range,
+        range_for(&a, a.find("shared").unwrap(), a.find("shared").unwrap() + 6)
+    );
+
+    // The consumer's `x` resolves to its own top-level definition, never the
+    // shadowed depth-1 definitions in the other files.
+    let consumer_x_def = c.find("const x").unwrap() + 6;
+    let consumer_x_range = range_for(&c, consumer_x_def, consumer_x_def + 1);
+    for offset in [consumer_x_def, c.find("shared(x)").unwrap() + 7] {
+        let definition = index.definition(URI_C, offset);
+        assert_eq!(definition.len(), 1);
+        assert_eq!(definition[0].uri, URI_C);
+        assert_eq!(definition[0].range, consumer_x_range);
+    }
+
+    // Rename `shared` from a call site edits both definitions and both calls.
+    let edits = index.rename_edits(URI_C, shared_call_c, "shared_next");
+    assert_eq!(edits.len(), 4);
+    let mut by_uri: BTreeMap<&str, usize> = BTreeMap::new();
+    for (uri, edit) in &edits {
+        *by_uri.entry(uri.as_str()).or_default() += 1;
+        assert_eq!(edit.new_text, "shared_next");
+    }
+    assert_eq!(by_uri.get(URI_A), Some(&1));
+    assert_eq!(by_uri.get(URI_B), Some(&1));
+    assert_eq!(by_uri.get(URI_C), Some(&2));
+
+    // Renaming the shadowed `x` never touches the consumer's `x`.
+    let shadowed_edits = index.rename_edits(URI_A, a.find("return x").unwrap() + 7, "inner_x");
+    assert_eq!(shadowed_edits.len(), 4);
+    assert!(shadowed_edits
+        .iter()
+        .all(|(uri, _)| uri == URI_A || uri == URI_B));
+
+    // Renaming the consumer's `x` stays inside the consumer document.
+    let consumer_edits = index.rename_edits(URI_C, consumer_x_def, "outer_x");
+    assert_eq!(consumer_edits.len(), 2);
+    assert!(consumer_edits.iter().all(|(uri, _)| uri == URI_C));
+
+    // Incremental insertion is observably identical to a full rebuild.
+    let docs = duplicate_fixture_docs(&a, &b, &c);
+    assert_matches_rebuild(&index, &lexicon, &docs, &duplicate_probes(&a, &b, &c));
+}
+
+#[test]
+fn incremental_update_and_remove_match_full_rebuild_with_slot_reuse() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let a = fixture("duplicate_a.js");
+    let b = fixture("duplicate_b.js");
+    let c = fixture("consumer.js");
+
+    let mut index = SemanticIndex::new(&lexicon);
+    index.update_document(URI_A, "javascript", &a).expect("index a");
+    index.update_document(URI_B, "javascript", &b).expect("index b");
+    index.update_document(URI_C, "javascript", &c).expect("index c");
+
+    let mut docs = duplicate_fixture_docs(&a, &b, &c);
+    assert_matches_rebuild(&index, &lexicon, &docs, &duplicate_probes(&a, &b, &c));
+
+    // Update one document: rename its duplicate `shared` definition.
+    let b_renamed = b.replace("shared", "shared_next");
+    index
+        .update_document(URI_B, "javascript", &b_renamed)
+        .expect("update b");
+    docs.insert(
+        URI_B.to_string(),
+        ("javascript".to_string(), b_renamed.clone()),
+    );
+    assert_matches_rebuild(
+        &index,
+        &lexicon,
+        &docs,
+        &duplicate_probes(&a, &b_renamed, &c),
+    );
+    // With the duplicate renamed, the surviving `shared` has one definition
+    // and the old definition name no longer exists.
+    let scip = index.export_scip();
+    let shared_symbols = symbol_table(&scip, "shared");
+    assert_eq!(shared_symbols.len(), 1);
+    assert_eq!(shared_symbols[0]["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(shared_symbols[0]["references"], 2);
+    let renamed_symbols = symbol_table(&scip, "shared_next");
+    assert_eq!(renamed_symbols.len(), 1);
+    assert_eq!(renamed_symbols[0]["definitions"].as_array().unwrap().len(), 1);
+    assert_eq!(renamed_symbols[0]["references"], 0);
+    assert_eq!(
+        index.definition(URI_C, c.find("shared").unwrap())[0].uri,
+        URI_A
+    );
+
+    // Removing a document drops its occurrences and its symbols.
+    assert!(index.remove_document(URI_A));
+    assert!(!index.remove_document(URI_A), "second removal is a no-op");
+    docs.remove(URI_A);
+    assert!(!index.is_indexed(URI_A));
+    assert!(index.document_symbols(URI_A).is_empty());
+    assert!(index.definition(URI_A, 0).is_empty());
+    assert!(index.references(URI_A, 0, true).is_empty());
+    assert!(index.rename(URI_A, 0, "nm").is_empty());
+    assert_matches_rebuild(
+        &index,
+        &lexicon,
+        &docs,
+        &[
+            (URI_B, b_renamed.find("shared_next").unwrap()),
+            (URI_C, c.find("const x").unwrap() + 6),
+        ],
+    );
+    let scip = index.export_scip();
+    assert_eq!(scip["documents"].as_array().unwrap().len(), 2);
+    assert!(scip["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|document| document["uri"] != URI_A));
+    let lsif = index.export_lsif();
+    assert!(lsif["vertices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|vertex| vertex["uri"] != URI_A));
+
+    // Re-adding the removed document reuses its vacant slots and restores the
+    // same results as a full rebuild over all three documents.
+    let before_readd = index.stats();
+    assert!(before_readd.vacant_slots > 0);
+    index.update_document(URI_A, "javascript", &a).expect("re-add a");
+    docs.insert(URI_A.to_string(), ("javascript".to_string(), a.clone()));
+    assert_eq!(index.stats().vacant_slots, 0, "vacant slots are reused");
+    assert_matches_rebuild(&index, &lexicon, &docs, &duplicate_probes(&a, &b_renamed, &c));
+    assert_eq!(
+        index.definition(URI_C, c.find("shared").unwrap())[0].uri,
+        URI_A
+    );
+}
+
+#[test]
+fn shadowing_across_documents_survives_incremental_updates() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let shadow = fixture("shadow.js");
+    let consumer = fixture("shadow_consumer.js");
+
+    let mut index = SemanticIndex::new(&lexicon);
+    index
+        .update_document(URI_SHADOW, "javascript", &shadow)
+        .expect("index shadow");
+    index
+        .update_document(URI_SHADOW_CONSUMER, "javascript", &consumer)
+        .expect("index shadow consumer");
+
+    let outer_x_def = shadow.find("const x").unwrap() + 6;
+    let inner_x_def = shadow.find("const x = 1").unwrap() + 6;
+    let bar_x = shadow.rfind("return x").unwrap() + 7;
+    let consumer_x = consumer.find("= x").unwrap() + 2;
+
+    let mut docs = javascript_docs(&[
+        (URI_SHADOW, shadow.as_str()),
+        (URI_SHADOW_CONSUMER, consumer.as_str()),
+    ]);
+    let probes = vec![
+        (URI_SHADOW, outer_x_def),
+        (URI_SHADOW, inner_x_def),
+        (URI_SHADOW, bar_x),
+        (URI_SHADOW_CONSUMER, consumer_x),
+    ];
+    assert_matches_rebuild(&index, &lexicon, &docs, &probes);
+    // The consumer's `x` sees the outer definition, never the shadowing inner
+    // one, and the inner definition owns only its own document's use.
+    let definition = index.definition(URI_SHADOW_CONSUMER, consumer_x);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].uri, URI_SHADOW);
+    assert_eq!(
+        definition[0].range,
+        range_for(&shadow, outer_x_def, outer_x_def + 1)
+    );
+    let references = index.references(URI_SHADOW_CONSUMER, consumer_x, true);
+    assert_eq!(references.len(), 3);
+    assert!(references
+        .iter()
+        .all(|location| location.range != range_for(&shadow, inner_x_def, inner_x_def + 1)));
+
+    // Dropping the outer definition rebinds the consumer to the remaining one.
+    let inner_only = "function foo() { const x = 1; return x; }\nfunction bar() { return x; }\n";
+    index
+        .update_document(URI_SHADOW, "javascript", inner_only)
+        .expect("update shadow");
+    docs.insert(
+        URI_SHADOW.to_string(),
+        ("javascript".to_string(), inner_only.to_string()),
+    );
+    let inner_only_def = inner_only.find("const x").unwrap() + 6;
+    let probes_after = vec![(URI_SHADOW, inner_only_def), (URI_SHADOW_CONSUMER, consumer_x)];
+    assert_matches_rebuild(&index, &lexicon, &docs, &probes_after);
+    let definition = index.definition(URI_SHADOW_CONSUMER, consumer_x);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].uri, URI_SHADOW);
+    assert_eq!(
+        definition[0].range,
+        range_for(inner_only, inner_only_def, inner_only_def + 1)
+    );
+
+    // Renaming the remaining binding leaves the consumer's `x` unresolved and
+    // removes the stale `x` definition from the workspace.
+    let renamed = "function foo() { const w = 1; return w; }\nfunction bar() { return x; }\n";
+    index
+        .update_document(URI_SHADOW, "javascript", renamed)
+        .expect("update shadow");
+    docs.insert(
+        URI_SHADOW.to_string(),
+        ("javascript".to_string(), renamed.to_string()),
+    );
+    assert_matches_rebuild(&index, &lexicon, &docs, &probes_after);
+    assert!(index.definition(URI_SHADOW_CONSUMER, consumer_x).is_empty());
+    assert!(index
+        .workspace_symbols("w")
+        .iter()
+        .any(|(name, _, uri, _)| name == "w" && uri == URI_SHADOW));
+    assert!(index
+        .workspace_symbols("x")
+        .iter()
+        .all(|(name, _, _, _)| name != "x"));
+
+    // Emptying a document removes its occurrences but keeps the URI indexed.
+    index
+        .update_document(URI_SHADOW_CONSUMER, "javascript", "")
+        .expect("empty consumer");
+    docs.insert(
+        URI_SHADOW_CONSUMER.to_string(),
+        ("javascript".to_string(), String::new()),
+    );
+    assert_eq!(
+        index.document_uris(),
+        vec![URI_SHADOW.to_string(), URI_SHADOW_CONSUMER.to_string()]
+    );
+    assert!(index.document_symbols(URI_SHADOW_CONSUMER).is_empty());
+    assert!(index.definition(URI_SHADOW_CONSUMER, consumer_x).is_empty());
+    let probe = [(URI_SHADOW, inner_only_def)];
+    assert_matches_rebuild(&index, &lexicon, &docs, &probe);
+
+    // Removing the last real document leaves an empty workspace.
+    assert!(index.remove_document(URI_SHADOW));
+    docs.remove(URI_SHADOW);
+    assert_eq!(index.document_uris(), vec![URI_SHADOW_CONSUMER.to_string()]);
+    assert!(index.workspace_symbols("").is_empty());
+    assert_matches_rebuild(&index, &lexicon, &docs, &[]);
+}
+
+#[test]
+fn deleted_file_rebinds_cross_file_definition_references_and_rename() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let a = fixture("duplicate_a.js");
+    let b = fixture("duplicate_b.js");
+    let c = fixture("consumer.js");
+
+    let mut index = SemanticIndex::new(&lexicon);
+    index.update_document(URI_A, "javascript", &a).expect("index a");
+    index.update_document(URI_B, "javascript", &b).expect("index b");
+    index.update_document(URI_C, "javascript", &c).expect("index c");
+
+    let shared_call_c = c.find("shared").unwrap();
+
+    // Before deletion the cross-file definition prefers URI_A.
+    let definition = index.definition(URI_C, shared_call_c);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].uri, URI_A);
+    assert_eq!(index.references(URI_C, shared_call_c, true).len(), 4);
+
+    // Delete one of the duplicate definers.
+    assert!(index.remove_document(URI_A));
+
+    // The call site now resolves to the surviving definition in URI_B.
+    let definition = index.definition(URI_C, shared_call_c);
+    assert_eq!(definition.len(), 1);
+    assert_eq!(definition[0].uri, URI_B);
+
+    let references = index.references(URI_C, shared_call_c, true);
+    assert_eq!(references.len(), 3);
+    assert!(references.iter().all(|location| location.uri != URI_A));
+    assert!(references.iter().any(|location| location.uri == URI_B));
+    assert_eq!(
+        references.iter().filter(|location| location.uri == URI_C).count(),
+        2
+    );
+
+    let edits = index.rename_edits(URI_C, shared_call_c, "shared_next");
+    assert_eq!(edits.len(), 3);
+    assert!(edits.iter().all(|(uri, _)| uri != URI_A));
+    assert_eq!(edits.iter().filter(|(uri, _)| uri == URI_B).count(), 1);
+    assert_eq!(edits.iter().filter(|(uri, _)| uri == URI_C).count(), 2);
+
+    // Exports match a rebuild over the surviving documents.
+    let docs = javascript_docs(&[(URI_B, b.as_str()), (URI_C, c.as_str())]);
+    assert_matches_rebuild(
+        &index,
+        &lexicon,
+        &docs,
+        &[(URI_B, b.find("shared").unwrap()), (URI_C, shared_call_c)],
+    );
+    let scip = index.export_scip();
+    assert_eq!(scip["metadata"]["documents"], 2);
+    assert!(symbol_table(&scip, "shared")
+        .iter()
+        .all(|symbol| symbol["definitions"].as_array().unwrap().len() == 1));
+    let lsif = index.export_lsif();
+    assert_eq!(lsif["metadata"]["documents"], 2);
+}
+
+#[test]
+fn incremental_stats_show_bounded_retokenization_and_stable_symbol_roots() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let a = fixture("duplicate_a.js");
+    let b = fixture("duplicate_b.js");
+    let c = fixture("consumer.js");
+    let docs = duplicate_fixture_docs(&a, &b, &c);
+
+    let mut index = SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).expect("rebuild");
+    let baseline = index.stats();
+    assert_eq!(baseline.documents, 3);
+    assert_eq!(baseline.full_rebuilds, 1);
+    assert_eq!(baseline.incremental_updates, 0);
+    assert_eq!(baseline.tokenized_documents, 3);
+    assert_eq!(baseline.resolution_passes, 1);
+    assert_eq!(baseline.vacant_slots, 0);
+
+    let total_offset = c.find("total").unwrap();
+    let total_root = index
+        .symbol_root_at(URI_C, total_offset)
+        .expect("total symbol root");
+    let a_occurrences = index.export_scip()["documents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|document| document["uri"] == URI_A)
+        .unwrap()["occurrences"]
+        .as_array()
+        .unwrap()
+        .len() as u64;
+
+    // Updating one document re-tokenizes only that document and re-resolves.
+    let b_updated = b.replace("shared", "shared_next");
+    index
+        .update_document(URI_B, "javascript", &b_updated)
+        .expect("update b");
+    let after_update = index.stats();
+    assert_eq!(
+        after_update.tokenized_documents,
+        baseline.tokenized_documents + 1
+    );
+    assert_eq!(after_update.incremental_updates, 1);
+    assert_eq!(after_update.full_rebuilds, 1);
+    assert_eq!(after_update.resolution_passes, 2);
+    assert_eq!(after_update.documents, 3);
+    assert_eq!(after_update.occurrences, baseline.occurrences);
+    assert_eq!(
+        after_update.vacant_slots, 0,
+        "an updated document reuses its own slots"
+    );
+    assert_eq!(
+        index.symbol_root_at(URI_C, total_offset),
+        Some(total_root),
+        "untouched symbol identity is stable"
+    );
+
+    // Removing a document frees its slots without tokenizing anything.
+    assert!(index.remove_document(URI_A));
+    let after_remove = index.stats();
+    assert_eq!(
+        after_remove.tokenized_documents,
+        after_update.tokenized_documents
+    );
+    assert_eq!(after_remove.incremental_updates, 2);
+    assert_eq!(after_remove.documents, 2);
+    assert_eq!(after_remove.occurrences, baseline.occurrences - a_occurrences);
+    assert_eq!(after_remove.vacant_slots, a_occurrences);
+    assert_eq!(index.symbol_root_at(URI_C, total_offset), Some(total_root));
+
+    // Removing an unknown document is a no-op.
+    assert!(!index.remove_document("file:///missing.js"));
+    assert_eq!(index.stats().incremental_updates, 2);
+
+    // A failed update leaves the index and its counters untouched.
+    let before_error = index.export_scip();
+    let before_error_stats = index.stats();
+    assert!(index
+        .update_document(URI_A, "not-a-loaded-language", "const x = 1;")
+        .is_err());
+    assert_eq!(index.export_scip(), before_error);
+    assert_eq!(index.stats(), before_error_stats);
+
+    // Re-adding the removed document reuses the vacant slots.
+    index.update_document(URI_A, "javascript", &a).expect("re-add a");
+    let after_readd = index.stats();
+    assert_eq!(
+        after_readd.tokenized_documents,
+        after_remove.tokenized_documents + 1
+    );
+    assert_eq!(after_readd.incremental_updates, 3);
+    assert_eq!(after_readd.vacant_slots, 0);
+    assert_eq!(after_readd.occurrences, baseline.occurrences);
+    assert_eq!(index.symbol_root_at(URI_C, total_offset), Some(total_root));
+}
