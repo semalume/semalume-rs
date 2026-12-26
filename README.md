@@ -131,15 +131,25 @@ version, engine identity), plus a canonical-JSON `id` digest. The
 ## Semantic index and SCIP-style export
 
 `SemanticIndex` indexes `uri -> (language, text)` documents with the shared
-`Lexicon` (`rebuild`, `document_symbols`, `workspace_symbols`, `definition`,
-`references`, `rename`, `export_scip`). Definitions come from declaration-like
-token roles/modifiers and from `keyword.declaration` (or declaration keyword)
-tokens paired with the following identifier; occurrences are identifier-like
-tokens grouped by normalized name. Lookups are scope-insensitive with
-document-local definitions/references preferred first. Ranges are 0-based
-line/character under UTF-16; quoted labels (e.g. JSON keys) are normalized by
-stripping quotes and their ranges cover the identifier itself so renames keep
-the quotes.
+`Lexicon` (`rebuild`, `update_document`, `remove_document`, `stats`,
+`document_symbols`, `workspace_symbols`, `definition`, `references`, `rename`,
+`export_scip`). Definitions come from declaration-like token roles/modifiers and
+from `keyword.declaration` (or declaration keyword) tokens paired with the
+following identifier; occurrences are identifier-like tokens grouped by
+normalized name. Lookups are scope-insensitive with document-local
+definitions/references preferred first. Ranges are 0-based line/character under
+UTF-16; quoted labels (e.g. JSON keys) are normalized by stripping quotes and
+their ranges cover the identifier itself so renames keep the quotes.
+
+Updates are incremental: `update_document` re-tokenizes only the changed
+document into reusable occurrence slots and `remove_document` frees a
+document's slots, and both re-resolve only the names that document touched
+(resolution is name-local). `stats()` reports `tokenized_documents`,
+`incremental_updates`, `resolution_passes`, and slot counts so callers can
+verify that no full rebuild happened. Incremental state is observably
+identical to a `rebuild` over the same documents: definition, reference,
+rename, and SCIP/LSIF exports are ordered by document/range, and symbol IDs
+are disambiguated by content order rather than internal slot allocation.
 
 `export_scip()` and `semalume-rs index` emit our SCIP-inspired JSON schema:
 
@@ -163,8 +173,10 @@ the quotes.
 
 `enclosing_range` is the smallest definition range enclosing the occurrence,
 else the definition's own range, else the whole document range for free
-references. Symbol IDs are name-based; the symbol table aggregates definitions
-and reference counts per normalized name.
+references. Symbol IDs are name-based; distinct symbol roots that share a
+normalized name (for example shadowed definitions) are disambiguated as
+`semalume:<name>#N` in document/range order, and the symbol table aggregates
+definitions and reference counts per symbol identity.
 
 ## Tests and receipts
 

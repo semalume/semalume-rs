@@ -9,14 +9,23 @@
 //! SCIP-like export metadata). Quoted labels (for example JSON object keys)
 //! are normalized by stripping the quotes; occurrence ranges cover the
 //! identifier itself so renames preserve the surrounding quotes.
+//!
+//! Updates are incremental: [`SemanticIndex::update_document`] and
+//! [`SemanticIndex::remove_document`] re-tokenize only the affected document,
+//! splice its occurrences into reusable slots, and re-resolve only the names
+//! that document touched (resolution is name-local, so every other occurrence
+//! keeps its symbol identity). Incremental state is observably identical to a
+//! full [`SemanticIndex::rebuild`] over the same documents: definition,
+//! reference, rename, and SCIP/LSIF exports are ordered by document/range
+//! rather than by internal slot allocation.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::error::Result;
-use crate::position::{LineIndex, PositionEncoding, Range};
+use crate::position::{LineIndex, Position, PositionEncoding, Range};
 use crate::tokenize::{Lexicon, Token};
 
 pub const SCIP_SCHEMA_VERSION: &str = "1.0.0";
@@ -108,6 +117,12 @@ fn uf_union(parent: &mut [usize], left: usize, right: usize) {
     }
 }
 
+/// Deterministic document/range ordering key: query results and exports are
+/// ordered by content position rather than by internal slot allocation.
+fn range_key(uri: &str, range: &Range) -> (String, Position, Position) {
+    (uri.to_string(), range.start, range.end)
+}
+
 fn lsif_alloc(next_id: &mut u64) -> u64 {
     let id = *next_id;
     *next_id += 1;
@@ -138,6 +153,29 @@ pub struct TextEdit {
     pub range: Range,
     #[serde(rename = "newText")]
     pub new_text: String,
+}
+
+/// Counters describing the index state and how much work has been done to
+/// build it ([`SemanticIndex::stats`]). `documents`, `occurrences`, and
+/// `vacant_slots` describe the current state; the remaining counters are
+/// cumulative since the index was created.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IndexStats {
+    /// Documents currently indexed.
+    pub documents: u64,
+    /// Live (non-vacant) occurrence slots.
+    pub occurrences: u64,
+    /// Vacant occurrence slots retained for reuse.
+    pub vacant_slots: u64,
+    /// Documents tokenized (`rebuild` counts every document; incremental
+    /// updates count only the updated document).
+    pub tokenized_documents: u64,
+    /// Full rebuilds performed.
+    pub full_rebuilds: u64,
+    /// Incremental document updates/removals applied.
+    pub incremental_updates: u64,
+    /// Resolution passes run (full or name-scoped).
+    pub resolution_passes: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -179,7 +217,11 @@ struct IndexedDocument {
 pub struct SemanticIndex<'a> {
     lexicon: &'a Lexicon,
     documents: BTreeMap<String, IndexedDocument>,
-    occurrences: Vec<Occurrence>,
+    /// Occurrence slots; `None` marks a vacant slot released by a document
+    /// update/removal and available for reuse.
+    occurrences: Vec<Option<Occurrence>>,
+    /// Vacant slot indices, in allocation order.
+    vacant: Vec<usize>,
     by_name: BTreeMap<String, Vec<usize>>,
     overlays: BTreeMap<String, SemanticOverlay>,
     /// Resolved definition occurrence index for each occurrence (definitions
@@ -189,6 +231,10 @@ pub struct SemanticIndex<'a> {
     /// resolved definition. Cross-document definitions with the same name and
     /// scope depth are unified into one symbol.
     symbol_roots: Vec<usize>,
+    /// Union-find parents, partitioned by name; maintained incrementally so
+    /// only the names touched by an update are re-resolved.
+    parent: Vec<usize>,
+    stats: IndexStats,
 }
 
 impl<'a> SemanticIndex<'a> {
@@ -197,10 +243,13 @@ impl<'a> SemanticIndex<'a> {
             lexicon,
             documents: BTreeMap::new(),
             occurrences: Vec::new(),
+            vacant: Vec::new(),
             by_name: BTreeMap::new(),
             overlays: BTreeMap::new(),
             resolved: Vec::new(),
             symbol_roots: Vec::new(),
+            parent: Vec::new(),
+            stats: IndexStats::default(),
         }
     }
 
@@ -219,171 +268,293 @@ impl<'a> SemanticIndex<'a> {
         Ok(index)
     }
 
+    /// Index state and cumulative work counters.
+    pub fn stats(&self) -> IndexStats {
+        let mut stats = self.stats;
+        stats.documents = self.documents.len() as u64;
+        stats.occurrences = (self.occurrences.len() - self.vacant.len()) as u64;
+        stats.vacant_slots = self.vacant.len() as u64;
+        stats
+    }
+
+    /// Whether `uri` is currently indexed.
+    pub fn is_indexed(&self, uri: &str) -> bool {
+        self.documents.contains_key(uri)
+    }
+
     /// Re-tokenizes and re-indexes every document, replacing prior state.
     pub fn rebuild(&mut self, docs: &BTreeMap<String, (String, String)>) -> Result<()> {
         self.documents.clear();
         self.occurrences.clear();
+        self.vacant.clear();
         self.by_name.clear();
         self.resolved.clear();
         self.symbol_roots.clear();
+        self.parent.clear();
 
         for (uri, (language, text)) in docs {
-            let stream = self.lexicon.tokenize(language, None, text)?;
-            let line_index = LineIndex::new(text);
-            let full_range = line_index.range_of(text, 0, text.len(), INDEX_POSITION_ENCODING);
-            let spans: Vec<Option<IdentifierSpan>> = stream
-                .tokens
-                .iter()
-                .map(|token| identifier_span(token, text))
-                .collect();
-            let overlay = self.overlays.get(language);
-            let default_scopes = [ScopePair {
-                open: "{".to_string(),
-                close: "}".to_string(),
-            }];
-            let scope_pairs: &[ScopePair] = match overlay {
-                Some(overlay) if !overlay.scopes.is_empty() => &overlay.scopes,
-                _ => &default_scopes,
-            };
-            let token_scopes = compute_token_scopes(&stream.tokens, text, scope_pairs);
-
-            // `keyword.declaration` (and declaration keywords emitted as plain
-            // `keyword`) declare the following identifier token.
-            let mut paired_definitions = vec![false; stream.tokens.len()];
-            let mut paired_declaration_kinds: Vec<Option<&'static str>> =
-                vec![None; stream.tokens.len()];
-            for (index, token) in stream.tokens.iter().enumerate() {
-                let token_text = text
-                    .get(token.offset..token.offset + token.length)
-                    .unwrap_or("");
-                if is_keyword_declaration(&token.role, token_text) {
-                    if let Some(target) =
-                        next_identifier_token(&stream.tokens, &spans, index, text)
-                    {
-                        paired_definitions[target] = true;
-                        if paired_declaration_kinds[target].is_none() {
-                            paired_declaration_kinds[target] =
-                                keyword_declaration_kind(token_text);
-                        }
-                    }
-                }
-            }
-
-            let mut local: Vec<Occurrence> = Vec::new();
-            for (index, token) in stream.tokens.iter().enumerate() {
-                let Some(span) = &spans[index] else {
-                    continue;
-                };
-                let declaration_modifier = token
-                    .modifiers
-                    .iter()
-                    .any(|modifier| modifier == "declaration" || modifier == "definition");
-                let paired = paired_definitions[index];
-                let overlay_reference = overlay
-                    .map(|overlay| {
-                        overlay
-                            .reference_roles
-                            .iter()
-                            .any(|prefix| token.role.starts_with(prefix.as_str()))
-                    })
-                    .unwrap_or(false);
-                let role_identifier = is_identifier_role(&token.role) || overlay_reference;
-                if !role_identifier && !paired && !declaration_modifier {
-                    continue;
-                }
-                let start = token.offset + span.relative_start;
-                let end = token.offset + span.relative_end;
-                let range = line_index.range_of(text, start, end, INDEX_POSITION_ENCODING);
-                let overlay_definition = overlay
-                    .map(|overlay| {
-                        overlay
-                            .definition_roles
-                            .iter()
-                            .any(|prefix| token.role.starts_with(prefix.as_str()))
-                    })
-                    .unwrap_or(false);
-                let is_definition = declaration_modifier
-                    || paired
-                    || is_definition_role(&token.role)
-                    || overlay_definition;
-                let weak_definition = is_definition
-                    && !declaration_modifier
-                    && !paired
-                    && matches!(symbol_kind(&token.role), "function" | "method")
-                    && next_significant_is_open_paren(&stream.tokens, index, text);
-                let role_kind = symbol_kind(&token.role);
-                let kind = if paired && role_kind == "variable" {
-                    paired_declaration_kinds[index].unwrap_or(role_kind)
-                } else {
-                    role_kind
-                };
-                local.push(Occurrence {
-                    uri: uri.clone(),
-                    language: language.clone(),
-                    name: span.name.clone(),
-                    kind: kind.to_string(),
-                    syntax_kind: token.role.clone(),
-                    range,
-                    enclosing_range: full_range,
-                    is_definition,
-                    weak_definition,
-                    token_start: token.offset,
-                    token_end: token.offset + token.length,
-                    start,
-                    end,
-                    scope: token_scopes[index].clone(),
-                });
-            }
-
-            // Smallest enclosing definition range wins; definitions default to
-            // their own range and free references default to the document.
-            let definitions: Vec<(usize, usize, Range)> = local
-                .iter()
-                .filter(|occurrence| occurrence.is_definition)
-                .map(|occurrence| (occurrence.start, occurrence.end, occurrence.range))
-                .collect();
-            for occurrence in &mut local {
-                let mut best: Option<(usize, Range)> = None;
-                for (def_start, def_end, def_range) in &definitions {
-                    if *def_start <= occurrence.start && *def_end >= occurrence.end {
-                        let strictly_contains =
-                            *def_start < occurrence.start || *def_end > occurrence.end;
-                        if !strictly_contains {
-                            continue;
-                        }
-                        let length = def_end - def_start;
-                        if best.map(|(best_len, _)| length < best_len).unwrap_or(true) {
-                            best = Some((length, *def_range));
-                        }
-                    }
-                }
-                occurrence.enclosing_range = match best {
-                    Some((_, range)) => range,
-                    None if occurrence.is_definition => occurrence.range,
-                    None => full_range,
-                };
-            }
-
-            let mut indices = Vec::with_capacity(local.len());
-            for occurrence in local {
-                let index = self.occurrences.len();
-                self.by_name
-                    .entry(occurrence.name.clone())
-                    .or_default()
-                    .push(index);
-                self.occurrences.push(occurrence);
-                indices.push(index);
-            }
-            self.documents.insert(
-                uri.clone(),
-                IndexedDocument {
-                    language: language.clone(),
-                    indices,
-                },
-            );
+            let local = self.index_document(uri, language, text)?;
+            self.insert_document(uri, language, local);
+            self.stats.tokenized_documents += 1;
         }
+        self.stats.full_rebuilds += 1;
         self.resolve();
         Ok(())
+    }
+
+    /// Incrementally re-tokenizes `uri` and replaces its occurrences without
+    /// touching any other document. On error (for example an unknown
+    /// language) the index is left unchanged. Only the names present before or
+    /// after the update are re-resolved.
+    pub fn update_document(&mut self, uri: &str, language: &str, text: &str) -> Result<()> {
+        // Tokenize first so a failing update leaves prior state intact.
+        let local = self.index_document(uri, language, text)?;
+        let mut names = BTreeSet::new();
+        if let Some(previous) = self.documents.remove(uri) {
+            for index in previous.indices {
+                self.collect_name(index, &mut names);
+                self.release_slot(index);
+            }
+        }
+        for occurrence in &local {
+            names.insert(occurrence.name.clone());
+        }
+        self.insert_document(uri, language, local);
+        self.stats.tokenized_documents += 1;
+        self.stats.incremental_updates += 1;
+        self.resolve_names(&names);
+        Ok(())
+    }
+
+    /// Removes `uri` and its occurrences without re-tokenizing any other
+    /// document, re-resolving only the names that document contributed.
+    /// Returns whether `uri` was indexed.
+    pub fn remove_document(&mut self, uri: &str) -> bool {
+        let Some(previous) = self.documents.remove(uri) else {
+            return false;
+        };
+        let mut names = BTreeSet::new();
+        for index in previous.indices {
+            self.collect_name(index, &mut names);
+            self.release_slot(index);
+        }
+        self.stats.incremental_updates += 1;
+        self.resolve_names(&names);
+        true
+    }
+
+    fn collect_name(&self, index: usize, names: &mut BTreeSet<String>) {
+        if let Some(occurrence) = self.occurrence(index) {
+            names.insert(occurrence.name.clone());
+        }
+    }
+
+    fn occurrence(&self, index: usize) -> Option<&Occurrence> {
+        self.occurrences.get(index).and_then(Option::as_ref)
+    }
+
+    /// Derives the occurrences of one document (`uri`, `language`, `text`)
+    /// without mutating the index.
+    fn index_document(
+        &self,
+        uri: &str,
+        language: &str,
+        text: &str,
+    ) -> Result<Vec<Occurrence>> {
+        let stream = self.lexicon.tokenize(language, None, text)?;
+        let line_index = LineIndex::new(text);
+        let full_range = line_index.range_of(text, 0, text.len(), INDEX_POSITION_ENCODING);
+        let spans: Vec<Option<IdentifierSpan>> = stream
+            .tokens
+            .iter()
+            .map(|token| identifier_span(token, text))
+            .collect();
+        let overlay = self.overlays.get(language);
+        let default_scopes = [ScopePair {
+            open: "{".to_string(),
+            close: "}".to_string(),
+        }];
+        let scope_pairs: &[ScopePair] = match overlay {
+            Some(overlay) if !overlay.scopes.is_empty() => &overlay.scopes,
+            _ => &default_scopes,
+        };
+        let token_scopes = compute_token_scopes(&stream.tokens, text, scope_pairs);
+
+        // `keyword.declaration` (and declaration keywords emitted as plain
+        // `keyword`) declare the following identifier token.
+        let mut paired_definitions = vec![false; stream.tokens.len()];
+        let mut paired_declaration_kinds: Vec<Option<&'static str>> =
+            vec![None; stream.tokens.len()];
+        for (index, token) in stream.tokens.iter().enumerate() {
+            let token_text = text
+                .get(token.offset..token.offset + token.length)
+                .unwrap_or("");
+            if is_keyword_declaration(&token.role, token_text) {
+                if let Some(target) = next_identifier_token(&stream.tokens, &spans, index, text) {
+                    paired_definitions[target] = true;
+                    if paired_declaration_kinds[target].is_none() {
+                        paired_declaration_kinds[target] = keyword_declaration_kind(token_text);
+                    }
+                }
+            }
+        }
+
+        let mut local: Vec<Occurrence> = Vec::new();
+        for (index, token) in stream.tokens.iter().enumerate() {
+            let Some(span) = &spans[index] else {
+                continue;
+            };
+            let declaration_modifier = token
+                .modifiers
+                .iter()
+                .any(|modifier| modifier == "declaration" || modifier == "definition");
+            let paired = paired_definitions[index];
+            let overlay_reference = overlay
+                .map(|overlay| {
+                    overlay
+                        .reference_roles
+                        .iter()
+                        .any(|prefix| token.role.starts_with(prefix.as_str()))
+                })
+                .unwrap_or(false);
+            let role_identifier = is_identifier_role(&token.role) || overlay_reference;
+            if !role_identifier && !paired && !declaration_modifier {
+                continue;
+            }
+            let start = token.offset + span.relative_start;
+            let end = token.offset + span.relative_end;
+            let range = line_index.range_of(text, start, end, INDEX_POSITION_ENCODING);
+            let overlay_definition = overlay
+                .map(|overlay| {
+                    overlay
+                        .definition_roles
+                        .iter()
+                        .any(|prefix| token.role.starts_with(prefix.as_str()))
+                })
+                .unwrap_or(false);
+            let is_definition = declaration_modifier
+                || paired
+                || is_definition_role(&token.role)
+                || overlay_definition;
+            let weak_definition = is_definition
+                && !declaration_modifier
+                && !paired
+                && matches!(symbol_kind(&token.role), "function" | "method")
+                && next_significant_is_open_paren(&stream.tokens, index, text);
+            let role_kind = symbol_kind(&token.role);
+            let kind = if paired && role_kind == "variable" {
+                paired_declaration_kinds[index].unwrap_or(role_kind)
+            } else {
+                role_kind
+            };
+            local.push(Occurrence {
+                uri: uri.to_string(),
+                language: language.to_string(),
+                name: span.name.clone(),
+                kind: kind.to_string(),
+                syntax_kind: token.role.clone(),
+                range,
+                enclosing_range: full_range,
+                is_definition,
+                weak_definition,
+                token_start: token.offset,
+                token_end: token.offset + token.length,
+                start,
+                end,
+                scope: token_scopes[index].clone(),
+            });
+        }
+
+        // Smallest enclosing definition range wins; definitions default to
+        // their own range and free references default to the document.
+        let definitions: Vec<(usize, usize, Range)> = local
+            .iter()
+            .filter(|occurrence| occurrence.is_definition)
+            .map(|occurrence| (occurrence.start, occurrence.end, occurrence.range))
+            .collect();
+        for occurrence in &mut local {
+            let mut best: Option<(usize, Range)> = None;
+            for (def_start, def_end, def_range) in &definitions {
+                if *def_start <= occurrence.start && *def_end >= occurrence.end {
+                    let strictly_contains =
+                        *def_start < occurrence.start || *def_end > occurrence.end;
+                    if !strictly_contains {
+                        continue;
+                    }
+                    let length = def_end - def_start;
+                    if best.map(|(best_len, _)| length < best_len).unwrap_or(true) {
+                        best = Some((length, *def_range));
+                    }
+                }
+            }
+            occurrence.enclosing_range = match best {
+                Some((_, range)) => range,
+                None if occurrence.is_definition => occurrence.range,
+                None => full_range,
+            };
+        }
+        Ok(local)
+    }
+
+    /// Installs a document's occurrences into free/append slots in source
+    /// order and records the document.
+    fn insert_document(&mut self, uri: &str, language: &str, local: Vec<Occurrence>) {
+        let slots = self.allocate_slots(local.len());
+        let mut indices = Vec::with_capacity(slots.len());
+        for (slot, occurrence) in slots.into_iter().zip(local) {
+            let name = occurrence.name.clone();
+            self.occurrences[slot] = Some(occurrence);
+            let entry = self.by_name.entry(name).or_default();
+            if let Err(position) = entry.binary_search(&slot) {
+                entry.insert(position, slot);
+            }
+            indices.push(slot);
+        }
+        self.documents.insert(
+            uri.to_string(),
+            IndexedDocument {
+                language: language.to_string(),
+                indices,
+            },
+        );
+    }
+
+    /// Returns `count` vacant slots (ascending) plus appended slots as needed.
+    fn allocate_slots(&mut self, count: usize) -> Vec<usize> {
+        let reused = count.min(self.vacant.len());
+        let mut slots = self.vacant.split_off(self.vacant.len() - reused);
+        slots.sort_unstable();
+        while slots.len() < count {
+            let slot = self.occurrences.len();
+            self.occurrences.push(None);
+            self.resolved.push(None);
+            self.symbol_roots.push(slot);
+            self.parent.push(slot);
+            slots.push(slot);
+        }
+        slots
+    }
+
+    /// Frees one occurrence slot, keeping `by_name` and the parallel vectors
+    /// consistent.
+    fn release_slot(&mut self, index: usize) {
+        let Some(occurrence) = self.occurrences[index].take() else {
+            return;
+        };
+        let mut empty = false;
+        if let Some(slots) = self.by_name.get_mut(&occurrence.name) {
+            if let Ok(position) = slots.binary_search(&index) {
+                slots.remove(position);
+            }
+            empty = slots.is_empty();
+        }
+        if empty {
+            self.by_name.remove(&occurrence.name);
+        }
+        self.resolved[index] = None;
+        self.symbol_roots[index] = index;
+        self.parent[index] = index;
+        self.vacant.push(index);
     }
 
     /// Resolves every occurrence to its definition using lexical scope
@@ -393,128 +564,171 @@ impl<'a> SemanticIndex<'a> {
     /// Definitions with the same name and scope depth in different documents
     /// are unified into one symbol identity.
     fn resolve(&mut self) {
-        let mut strong_definitions: BTreeMap<String, usize> = BTreeMap::new();
-        for occurrence in &self.occurrences {
-            if occurrence.is_definition && !occurrence.weak_definition {
-                *strong_definitions.entry(occurrence.name.clone()).or_default() += 1;
-            }
-        }
-        for occurrence in &mut self.occurrences {
-            if occurrence.is_definition
-                && occurrence.weak_definition
-                && strong_definitions
-                    .get(&occurrence.name)
-                    .copied()
-                    .unwrap_or(0)
-                    > 0
-            {
-                occurrence.is_definition = false;
-            }
-        }
-        let mut defs_by_name: BTreeMap<String, Vec<usize>> = BTreeMap::new();
-        for (index, occurrence) in self.occurrences.iter().enumerate() {
-            if occurrence.is_definition {
-                defs_by_name
-                    .entry(occurrence.name.clone())
-                    .or_default()
-                    .push(index);
-            }
-        }
+        let names: BTreeSet<String> = self.by_name.keys().cloned().collect();
+        self.resolve_names(&names);
+    }
 
-        let mut parent: Vec<usize> = (0..self.occurrences.len()).collect();
-        for defs in defs_by_name.values() {
-            let mut by_depth: BTreeMap<usize, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
-            for &index in defs {
-                let occurrence = &self.occurrences[index];
-                by_depth
-                    .entry(occurrence.scope.len())
-                    .or_default()
-                    .entry(occurrence.uri.clone())
-                    .or_default()
-                    .push(index);
-            }
-            for docs in by_depth.values() {
-                if docs.len() > 1 && docs.values().all(|entries| entries.len() == 1) {
-                    let roots: Vec<usize> = docs.values().map(|entries| entries[0]).collect();
-                    for window in roots.windows(2) {
-                        uf_union(&mut parent, window[0], window[1]);
-                    }
-                }
-            }
-        }
-
-        let mut resolved: Vec<Option<usize>> = vec![None; self.occurrences.len()];
-        for index in 0..self.occurrences.len() {
-            let occurrence = &self.occurrences[index];
-            if occurrence.is_definition {
-                resolved[index] = Some(index);
+    /// Re-resolves only the occurrences named in `names`. Resolution is
+    /// name-local (definitions, shadowing, and cross-document unification all
+    /// operate within one normalized name), so untouched names keep their
+    /// resolved targets and symbol identities.
+    fn resolve_names(&mut self, names: &BTreeSet<String>) {
+        for name in names {
+            let slots: Vec<usize> = self.by_name.get(name).cloned().unwrap_or_default();
+            if slots.is_empty() {
                 continue;
             }
-            if let Some(defs) = defs_by_name.get(&occurrence.name) {
-                let mut best: Option<((usize, usize, usize), usize)> = None;
-                for &def_index in defs {
-                    let definition = &self.occurrences[def_index];
-                    if definition.uri != occurrence.uri {
-                        continue;
-                    }
-                    let visible = definition.scope.len() <= occurrence.scope.len()
-                        && definition
-                            .scope
-                            .iter()
-                            .zip(occurrence.scope.iter())
-                            .all(|(outer, inner)| outer == inner);
-                    if !visible {
-                        continue;
-                    }
-                    let depth = definition.scope.len();
-                    let precedes = definition.start <= occurrence.start;
-                    let score = (
-                        depth,
-                        if precedes { 1usize } else { 0usize },
-                        if precedes {
-                            definition.start
-                        } else {
-                            usize::MAX - definition.start
-                        },
-                    );
-                    if best.map(|(best_score, _)| score > best_score).unwrap_or(true) {
-                        best = Some((score, def_index));
+            // A weak definition (call-like function/method role) is downgraded
+            // to a reference when a strong definition of the same name exists.
+            let strong_definitions = slots
+                .iter()
+                .filter(|&&slot| {
+                    self.occurrence(slot)
+                        .map(|occurrence| occurrence.is_definition && !occurrence.weak_definition)
+                        .unwrap_or(false)
+                })
+                .count();
+            if strong_definitions > 0 {
+                for &slot in &slots {
+                    if let Some(occurrence) = self.occurrences[slot].as_mut() {
+                        if occurrence.is_definition && occurrence.weak_definition {
+                            occurrence.is_definition = false;
+                        }
                     }
                 }
-                if let Some((_, def_index)) = best {
-                    resolved[index] = Some(def_index);
-                    continue;
+            }
+            let definitions: Vec<usize> = slots
+                .iter()
+                .copied()
+                .filter(|&slot| {
+                    self.occurrence(slot)
+                        .map(|occurrence| occurrence.is_definition)
+                        .unwrap_or(false)
+                })
+                .collect();
+
+            // Union-find groups are partitioned by name, so reset this name's
+            // slots and rebuild its cross-document unification only.
+            for &slot in &slots {
+                self.parent[slot] = slot;
+            }
+            self.unify_definitions(&definitions);
+
+            for &slot in &slots {
+                let is_definition = self
+                    .occurrence(slot)
+                    .map(|occurrence| occurrence.is_definition)
+                    .unwrap_or(false);
+                let target = if is_definition {
+                    Some(slot)
+                } else {
+                    self.resolve_reference(slot, &definitions)
+                };
+                self.resolved[slot] = target;
+            }
+            for &slot in &slots {
+                let base = self.resolved[slot].unwrap_or(slot);
+                let root = uf_find(&mut self.parent, base);
+                self.symbol_roots[slot] = root;
+            }
+        }
+        self.stats.resolution_passes += 1;
+    }
+
+    /// Unifies definitions of one name with equal scope depth that appear
+    /// in different documents and are unique within their document.
+    fn unify_definitions(&mut self, definitions: &[usize]) {
+        let mut by_depth: BTreeMap<usize, BTreeMap<String, Vec<usize>>> = BTreeMap::new();
+        for &index in definitions {
+            let Some(occurrence) = self.occurrence(index) else {
+                continue;
+            };
+            by_depth
+                .entry(occurrence.scope.len())
+                .or_default()
+                .entry(occurrence.uri.clone())
+                .or_default()
+                .push(index);
+        }
+        for docs in by_depth.values() {
+            if docs.len() > 1 && docs.values().all(|entries| entries.len() == 1) {
+                let roots: Vec<usize> = docs.values().map(|entries| entries[0]).collect();
+                for window in roots.windows(2) {
+                    uf_union(&mut self.parent, window[0], window[1]);
                 }
-                let mut candidates: Vec<usize> = defs
+            }
+        }
+    }
+
+    /// Resolves one reference of `index` against the definitions of its name:
+    /// the innermost visible definition in the same document (preferring a
+    /// preceding definition), else the cross-document fallback.
+    fn resolve_reference(&self, index: usize, definitions: &[usize]) -> Option<usize> {
+        let occurrence = self.occurrence(index)?;
+        let mut best: Option<((usize, usize, usize), usize)> = None;
+        for &def_index in definitions {
+            let Some(definition) = self.occurrence(def_index) else {
+                continue;
+            };
+            if definition.uri != occurrence.uri {
+                continue;
+            }
+            let visible = definition.scope.len() <= occurrence.scope.len()
+                && definition
+                    .scope
                     .iter()
-                    .copied()
-                    .filter(|&def_index| self.occurrences[def_index].uri != occurrence.uri)
-                    .collect();
-                candidates.sort_by_key(|&def_index| {
-                    let definition = &self.occurrences[def_index];
+                    .zip(occurrence.scope.iter())
+                    .all(|(outer, inner)| outer == inner);
+            if !visible {
+                continue;
+            }
+            let depth = definition.scope.len();
+            let precedes = definition.start <= occurrence.start;
+            let score = (
+                depth,
+                if precedes { 1usize } else { 0usize },
+                if precedes {
+                    definition.start
+                } else {
+                    usize::MAX - definition.start
+                },
+            );
+            if best.map(|(best_score, _)| score > best_score).unwrap_or(true) {
+                best = Some((score, def_index));
+            }
+        }
+        if let Some((_, def_index)) = best {
+            return Some(def_index);
+        }
+        let mut candidates: Vec<usize> = definitions
+            .iter()
+            .copied()
+            .filter(|&def_index| {
+                self.occurrence(def_index)
+                    .map(|definition| definition.uri != occurrence.uri)
+                    .unwrap_or(false)
+            })
+            .collect();
+        candidates.sort_by_key(|&def_index| {
+            self.occurrence(def_index)
+                .map(|definition| {
                     (
                         definition.scope.len(),
                         definition.uri.clone(),
                         definition.start,
                     )
-                });
-                if let Some(def_index) = candidates.first() {
-                    resolved[index] = Some(*def_index);
-                }
-            }
-        }
-
-        let mut roots = vec![0usize; self.occurrences.len()];
-        for index in 0..self.occurrences.len() {
-            let base = resolved[index].unwrap_or(index);
-            roots[index] = uf_find(&mut parent, base);
-        }
-        self.resolved = resolved;
-        self.symbol_roots = roots;
+                })
+                .unwrap_or((usize::MAX, String::new(), usize::MAX))
+        });
+        candidates.first().copied()
     }
 
     fn resolved_target(&self, occurrence_index: usize) -> Option<usize> {
-        if self.occurrences[occurrence_index].is_definition {
+        if self
+            .occurrence(occurrence_index)
+            .map(|occurrence| occurrence.is_definition)
+            .unwrap_or(false)
+        {
             Some(occurrence_index)
         } else {
             self.resolved.get(occurrence_index).copied().flatten()
@@ -524,8 +738,11 @@ impl<'a> SemanticIndex<'a> {
     fn occurrence_index_at(&self, uri: &str, offset: usize) -> Option<usize> {
         let document = self.documents.get(uri)?;
         document.indices.iter().copied().find(|&index| {
-            let occurrence = &self.occurrences[index];
-            offset >= occurrence.token_start && offset < occurrence.token_end
+            self.occurrence(index)
+                .map(|occurrence| {
+                    offset >= occurrence.token_start && offset < occurrence.token_end
+                })
+                .unwrap_or(false)
         })
     }
 
@@ -543,7 +760,7 @@ impl<'a> SemanticIndex<'a> {
             .indices
             .iter()
             .filter_map(|&index| {
-                let occurrence = &self.occurrences[index];
+                let occurrence = self.occurrence(index)?;
                 occurrence.is_definition.then(|| {
                     (
                         occurrence.name.clone(),
@@ -556,7 +773,8 @@ impl<'a> SemanticIndex<'a> {
     }
 
     /// Definitions across the workspace matching `query` (case-insensitive
-    /// substring; empty matches everything) as `(name, kind, uri, range)`.
+    /// substring; empty matches everything) as `(name, kind, uri, range)`,
+    /// ordered by name then document/range.
     pub fn workspace_symbols(&self, query: &str) -> Vec<(String, String, String, Range)> {
         let needle = query.to_ascii_lowercase();
         let mut symbols = Vec::new();
@@ -565,7 +783,9 @@ impl<'a> SemanticIndex<'a> {
                 continue;
             }
             for &index in indices {
-                let occurrence = &self.occurrences[index];
+                let Some(occurrence) = self.occurrence(index) else {
+                    continue;
+                };
                 if occurrence.is_definition {
                     symbols.push((
                         occurrence.name.clone(),
@@ -576,7 +796,50 @@ impl<'a> SemanticIndex<'a> {
                 }
             }
         }
+        symbols.sort_by(|left, right| {
+            left.0
+                .cmp(&right.0)
+                .then_with(|| range_key(&left.2, &left.3).cmp(&range_key(&right.2, &right.3)))
+        });
         symbols
+    }
+
+    /// Active occurrence slots sharing `occurrence_index`'s symbol identity,
+    /// document-local first and ordered by document/range.
+    fn symbol_slots(&self, occurrence_index: usize) -> Vec<usize> {
+        let Some(occurrence) = self.occurrence(occurrence_index) else {
+            return Vec::new();
+        };
+        let root = self.symbol_roots.get(occurrence_index).copied();
+        let Some(slots) = self.by_name.get(&occurrence.name) else {
+            return Vec::new();
+        };
+        let mut local = Vec::new();
+        let mut others = Vec::new();
+        for &index in slots {
+            if self.symbol_roots.get(index).copied() != root {
+                continue;
+            }
+            let Some(candidate) = self.occurrence(index) else {
+                continue;
+            };
+            if candidate.uri == occurrence.uri {
+                local.push(index);
+            } else {
+                others.push(index);
+            }
+        }
+        let order = |left: &usize, right: &usize| {
+            let key = |index: usize| {
+                self.occurrence(index)
+                    .map(|candidate| range_key(&candidate.uri, &candidate.range))
+            };
+            key(*left).cmp(&key(*right))
+        };
+        local.sort_by(order);
+        others.sort_by(order);
+        local.extend(others);
+        local
     }
 
     /// Definition location for the occurrence at `(uri, offset)`. Scope-aware:
@@ -589,7 +852,9 @@ impl<'a> SemanticIndex<'a> {
         let Some(target) = self.resolved_target(occurrence_index) else {
             return Vec::new();
         };
-        let definition = &self.occurrences[target];
+        let Some(definition) = self.occurrence(target) else {
+            return Vec::new();
+        };
         vec![Location {
             uri: definition.uri.clone(),
             range: definition.range,
@@ -603,28 +868,20 @@ impl<'a> SemanticIndex<'a> {
         let Some(occurrence_index) = self.occurrence_index_at(uri, offset) else {
             return Vec::new();
         };
-        let root = self.symbol_roots.get(occurrence_index).copied().unwrap_or(occurrence_index);
-        let mut local = Vec::new();
-        let mut others = Vec::new();
-        for (index, occurrence) in self.occurrences.iter().enumerate() {
-            if self.symbol_roots.get(index).copied() != Some(root) {
+        let mut locations = Vec::new();
+        for index in self.symbol_slots(occurrence_index) {
+            let Some(occurrence) = self.occurrence(index) else {
                 continue;
-            }
+            };
             if !include_declaration && occurrence.is_definition {
                 continue;
             }
-            let location = Location {
+            locations.push(Location {
                 uri: occurrence.uri.clone(),
                 range: occurrence.range,
-            };
-            if occurrence.uri == uri {
-                local.push(location);
-            } else {
-                others.push(location);
-            }
+            });
         }
-        local.extend(others);
-        local
+        locations
     }
 
     /// Workspace-wide rename edits for the occurrence at `(uri, offset)`.
@@ -641,28 +898,20 @@ impl<'a> SemanticIndex<'a> {
         let Some(occurrence_index) = self.occurrence_index_at(uri, offset) else {
             return Vec::new();
         };
-        let root = self.symbol_roots.get(occurrence_index).copied().unwrap_or(occurrence_index);
-        let mut local = Vec::new();
-        let mut others = Vec::new();
-        for (index, occurrence) in self.occurrences.iter().enumerate() {
-            if self.symbol_roots.get(index).copied() != Some(root) {
+        let mut edits = Vec::new();
+        for index in self.symbol_slots(occurrence_index) {
+            let Some(occurrence) = self.occurrence(index) else {
                 continue;
-            }
-            let pair = (
+            };
+            edits.push((
                 occurrence.uri.clone(),
                 TextEdit {
                     range: occurrence.range,
                     new_text: new_name.to_string(),
                 },
-            );
-            if occurrence.uri == uri {
-                local.push(pair);
-            } else {
-                others.push(pair);
-            }
+            ));
         }
-        local.extend(others);
-        local
+        edits
     }
 
     /// Symbol identity (canonical root occurrence index) for the occurrence at
@@ -672,26 +921,60 @@ impl<'a> SemanticIndex<'a> {
         self.symbol_roots.get(index).copied()
     }
 
-    /// Stable SCIP-style symbol identifier for a symbol root.
-    pub fn symbol_id_for_root(&self, root: usize) -> String {
-        let occurrence = &self.occurrences[root];
-        let root_ids: Vec<usize> = self
-            .symbol_roots
+    /// Content-derived ordering key for a symbol root: the smallest
+    /// document/range of any occurrence bound to it. Symbol groups are
+    /// content-determined, so this key never depends on which member the
+    /// union-find happens to root or on internal slot allocation.
+    fn root_key(&self, root: usize) -> Option<(String, Position, Position)> {
+        let name = &self.occurrence(root)?.name;
+        let mut key: Option<(String, Position, Position)> = None;
+        for &slot in self.by_name.get(name)? {
+            if self.symbol_roots.get(slot).copied() != Some(root) {
+                continue;
+            }
+            let Some(occurrence) = self.occurrence(slot) else {
+                continue;
+            };
+            let candidate = range_key(&occurrence.uri, &occurrence.range);
+            if key
+                .as_ref()
+                .map(|current| candidate < *current)
+                .unwrap_or(true)
+            {
+                key = Some(candidate);
+            }
+        }
+        key
+    }
+
+    /// Distinct symbol roots carrying `name`, ordered by [`Self::root_key`] so
+    /// symbol identity disambiguation does not depend on slot allocation.
+    fn same_name_roots(&self, name: &str) -> Vec<usize> {
+        let Some(slots) = self.by_name.get(name) else {
+            return Vec::new();
+        };
+        let mut roots: Vec<usize> = slots
             .iter()
-            .copied()
-            .collect::<std::collections::BTreeSet<_>>()
-            .into_iter()
-            .filter(|&candidate| {
-                let candidate_occurrence = &self.occurrences[candidate];
-                candidate_occurrence.name == occurrence.name
-            })
+            .filter_map(|&slot| self.symbol_roots.get(slot).copied())
             .collect();
+        roots.sort_unstable();
+        roots.dedup();
+        roots.sort_by_cached_key(|&root| self.root_key(root));
+        roots
+    }
+
+    /// Stable SCIP-style symbol identifier for a symbol root: the name-based
+    /// id for the first root of that name (document/range order), else the
+    /// name-based id suffixed with the root's 1-based rank.
+    pub fn symbol_id_for_root(&self, root: usize) -> String {
+        let Some(occurrence) = self.occurrence(root) else {
+            return String::new();
+        };
+        let roots = self.same_name_roots(&occurrence.name);
         let base = symbol_id(&occurrence.name);
-        if root_ids.first().copied() == Some(root) {
-            base
-        } else {
-            let position = root_ids.iter().position(|&id| id == root).unwrap_or(0) + 1;
-            format!("{base}#{}", root.max(1).min(usize::MAX) + position)
+        match roots.iter().position(|&candidate| candidate == root) {
+            Some(0) | None => base,
+            Some(position) => format!("{base}#{}", position + 1),
         }
     }
 
@@ -713,7 +996,9 @@ impl<'a> SemanticIndex<'a> {
         for (uri, document) in &self.documents {
             let mut occurrences = Vec::new();
             for &index in &document.indices {
-                let occurrence = &self.occurrences[index];
+                let Some(occurrence) = self.occurrence(index) else {
+                    continue;
+                };
                 let root = self.symbol_roots.get(index).copied().unwrap_or(index);
                 let id = self.symbol_id_for_root(root);
                 let summary = summaries.entry(id.clone()).or_insert_with(|| SymbolSummary {
@@ -812,7 +1097,9 @@ impl<'a> SemanticIndex<'a> {
             }));
             let mut contained = Vec::new();
             for &index in &document.indices {
-                let occurrence = &self.occurrences[index];
+                let Some(occurrence) = self.occurrence(index) else {
+                    continue;
+                };
                 let root = self.symbol_roots.get(index).copied().unwrap_or(index);
                 let range_id = lsif_alloc(&mut next_id);
                 vertices.push(json!({
@@ -838,8 +1125,14 @@ impl<'a> SemanticIndex<'a> {
             );
         }
 
+        // Emit symbol blocks in content order (root_key) so LSIF output does
+        // not depend on internal occurrence slot allocation.
+        let mut symbol_roots: Vec<usize> = range_ids_by_root.keys().copied().collect();
+        symbol_roots.sort_by_cached_key(|&root| self.root_key(root));
+
         let mut symbol_count = 0usize;
-        for (root, range_ids) in &range_ids_by_root {
+        for root in symbol_roots {
+            let range_ids = &range_ids_by_root[&root];
             let result_set_id = lsif_alloc(&mut next_id);
             vertices.push(json!({"id": result_set_id, "type": "resultSet"}));
             for range_id in range_ids {
@@ -855,7 +1148,7 @@ impl<'a> SemanticIndex<'a> {
                 json!(definition_result_id),
             );
             let definition_ranges = definition_ids_by_root
-                .get(root)
+                .get(&root)
                 .cloned()
                 .unwrap_or_default();
             lsif_push_edge(
@@ -875,7 +1168,7 @@ impl<'a> SemanticIndex<'a> {
                 json!(reference_result_id),
             );
             let reference_ranges = reference_ids_by_root
-                .get(root)
+                .get(&root)
                 .cloned()
                 .unwrap_or_default();
             lsif_push_edge(
