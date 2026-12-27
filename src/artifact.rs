@@ -147,8 +147,13 @@ pub struct LoadedGrammar {
     pub source_hash: String,
     pub artifact: parsanol::PargArtifact,
     pub entries: Vec<String>,
-    pub raw: Value,
     fast_cache: crate::fastparse::ParseCache,
+}
+
+#[derive(Deserialize)]
+struct GrammarHeader {
+    checksum: String,
+    source_hash: String,
 }
 
 impl LoadedGrammar {
@@ -158,27 +163,16 @@ impl LoadedGrammar {
     }
 
     pub fn from_text(text: &str, path: std::path::PathBuf) -> Result<Self> {
-        let raw: Value = serde_json::from_str(text)?;
+        let header: GrammarHeader = serde_json::from_str(text)?;
         let artifact = parsanol::PargArtifact::from_json(text)
             .map_err(|error| SemalumeError::ParseFailed { detail: error.to_string() })?;
-        let checksum = raw
-            .get("checksum")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SemalumeError::MissingField { field: "checksum".to_string() })?
-            .to_string();
-        let source_hash = raw
-            .get("source_hash")
-            .and_then(Value::as_str)
-            .ok_or_else(|| SemalumeError::MissingField { field: "source_hash".to_string() })?
-            .to_string();
         let entries = artifact.entry_names().into_iter().map(str::to_string).collect();
         Ok(Self {
             path,
-            checksum,
-            source_hash: format!("sha256:{source_hash}"),
+            checksum: header.checksum,
+            source_hash: format!("sha256:{}", header.source_hash),
             artifact,
             entries,
-            raw,
             fast_cache: crate::fastparse::ParseCache::new(),
         })
     }
