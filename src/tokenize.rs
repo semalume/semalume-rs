@@ -502,14 +502,33 @@ impl Lexicon {
         let ordered = resolve_and_order(work, input, &mut diagnostics);
         let index = crate::position::LineIndex::new(input);
         let mut tokens = Vec::with_capacity(ordered.len());
+        // Tokens are emitted in source order. Advancing a single cursor avoids
+        // rescanning the line for every token (quadratic on one-line inputs).
+        let mut cursor = 0usize;
+        let mut line = 0usize;
+        let mut character = 0usize;
         for raw in ordered {
-            let position =
-                index.position_of(input, raw.offset, crate::position::PositionEncoding::Utf32);
+            if raw.offset < cursor {
+                let position =
+                    index.position_of(input, raw.offset, crate::position::PositionEncoding::Utf32);
+                line = position.line as usize;
+                character = position.character as usize;
+            } else {
+                for (_, value) in input[cursor..raw.offset].char_indices() {
+                    if value == '\n' {
+                        line += 1;
+                        character = 0;
+                    } else {
+                        character += 1;
+                    }
+                }
+                cursor = raw.offset;
+            }
             tokens.push(Token {
                 offset: raw.offset,
                 length: raw.length,
-                line: position.line as usize + 1,
-                column: position.character as usize + 1,
+                line: line + 1,
+                column: character + 1,
                 role: raw.role,
                 modifiers: raw.modifiers,
                 language: raw.language,
