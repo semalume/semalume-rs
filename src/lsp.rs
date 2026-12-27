@@ -519,6 +519,36 @@ impl LspState {
         Self::is_declaration(modifiers) || role.starts_with("entity.name")
     }
 
+    fn call_hierarchy_item_json(&self, symbol: &crate::semantic_index::CallHierarchySymbol) -> Value {
+        json!({
+            "name": symbol.name,
+            "kind": Self::lsp_symbol_kind(&symbol.kind),
+            "uri": symbol.uri,
+            "range": lsp_range_json(&symbol.range),
+            "selectionRange": lsp_range_json(&symbol.selection_range),
+            "data": {"uri": symbol.uri, "offset": symbol.offset},
+        })
+    }
+
+    fn call_hierarchy_target(&self, params: &Value) -> Option<(String, usize)> {
+        let item = params.get("item")?;
+        let uri = item
+            .get("uri")
+            .or_else(|| item.pointer("/data/uri"))
+            .and_then(Value::as_str)?
+            .to_string();
+        let offset = item
+            .pointer("/data/offset")
+            .and_then(Value::as_u64)
+            .map(|value| value as usize)
+            .or_else(|| {
+                let text = self.doc_text(&uri)?;
+                let position = item.pointer("/selectionRange/start")?;
+                Some(self.offset_of(&text, position))
+            })?;
+        Some((uri, offset))
+    }
+
     fn handle(&mut self, message: &Value) -> Vec<Value> {
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let id = message.get("id").cloned();
@@ -675,7 +705,7 @@ impl LspState {
                     "documentFormattingProvider": true,
                     "documentRangeFormattingProvider": true,
                     "documentOnTypeFormattingProvider": {"firstTriggerCharacter": "\n", "moreTriggerCharacter": ["}", "]", ")", ";"]},
-                    "callHierarchyProvider": false,
+                    "callHierarchyProvider": true,
                     "workspace": {
                         "workspaceFolders": {"supported": true, "changeNotifications": false},
                         "textDocumentContent": {"schemes": ["file", "semalume"]},
@@ -1145,6 +1175,62 @@ impl LspState {
                     }
                     respond(&mut out, json!({"changes": Value::Object(changes)}));
                 }
+            }
+            "textDocument/prepareCallHierarchy" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let text = self.doc_text(uri).unwrap_or_default();
+                let offset = self.offset_of(&text, params.get("position").unwrap_or(&Value::Null));
+                match self
+                    .semantic_index()
+                    .and_then(|index| index.prepare_call_hierarchy(uri, offset))
+                {
+                    Some(symbol) => {
+                        let item = self.call_hierarchy_item_json(&symbol);
+                        respond(&mut out, Value::Array(vec![item]));
+                    }
+                    None => respond(&mut out, Value::Null),
+                }
+            }
+            "callHierarchy/incomingCalls" => {
+                let edges = match self.call_hierarchy_target(&params) {
+                    Some((uri, offset)) => self
+                        .semantic_index()
+                        .map(|index| index.call_hierarchy_incoming(&uri, offset))
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let values: Vec<Value> = edges
+                    .into_iter()
+                    .map(|edge| {
+                        json!({
+                            "from": self.call_hierarchy_item_json(&edge.symbol),
+                            "fromRanges": [lsp_range_json(&edge.from_range)],
+                        })
+                    })
+                    .collect();
+                respond(&mut out, Value::Array(values));
+            }
+            "callHierarchy/outgoingCalls" => {
+                let edges = match self.call_hierarchy_target(&params) {
+                    Some((uri, offset)) => self
+                        .semantic_index()
+                        .map(|index| index.call_hierarchy_outgoing(&uri, offset))
+                        .unwrap_or_default(),
+                    None => Vec::new(),
+                };
+                let values: Vec<Value> = edges
+                    .into_iter()
+                    .map(|edge| {
+                        json!({
+                            "to": self.call_hierarchy_item_json(&edge.symbol),
+                            "fromRanges": [lsp_range_json(&edge.from_range)],
+                        })
+                    })
+                    .collect();
+                respond(&mut out, Value::Array(values));
             }
             "textDocument/documentHighlight" => {
                 let uri = params

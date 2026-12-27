@@ -155,6 +155,24 @@ pub struct TextEdit {
     pub new_text: String,
 }
 
+/// LSP-style call-hierarchy item derived from one semantic symbol.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CallHierarchySymbol {
+    pub name: String,
+    pub kind: String,
+    pub uri: String,
+    pub range: Range,
+    pub selection_range: Range,
+    pub offset: usize,
+}
+
+/// One call-hierarchy edge: the related symbol and the call-site range.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CallHierarchyEdge {
+    pub symbol: CallHierarchySymbol,
+    pub from_range: Range,
+}
+
 /// Counters describing the index state and how much work has been done to
 /// build it ([`SemanticIndex::stats`]). `documents`, `occurrences`, and
 /// `vacant_slots` describe the current state; the remaining counters are
@@ -919,6 +937,113 @@ impl<'a> SemanticIndex<'a> {
     pub fn symbol_root_at(&self, uri: &str, offset: usize) -> Option<usize> {
         let index = self.occurrence_index_at(uri, offset)?;
         self.symbol_roots.get(index).copied()
+    }
+
+    /// Call-hierarchy item for the symbol at `(uri, offset)` (the nearest
+    /// enclosing definition for references), or `None` when no symbol is hit.
+    pub fn prepare_call_hierarchy(&self, uri: &str, offset: usize) -> Option<CallHierarchySymbol> {
+        let index = self.occurrence_index_at(uri, offset)?;
+        let target = self.resolved_target(index).unwrap_or(index);
+        let occurrence = self.occurrence(target)?;
+        Some(CallHierarchySymbol {
+            name: occurrence.name.clone(),
+            kind: occurrence.kind.clone(),
+            uri: occurrence.uri.clone(),
+            range: occurrence.range,
+            selection_range: occurrence.range,
+            offset: occurrence.start,
+        })
+    }
+
+    /// Incoming call sites: other occurrences bound to the same symbol.
+    pub fn call_hierarchy_incoming(&self, uri: &str, offset: usize) -> Vec<CallHierarchyEdge> {
+        let Some(index) = self.occurrence_index_at(uri, offset) else {
+            return Vec::new();
+        };
+        let target = self.resolved_target(index).unwrap_or(index);
+        let Some(current) = self.occurrence(target) else {
+            return Vec::new();
+        };
+        let mut edges = Vec::new();
+        for slot in self.symbol_slots(index) {
+            if slot == target {
+                continue;
+            }
+            let Some(candidate) = self.occurrence(slot) else {
+                continue;
+            };
+            if candidate.uri == current.uri
+                && candidate.range.start == current.range.start
+                && candidate.range.end == current.range.end
+            {
+                continue;
+            }
+            edges.push(CallHierarchyEdge {
+                symbol: CallHierarchySymbol {
+                    name: candidate.name.clone(),
+                    kind: candidate.kind.clone(),
+                    uri: candidate.uri.clone(),
+                    range: candidate.range,
+                    selection_range: candidate.range,
+                    offset: candidate.start,
+                },
+                from_range: candidate.range,
+            });
+        }
+        edges
+    }
+
+    /// Outgoing calls: distinct symbols referenced from the item's document,
+    /// paired with the reference range that invokes them.
+    pub fn call_hierarchy_outgoing(&self, uri: &str, offset: usize) -> Vec<CallHierarchyEdge> {
+        let Some(index) = self.occurrence_index_at(uri, offset) else {
+            return Vec::new();
+        };
+        let root = self.symbol_roots.get(index).copied();
+        let Some(document) = self.documents.get(uri) else {
+            return Vec::new();
+        };
+        let mut seen = BTreeSet::new();
+        let mut edges = Vec::new();
+        for &slot in &document.indices {
+            let Some(candidate) = self.occurrence(slot) else {
+                continue;
+            };
+            if candidate.is_definition {
+                continue;
+            }
+            let Some(target) = self.resolved_target(slot) else {
+                continue;
+            };
+            if self.symbol_roots.get(target).copied() == root {
+                continue;
+            }
+            let Some(definition) = self.occurrence(target) else {
+                continue;
+            };
+            let key = (
+                definition.uri.clone(),
+                definition.range.start.line,
+                definition.range.start.character,
+                definition.range.end.line,
+                definition.range.end.character,
+            );
+            if !seen.insert(key) {
+                continue;
+            }
+            edges.push(CallHierarchyEdge {
+                symbol: CallHierarchySymbol {
+                    name: definition.name.clone(),
+                    kind: definition.kind.clone(),
+                    uri: definition.uri.clone(),
+                    range: definition.range,
+                    selection_range: definition.range,
+                    offset: definition.start,
+                },
+                from_range: candidate.range,
+            });
+        }
+        edges
     }
 
     /// Content-derived ordering key for a symbol root: the smallest
