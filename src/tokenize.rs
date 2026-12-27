@@ -341,6 +341,16 @@ impl Lexicon {
         self.tokenize_composed(language_id, entry, input, 0)
     }
 
+    /// Eagerly prepares compiled fast-parse plans for every loaded language
+    /// entry and returns the number of prepared plans. Call after loading
+    /// languages to move grammar decode/analysis off the first-tokenize path.
+    pub fn precompile(&self) -> usize {
+        self.languages
+            .values()
+            .map(|language| language.grammar.precompile())
+            .sum()
+    }
+
     /// Tokenizes independent documents in parallel while preserving request
     /// order. Each worker shares the loaded grammar and the thread-safe fast
     /// parse cache; a single request falls back to the sequential path.
@@ -492,14 +502,33 @@ impl Lexicon {
         let ordered = resolve_and_order(work, input, &mut diagnostics);
         let index = crate::position::LineIndex::new(input);
         let mut tokens = Vec::with_capacity(ordered.len());
+        // Tokens are emitted in source order. Advancing a single cursor avoids
+        // rescanning the line for every token (quadratic on one-line inputs).
+        let mut cursor = 0usize;
+        let mut line = 0usize;
+        let mut character = 0usize;
         for raw in ordered {
-            let position =
-                index.position_of(input, raw.offset, crate::position::PositionEncoding::Utf32);
+            if raw.offset < cursor {
+                let position =
+                    index.position_of(input, raw.offset, crate::position::PositionEncoding::Utf32);
+                line = position.line as usize;
+                character = position.character as usize;
+            } else {
+                for (_, value) in input[cursor..raw.offset].char_indices() {
+                    if value == '\n' {
+                        line += 1;
+                        character = 0;
+                    } else {
+                        character += 1;
+                    }
+                }
+                cursor = raw.offset;
+            }
             tokens.push(Token {
                 offset: raw.offset,
                 length: raw.length,
-                line: position.line as usize + 1,
-                column: position.character as usize + 1,
+                line: line + 1,
+                column: character + 1,
                 role: raw.role,
                 modifiers: raw.modifiers,
                 language: raw.language,

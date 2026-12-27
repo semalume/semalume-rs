@@ -129,3 +129,27 @@ jobs:
           ruby "$WORKSPACE/grammars/tools/check_perf_budget.rb" \
             --receipt "$RUNNER_TEMP/tokenize_bench.json" \
             --budgets "$WORKSPACE/grammars/benchmarks/perf-budgets.json"
+
+      - name: Performance gate (binding lookup and parallel batch)
+        working-directory: semalume-rs
+        env:
+          WORKSPACE: ${{ github.workspace }}
+        run: |
+          set -euo pipefail
+          cargo build --release --example binding_bench --example parallel_bench
+          ./target/release/examples/binding_bench \
+            "$WORKSPACE/build/artifacts/languages/ruby/ruby.smls.json" 20000 \
+            > "$RUNNER_TEMP/binding_bench.json"
+          ./target/release/examples/parallel_bench \
+            --grammar "$WORKSPACE/build/artifacts/languages/json/json.parg.json" \
+            --classification "$WORKSPACE/build/artifacts/languages/json/json.smls.json" \
+            --language json \
+            --input "$WORKSPACE/grammars/benchmarks/competitive/json-large.txt" \
+            --documents 8 --iterations 3 > "$RUNNER_TEMP/parallel_bench.json"
+          ruby -rjson -e '
+            binding = JSON.parse(File.read(ENV.fetch("RUNNER_TEMP") + "/binding_bench.json"))
+            parallel = JSON.parse(File.read(ENV.fetch("RUNNER_TEMP") + "/parallel_bench.json"))
+            abort "binding lookup speedup #{binding["speedup"]} below 2.0" unless binding["speedup"] >= 2.0
+            abort "parallel batch speedup #{parallel["speedup"]} below 1.25" unless parallel["speedup"] >= 1.25
+            puts "perf gate: binding lookup #{binding["speedup"]}x, parallel batch #{parallel["speedup"]}x"
+          '

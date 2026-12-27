@@ -186,6 +186,11 @@ impl LoadedGrammar {
     ) -> Option<std::result::Result<Vec<crate::fastparse::ShapeLeaf>, ()>> {
         crate::fastparse::parse_shape_leaves(&self.artifact, &self.fast_cache, entry, input)
     }
+
+    /// Eagerly prepares the compiled fast-parse plans for every grammar entry.
+    pub fn precompile(&self) -> usize {
+        self.fast_cache.prepare(&self.artifact, &self.entries)
+    }
 }
 
 impl ClassificationArtifact {

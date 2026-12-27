@@ -1,0 +1,40 @@
+{
+  "name": "semalume-vscode",
+  "displayName": "Semalume",
+  "description": "Semalume semantic highlighting, diagnostics, and call hierarchy",
+  "version": "0.1.0",
+  "publisher": "semalume",
+  "engines": { "vscode": "^1.90.0" },
+  "activationEvents": ["onStartupFinished"],
+  "main": "./extension.js",
+  "contributes": {
+    "configuration": {
+      "title": "Semalume",
+      "properties": {
+        "semalume.serverPath": {
+          "type": "string",
+          "default": "semalume-rs",
+          "description": "Path to the semalume-rs binary."
+        },
+        "semalume.grammarPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the language .parg.json artifact."
+        },
+        "semalume.classificationPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to the language .smls.json artifact."
+        },
+        "semalume.languageId": {
+          "type": "string",
+          "default": "semalume",
+          "description": "The VS Code language id handled by the server."
+        }
+      }
+    }
+  },
+  "dependencies": {
+    "vscode-languageclient": "^9.0.1"
+  }
+}
