@@ -24,3 +24,4 @@ sha2 = "0.10"
 [dev-dependencies]
 tree-sitter = "0.25"
 tree-sitter-json = "0.24"
+syntect = { version = "5", default-features = false, features = ["default-fancy"] }
