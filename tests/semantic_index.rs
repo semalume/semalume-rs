@@ -1257,3 +1257,42 @@ fn call_hierarchy_resolves_cross_document_edges() {
         "cross-document callee must resolve to foo: {outgoing:?}"
     );
 }
+
+#[test]
+fn semantic_index_snapshot_roundtrip_preserves_queries() {
+    let Some(lexicon) = lexicon("json") else {
+        return;
+    };
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///a.json".to_string(),
+        ("json".to_string(), JSON_A.to_string()),
+    );
+    docs.insert(
+        "file:///b.json".to_string(),
+        ("json".to_string(), JSON_B.to_string()),
+    );
+    let index = SemanticIndex::from_documents(&lexicon, &docs).expect("build index");
+    let snapshot = index.snapshot();
+    let restored = SemanticIndex::from_snapshot(&lexicon, &snapshot).expect("restore snapshot");
+    assert_eq!(restored.export_scip(), index.export_scip());
+    assert_eq!(restored.workspace_symbols("alpha"), index.workspace_symbols("alpha"));
+    assert_eq!(
+        restored.definition("file:///b.json", JSON_B.find("true").unwrap()),
+        index.definition("file:///b.json", JSON_B.find("true").unwrap())
+    );
+    assert_eq!(restored.stats().occurrences, index.stats().occurrences);
+
+    let path = std::env::temp_dir().join(format!(
+        "semalume-semantic-index-{}.json",
+        std::process::id()
+    ));
+    index.save_snapshot(&path).expect("save snapshot");
+    let loaded = SemanticIndex::load_snapshot(&lexicon, &path).expect("load snapshot");
+    assert_eq!(loaded.export_scip(), index.export_scip());
+    let _ = std::fs::remove_file(&path);
+
+    let mut malformed = snapshot.clone();
+    malformed["occurrences"] = json!([]);
+    assert!(SemanticIndex::from_snapshot(&lexicon, &malformed).is_err());
+}

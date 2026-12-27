@@ -16,6 +16,11 @@
           "default": "semalume-rs",
           "description": "Path to the semalume-rs binary."
         },
+        "semalume.workspaceManifestPath": {
+          "type": "string",
+          "default": "",
+          "description": "Path to a semalume.workspace manifest for multi-language workspaces. When set, grammarPath/classificationPath are ignored."
+        },
         "semalume.grammarPath": {
           "type": "string",
           "default": "",

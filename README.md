@@ -92,7 +92,8 @@ format    --grammar G --classification C --input FILE [--model FILE] [--range A:
 incremental --grammar G --classification C --input FILE --edits FILE
 index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE]
 lint      --grammar G --classification C --lint L [--entry E] --input FILE
-lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]
+lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE] [--index-cache FILE]
+        | --workspace FILE [--vocabulary V] [--model FILE]
 mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]
 smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]
 tailor    --language ID --deep-grammar FILE --smls FILE [--out-dir DIR] [--grammar-name NAME]
@@ -105,6 +106,14 @@ Commands that take `--grammar G --classification C` also accept
 `--cache <cache-dir> --language <id>` (with optional `--collection <file> [--lockfile <file>]`)
 to resolve and verify artifacts from a shared bundle/cache instead of explicit paths. Existing
 `--grammar`/`--classification` invocations are unchanged.
+
+`lsp --workspace FILE` serves multiple languages from one JSON manifest
+(`kind: semalume.workspace`): each entry names `id`, `grammar`,
+`classification`, optional `entry`, `lint`, `extensions`, and `filenames`.
+Requests are routed by document URI/language across per-language engines, with
+workspace symbol aggregation and optional per-language semantic-index cache
+snapshots via the manifest's `index_cache` path. `--index-cache FILE` enables
+the same persistence for the single-language mode.
 
 `--lint L` loads a compiled `semalume.semantic-lint` profile (`*.smll.json`) and wires its rule
 diagnostics into `lint`, LSP push/pull diagnostics, and SMP `smp/diagnostics`/`smp/open` responses.
