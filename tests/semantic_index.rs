@@ -1193,3 +1193,35 @@ fn incremental_stats_show_bounded_retokenization_and_stable_symbol_roots() {
     assert_eq!(after_readd.occurrences, baseline.occurrences);
     assert_eq!(index.symbol_root_at(URI_C, total_offset), Some(total_root));
 }
+
+#[test]
+fn call_hierarchy_resolves_scope_aware_callers_and_callees() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let text = "function bar() { return foo(1); }\nfunction foo() { return 2; }\n";
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///calls.js".to_string(),
+        ("javascript".to_string(), text.to_string()),
+    );
+    let mut index = SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).expect("rebuild index");
+    let call_offset = text.find("foo(1)").unwrap() + 1;
+    let foo_offset = text.rfind("foo()").unwrap();
+    let bar_offset = text.find("bar()").unwrap();
+    let incoming = index.call_hierarchy_incoming("file:///calls.js", foo_offset);
+    assert!(
+        incoming.iter().any(|edge| edge.symbol.name == "bar"),
+        "foo's caller must be bar: {incoming:?}"
+    );
+    let outgoing = index.call_hierarchy_outgoing("file:///calls.js", bar_offset);
+    assert!(
+        outgoing.iter().any(|edge| edge.symbol.name == "foo"),
+        "bar must call foo: {outgoing:?}"
+    );
+    let prepared = index
+        .prepare_call_hierarchy("file:///calls.js", call_offset)
+        .expect("prepare call hierarchy");
+    assert_eq!(prepared.name, "foo");
+}

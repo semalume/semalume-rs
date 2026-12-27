@@ -341,6 +341,45 @@ impl Lexicon {
         self.tokenize_composed(language_id, entry, input, 0)
     }
 
+    /// Tokenizes independent documents in parallel while preserving request
+    /// order. Each worker shares the loaded grammar and the thread-safe fast
+    /// parse cache; a single request falls back to the sequential path.
+    pub fn tokenize_batch<'a>(
+        &self,
+        requests: &[(&'a str, Option<&'a str>, &'a str)],
+    ) -> Vec<Result<TokenStream>> {
+        let workers = std::thread::available_parallelism()
+            .map(|value| value.get())
+            .unwrap_or(1);
+        if workers <= 1 || requests.len() < 2 {
+            return requests
+                .iter()
+                .map(|(language, entry, input)| self.tokenize(language, *entry, input))
+                .collect();
+        }
+        let chunk_size = requests.len().div_ceil(workers);
+        let mut results = Vec::with_capacity(requests.len());
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = requests
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    scope.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|(language, entry, input)| {
+                                self.tokenize(language, *entry, input)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            for handle in handles {
+                results.extend(handle.join().expect("tokenize worker panicked"));
+            }
+        });
+        results
+    }
+
     /// Explain how the token covering `offset` was produced: the grammar
     /// capture and capture path, the SMLS binding that assigned its role (or
     /// null when the language defaults applied), and the resulting token.
@@ -731,7 +770,7 @@ impl Lexicon {
                     diagnostics,
                 );
             }
-            let (role, modifiers) = bind_role(&language.classification, &leaf.path, &leaf.capture);
+            let (role, modifiers) = language.classification.bind_role(&leaf.path, &leaf.capture);
             let token = WorkToken {
                 offset: leaf.offset + base_offset,
                 length: leaf.length,
@@ -978,37 +1017,7 @@ fn explain_binding(
 }
 
 pub(crate) fn bind_role(artifact: &ClassificationArtifact, path: &str, capture: &str) -> (String, Vec<String>) {
-    let mut chosen: Option<(&crate::artifact::Binding, u8)> = None;
-    for binding in &artifact.bindings {
-        let score = if binding.kind == "path" && binding.selector == path {
-            2
-        } else if binding.kind == "rule" && binding.selector == capture {
-            1
-        } else {
-            0
-        };
-        if score == 0 {
-            continue;
-        }
-        match chosen {
-            Some((_, best)) if best >= score => {}
-            _ => chosen = Some((binding, score)),
-        }
-    }
-    match chosen {
-        Some((binding, _)) => {
-            let mut modifiers = binding.modifiers.clone();
-            modifiers.sort();
-            modifiers.dedup();
-            (binding.role.clone(), modifiers)
-        }
-        None => {
-            let mut modifiers = artifact.defaults.modifiers.clone();
-            modifiers.sort();
-            modifiers.dedup();
-            (artifact.defaults.role.clone(), modifiers)
-        }
-    }
+    artifact.bind_role(path, capture)
 }
 
 fn collect_leaves(value: &Value, path: &mut Vec<String>, out: &mut Vec<Leaf>) {
