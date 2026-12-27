@@ -341,6 +341,16 @@ impl Lexicon {
         self.tokenize_composed(language_id, entry, input, 0)
     }
 
+    /// Eagerly prepares compiled fast-parse plans for every loaded language
+    /// entry and returns the number of prepared plans. Call after loading
+    /// languages to move grammar decode/analysis off the first-tokenize path.
+    pub fn precompile(&self) -> usize {
+        self.languages
+            .values()
+            .map(|language| language.grammar.precompile())
+            .sum()
+    }
+
     /// Tokenizes independent documents in parallel while preserving request
     /// order. Each worker shares the loaded grammar and the thread-safe fast
     /// parse cache; a single request falls back to the sequential path.

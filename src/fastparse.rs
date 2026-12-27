@@ -43,6 +43,15 @@ impl ParseCache {
         Self::default()
     }
 
+    /// Eagerly decodes and analyzes the requested grammar entries, returning
+    /// the number of plans prepared. Repeated calls are cache hits.
+    pub fn prepare(&self, artifact: &PargArtifact, entries: &[String]) -> usize {
+        entries
+            .iter()
+            .filter(|entry| self.entry(artifact, entry).is_some())
+            .count()
+    }
+
     fn entry(&self, artifact: &PargArtifact, entry: &str) -> Option<Arc<FastGrammar>> {
         if let Some(hit) = self.entries.lock().ok()?.get(entry) {
             return Some(hit.clone());

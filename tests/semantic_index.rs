@@ -1225,3 +1225,35 @@ fn call_hierarchy_resolves_scope_aware_callers_and_callees() {
         .expect("prepare call hierarchy");
     assert_eq!(prepared.name, "foo");
 }
+
+#[test]
+fn call_hierarchy_resolves_cross_document_edges() {
+    let Some(lexicon) = lexicon("javascript") else {
+        return;
+    };
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///lib.js".to_string(),
+        ("javascript".to_string(), "function foo() { return 1; }\n".to_string()),
+    );
+    docs.insert(
+        "file:///app.js".to_string(),
+        ("javascript".to_string(), "function bar() { return foo(); }\n".to_string()),
+    );
+    let mut index = SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).expect("rebuild index");
+    let lib = docs["file:///lib.js"].1.clone();
+    let app = docs["file:///app.js"].1.clone();
+    let foo_offset = lib.find("foo").unwrap();
+    let bar_offset = app.find("bar").unwrap();
+    let incoming = index.call_hierarchy_incoming("file:///lib.js", foo_offset);
+    assert!(
+        incoming.iter().any(|edge| edge.symbol.name == "bar" && edge.symbol.uri == "file:///app.js"),
+        "cross-document caller must resolve to bar: {incoming:?}"
+    );
+    let outgoing = index.call_hierarchy_outgoing("file:///app.js", bar_offset);
+    assert!(
+        outgoing.iter().any(|edge| edge.symbol.name == "foo" && edge.symbol.uri == "file:///lib.js"),
+        "cross-document callee must resolve to foo: {outgoing:?}"
+    );
+}
