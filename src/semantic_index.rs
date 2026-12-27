@@ -72,17 +72,23 @@ impl SemanticOverlay {
     }
 }
 
-fn compute_token_scopes(tokens: &[Token], text: &str, pairs: &[ScopePair]) -> Vec<Vec<usize>> {
+fn compute_token_scopes(
+    tokens: &[Token],
+    text: &str,
+    pairs: &[ScopePair],
+) -> (Vec<Vec<usize>>, BTreeMap<usize, usize>) {
     let mut scopes = Vec::with_capacity(tokens.len());
     let mut stack: Vec<(usize, usize)> = Vec::new();
+    let mut closes = BTreeMap::new();
     for token in tokens {
         let slice = text
             .get(token.offset..token.offset + token.length)
             .unwrap_or("");
-        if let Some((_, pair_index)) = stack.last().copied() {
+        if let Some((open, pair_index)) = stack.last().copied() {
             if let Some(text_close) = pairs.get(pair_index).map(|pair| pair.close.as_str()) {
                 if text_close == slice {
                     stack.pop();
+                    closes.insert(open, token.offset + token.length);
                 }
             }
         }
@@ -94,7 +100,10 @@ fn compute_token_scopes(tokens: &[Token], text: &str, pairs: &[ScopePair]) -> Ve
             }
         }
     }
-    scopes
+    for (open, _) in stack {
+        closes.entry(open).or_insert(text.len());
+    }
+    (scopes, closes)
 }
 
 fn uf_find(parent: &mut [usize], value: usize) -> usize {
@@ -224,6 +233,9 @@ struct Occurrence {
     /// Open-delimiter offsets of the lexically enclosing scopes (outermost
     /// first), within the occurrence's document.
     scope: Vec<usize>,
+    /// Matching `(open, close_end)` byte spans for the scope stack, in the
+    /// same order as `scope`.
+    scope_ranges: Vec<(usize, usize)>,
 }
 
 struct IndexedDocument {
@@ -396,7 +408,7 @@ impl<'a> SemanticIndex<'a> {
             Some(overlay) if !overlay.scopes.is_empty() => &overlay.scopes,
             _ => &default_scopes,
         };
-        let token_scopes = compute_token_scopes(&stream.tokens, text, scope_pairs);
+        let (token_scopes, scope_closes) = compute_token_scopes(&stream.tokens, text, scope_pairs);
 
         // `keyword.declaration` (and declaration keywords emitted as plain
         // `keyword`) declare the following identifier token.
@@ -480,6 +492,10 @@ impl<'a> SemanticIndex<'a> {
                 start,
                 end,
                 scope: token_scopes[index].clone(),
+                scope_ranges: token_scopes[index]
+                    .iter()
+                    .map(|open| (*open, scope_closes.get(open).copied().unwrap_or(text.len())))
+                    .collect(),
             });
         }
 
@@ -939,6 +955,39 @@ impl<'a> SemanticIndex<'a> {
         self.symbol_roots.get(index).copied()
     }
 
+    /// Nearest lexically enclosing definition occurrence for an occurrence,
+    /// using the scope stack and matched delimiter ranges.
+    fn enclosing_definition_index(&self, index: usize) -> Option<usize> {
+        let occurrence = self.occurrence(index)?;
+        let document = self.documents.get(&occurrence.uri)?;
+        for depth in (1..=occurrence.scope.len()).rev() {
+            let enclosing_scope = &occurrence.scope[..depth - 1];
+            let Some(&(scope_open, _)) = occurrence.scope_ranges.get(depth - 1) else {
+                continue;
+            };
+            let mut best: Option<(usize, usize)> = None;
+            for &slot in &document.indices {
+                let Some(candidate) = self.occurrence(slot) else {
+                    continue;
+                };
+                if !candidate.is_definition
+                    || candidate.scope != enclosing_scope
+                    || candidate.end > scope_open
+                    || candidate.start >= occurrence.start
+                {
+                    continue;
+                }
+                if best.map(|(best_start, _)| candidate.start > best_start).unwrap_or(true) {
+                    best = Some((candidate.start, slot));
+                }
+            }
+            if let Some((_, slot)) = best {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
     /// Call-hierarchy item for the symbol at `(uri, offset)` (the nearest
     /// enclosing definition for references), or `None` when no symbol is hit.
     pub fn prepare_call_hierarchy(&self, uri: &str, offset: usize) -> Option<CallHierarchySymbol> {
@@ -955,7 +1004,8 @@ impl<'a> SemanticIndex<'a> {
         })
     }
 
-    /// Incoming call sites: other occurrences bound to the same symbol.
+    /// Incoming call sites: other occurrences bound to the same symbol,
+    /// labelled with the nearest enclosing definition when one exists.
     pub fn call_hierarchy_incoming(&self, uri: &str, offset: usize) -> Vec<CallHierarchyEdge> {
         let Some(index) = self.occurrence_index_at(uri, offset) else {
             return Vec::new();
@@ -978,14 +1028,33 @@ impl<'a> SemanticIndex<'a> {
             {
                 continue;
             }
+            let caller_index = self.enclosing_definition_index(slot);
+            let (name, kind, caller_uri, range, caller_offset) = match caller_index
+                .and_then(|caller| self.occurrence(caller))
+            {
+                Some(caller) => (
+                    caller.name.clone(),
+                    caller.kind.clone(),
+                    caller.uri.clone(),
+                    caller.range,
+                    caller.start,
+                ),
+                None => (
+                    candidate.name.clone(),
+                    candidate.kind.clone(),
+                    candidate.uri.clone(),
+                    candidate.range,
+                    candidate.start,
+                ),
+            };
             edges.push(CallHierarchyEdge {
                 symbol: CallHierarchySymbol {
-                    name: candidate.name.clone(),
-                    kind: candidate.kind.clone(),
-                    uri: candidate.uri.clone(),
-                    range: candidate.range,
-                    selection_range: candidate.range,
-                    offset: candidate.start,
+                    name,
+                    kind,
+                    uri: caller_uri,
+                    range,
+                    selection_range: range,
+                    offset: caller_offset,
                 },
                 from_range: candidate.range,
             });
@@ -993,23 +1062,53 @@ impl<'a> SemanticIndex<'a> {
         edges
     }
 
-    /// Outgoing calls: distinct symbols referenced from the item's document,
-    /// paired with the reference range that invokes them.
+    /// Outgoing calls: symbols referenced inside the definition's lexical
+    /// body scope, paired with the reference range that invokes them.
     pub fn call_hierarchy_outgoing(&self, uri: &str, offset: usize) -> Vec<CallHierarchyEdge> {
         let Some(index) = self.occurrence_index_at(uri, offset) else {
             return Vec::new();
         };
         let root = self.symbol_roots.get(index).copied();
+        let Some(definition) = self.occurrence(index) else {
+            return Vec::new();
+        };
         let Some(document) = self.documents.get(uri) else {
             return Vec::new();
         };
+        let mut body: Option<(usize, usize)> = None;
+        if !definition.scope.is_empty() || definition.is_definition {
+            for &slot in &document.indices {
+                let Some(candidate) = self.occurrence(slot) else {
+                    continue;
+                };
+                if candidate.scope.len() <= definition.scope.len()
+                    || !candidate.scope.starts_with(&definition.scope)
+                    || candidate.start <= definition.end
+                {
+                    continue;
+                }
+                let Some(&(open, close)) = candidate.scope_ranges.get(definition.scope.len()) else {
+                    continue;
+                };
+                if open < definition.end || candidate.start < open || candidate.start >= close {
+                    continue;
+                }
+                if body.map(|(best_open, _)| open < best_open).unwrap_or(true) {
+                    body = Some((open, close));
+                }
+            }
+        }
+        let (body_start, body_end) = body.unwrap_or((definition.start, definition.end));
         let mut seen = BTreeSet::new();
         let mut edges = Vec::new();
         for &slot in &document.indices {
             let Some(candidate) = self.occurrence(slot) else {
                 continue;
             };
-            if candidate.is_definition {
+            if candidate.is_definition
+                || candidate.start < body_start
+                || candidate.start >= body_end
+            {
                 continue;
             }
             let Some(target) = self.resolved_target(slot) else {
@@ -1018,27 +1117,27 @@ impl<'a> SemanticIndex<'a> {
             if self.symbol_roots.get(target).copied() == root {
                 continue;
             }
-            let Some(definition) = self.occurrence(target) else {
+            let Some(callee) = self.occurrence(target) else {
                 continue;
             };
             let key = (
-                definition.uri.clone(),
-                definition.range.start.line,
-                definition.range.start.character,
-                definition.range.end.line,
-                definition.range.end.character,
+                callee.uri.clone(),
+                callee.range.start.line,
+                callee.range.start.character,
+                callee.range.end.line,
+                callee.range.end.character,
             );
             if !seen.insert(key) {
                 continue;
             }
             edges.push(CallHierarchyEdge {
                 symbol: CallHierarchySymbol {
-                    name: definition.name.clone(),
-                    kind: definition.kind.clone(),
-                    uri: definition.uri.clone(),
-                    range: definition.range,
-                    selection_range: definition.range,
-                    offset: definition.start,
+                    name: callee.name.clone(),
+                    kind: callee.kind.clone(),
+                    uri: callee.uri.clone(),
+                    range: callee.range,
+                    selection_range: callee.range,
+                    offset: callee.start,
                 },
                 from_range: candidate.range,
             });

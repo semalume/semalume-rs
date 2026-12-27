@@ -82,3 +82,38 @@ fn token_streams_match_the_shared_conformance_fixture() {
         );
     }
 }
+
+#[test]
+fn parallel_batch_matches_sequential_tokenization() {
+    let root = workspace();
+    let dir = root.join("build/artifacts/languages/json");
+    let grammar = dir.join("json.parg.json");
+    let classification = dir.join("json.smls.json");
+    if !grammar.is_file() || !classification.is_file() {
+        eprintln!("skipping batch parity: json artifacts are not present");
+        return;
+    }
+    let mut lexicon = Lexicon::new();
+    lexicon
+        .load_language("json", &grammar, &classification)
+        .expect("load json");
+    let inputs = [
+        "{\"a\": 1}",
+        "{\"items\": [1, 2, 3, true, false], \"name\": \"semalume\"}",
+        "{\"nested\": {\"a\": [{\"b\": 1}, {\"c\": 2}]}}",
+        "{\"unicode\": \"é😀\", \"empty\": [], \"null\": null}",
+    ];
+    let requests: Vec<(&str, Option<&str>, &str)> = inputs
+        .iter()
+        .map(|input| ("json", None, *input))
+        .collect();
+    let sequential: Vec<_> = requests
+        .iter()
+        .map(|(language, entry, input)| lexicon.tokenize(language, *entry, input).unwrap())
+        .collect();
+    let parallel = lexicon.tokenize_batch(&requests);
+    assert_eq!(parallel.len(), sequential.len());
+    for (index, result) in parallel.into_iter().enumerate() {
+        assert_eq!(result.unwrap().to_value(), sequential[index].to_value(), "batch request {index}");
+    }
+}

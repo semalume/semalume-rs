@@ -2,6 +2,8 @@
 //! (`.smls.json`), paired PARG grammar packages (`.parg.json`), and
 //! theme artifacts (`.smlt`).
 
+use std::collections::HashMap;
+
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -105,7 +107,13 @@ pub enum Delegate {
     },
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ResolvedBinding {
+    role: String,
+    modifiers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct ClassificationArtifact {
     pub kind: String,
     pub schema_version: String,
@@ -121,6 +129,16 @@ pub struct ClassificationArtifact {
     #[serde(default)]
     pub delegate: Option<Delegate>,
     pub checksum: String,
+    #[serde(skip)]
+    binding_path: HashMap<String, ResolvedBinding>,
+    #[serde(skip)]
+    binding_rule: HashMap<String, ResolvedBinding>,
+    #[serde(skip)]
+    default_binding: Option<ResolvedBinding>,
+    #[serde(skip)]
+    embedded_path: HashMap<String, usize>,
+    #[serde(skip)]
+    embedded_rule: HashMap<String, usize>,
 }
 
 pub struct LoadedGrammar {
@@ -185,8 +203,78 @@ impl ClassificationArtifact {
     pub fn from_json(text: &str) -> Result<Self> {
         let value: Value = serde_json::from_str(text)?;
         verify_envelope(&value, "semalume.semantics")?;
-        let artifact: ClassificationArtifact = serde_json::from_value(value)?;
+        let mut artifact: ClassificationArtifact = serde_json::from_value(value)?;
+        artifact.build_lookup();
         Ok(artifact)
+    }
+
+    fn resolved_binding(binding: &Binding) -> ResolvedBinding {
+        let mut modifiers = binding.modifiers.clone();
+        modifiers.sort();
+        modifiers.dedup();
+        ResolvedBinding {
+            role: binding.role.clone(),
+            modifiers,
+        }
+    }
+
+    fn build_lookup(&mut self) {
+        self.binding_path.clear();
+        self.binding_rule.clear();
+        for binding in &self.bindings {
+            let resolved = Self::resolved_binding(binding);
+            match binding.kind.as_str() {
+                "path" => {
+                    self.binding_path
+                        .entry(binding.selector.clone())
+                        .or_insert_with(|| resolved.clone());
+                }
+                "rule" => {
+                    self.binding_rule
+                        .entry(binding.selector.clone())
+                        .or_insert_with(|| resolved.clone());
+                }
+                _ => {}
+            }
+        }
+        let mut default_modifiers = self.defaults.modifiers.clone();
+        default_modifiers.sort();
+        default_modifiers.dedup();
+        self.default_binding = Some(ResolvedBinding {
+            role: self.defaults.role.clone(),
+            modifiers: default_modifiers,
+        });
+        self.embedded_path.clear();
+        self.embedded_rule.clear();
+        for (index, embed) in self.embedded.iter().enumerate() {
+            let kind = embed
+                .selector_kind
+                .as_deref()
+                .unwrap_or(if embed.selector.contains('.') { "path" } else { "rule" });
+            match kind {
+                "path" => {
+                    self.embedded_path.entry(embed.selector.clone()).or_insert(index);
+                }
+                _ => {
+                    self.embedded_rule.entry(embed.selector.clone()).or_insert(index);
+                }
+            }
+        }
+    }
+
+    /// Resolve a token's role and modifiers through the precompiled binding
+    /// indexes. Path bindings take priority over rule bindings; the first
+    /// matching binding wins, matching the historical linear scan.
+    pub fn bind_role(&self, path: &str, capture: &str) -> (String, Vec<String>) {
+        let chosen = self
+            .binding_path
+            .get(path)
+            .or_else(|| self.binding_rule.get(capture))
+            .or(self.default_binding.as_ref());
+        match chosen {
+            Some(binding) => (binding.role.clone(), binding.modifiers.clone()),
+            None => (self.defaults.role.clone(), Vec::new()),
+        }
     }
 
     pub fn grammar_entry_for(&self, entry: Option<&str>) -> Result<String> {
@@ -197,16 +285,10 @@ impl ClassificationArtifact {
     }
 
     pub fn embedded_language_for(&self, path: &str, capture: &str) -> Option<&Embed> {
-        self.embedded.iter().find(|embed| {
-            let kind = embed
-                .selector_kind
-                .as_deref()
-                .unwrap_or(if embed.selector.contains('.') { "path" } else { "rule" });
-            match kind {
-                "path" => embed.selector == path,
-                _ => embed.selector == capture,
-            }
-        })
+        self.embedded_path
+            .get(path)
+            .or_else(|| self.embedded_rule.get(capture))
+            .and_then(|index| self.embedded.get(*index))
     }
 
     /// Dependency language ids this artifact needs for tokenization: embedded
