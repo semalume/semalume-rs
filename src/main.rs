@@ -39,7 +39,8 @@ fn usage() -> ! {
                      | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L]\n\
                      [--format text|json|sarif]  (json: semalume.validation-report; sarif: SARIF 2.1.0)\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
-           lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE]\n\
+           lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE] [--index-cache FILE]\n\
+                     | --workspace FILE [--vocabulary V] [--model FILE]\n\
            mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
            smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
            tailor    --language ID --deep-grammar FILE --smls FILE [--out-dir DIR] [--grammar-name NAME]\n\
@@ -60,9 +61,9 @@ struct Args {
 const KNOWN_OPTIONS: &[&str] = &[
     "bindings", "build-dir", "bundle", "cache", "changes", "classification", "collection",
     "deep-grammar", "dir", "edits", "encoding", "entry", "file", "format", "grammar",
-    "grammar-name", "input", "language", "language-dir", "lint", "lockfile", "mode", "model",
-    "offset", "on-type", "out-dir", "output", "profile", "range", "smls", "theme",
-    "vocabulary",
+    "grammar-name", "index-cache", "input", "language", "language-dir", "lint", "lockfile",
+    "mode", "model", "offset", "on-type", "out-dir", "output", "profile", "range", "smls",
+    "theme", "vocabulary", "workspace",
 ];
 
 impl Args {
@@ -1020,15 +1021,36 @@ fn cmd_index(args: &Args) -> Result<(), String> {
 }
 
 fn cmd_lsp(args: &Args) -> Result<(), String> {
-    let lexicon = load_language(args)?;
-    let language = language_id(args);
-    let model = load_format_model(args, &language).ok();
     let vocabulary = match args.get("vocabulary") {
         Some(_) => Some(load_vocabulary(args)?),
         None => None,
     };
-    semalume::lsp::serve(lexicon, &language, args.get("entry"), model, vocabulary)
-        .map_err(|error| error.to_string())
+    if let Some(workspace) = args.get("workspace") {
+        let manifest = semalume::WorkspaceManifest::load(&PathBuf::from(workspace))
+            .map_err(|error| error.to_string())?;
+        let model = match args.get("model") {
+            Some(path) => Some(
+                semalume::format::FormattingModel::load(&PathBuf::from(path))
+                    .map_err(|error| error.to_string())?,
+            ),
+            None => None,
+        };
+        return semalume::lsp::serve_workspace(manifest, model, vocabulary)
+            .map_err(|error| error.to_string());
+    }
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let model = load_format_model(args, &language).ok();
+    let index_cache = args.get("index-cache").map(PathBuf::from);
+    semalume::lsp::serve_with_index_cache(
+        lexicon,
+        &language,
+        args.get("entry"),
+        model,
+        vocabulary,
+        index_cache,
+    )
+    .map_err(|error| error.to_string())
 }
 
 fn cmd_mcp(args: &Args) -> Result<(), String> {

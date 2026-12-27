@@ -5,8 +5,10 @@
 //! logic here. LSP 3.19 extensions are capability-gated behind the client's
 //! `experimental.semalume.lsp319` / `initializationOptions.lspVersion`.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::io::{self, BufRead, Write};
+use std::path::PathBuf;
 
 use serde_json::{json, Value};
 
@@ -15,6 +17,7 @@ use crate::incremental::{IncrementalEngine, TextChange};
 use crate::position::{LineIndex, Position, PositionEncoding};
 use crate::semtokens;
 use crate::vocabulary::Vocabulary;
+use crate::workspace::WorkspaceManifest;
 
 struct LspState {
     engine: IncrementalEngine,
@@ -27,6 +30,10 @@ struct LspState {
     cancelled: HashSet<String>,
     lsp319: bool,
     shutdown: bool,
+    /// Optional on-disk semantic-index snapshot restored at startup and
+    /// updated after document lifecycle changes.
+    index_cache: Option<PathBuf>,
+    index_snapshot: RefCell<Option<Value>>,
     /// Supported `CompletionList.itemDefaults` property names advertised by
     /// the client (`completionList.itemDefaults`, LSP 3.17+).
     completion_item_defaults: Vec<String>,
@@ -270,6 +277,42 @@ fn folding_refresh_request(sequence: u64) -> Value {
 }
 
 impl LspState {
+    fn new(
+        lexicon: crate::Lexicon,
+        language: &str,
+        entry: Option<&str>,
+        format_model: Option<FormattingModel>,
+        vocabulary: Option<Vocabulary>,
+        index_cache: Option<PathBuf>,
+    ) -> Self {
+        let index_snapshot = index_cache
+            .as_ref()
+            .and_then(|path| std::fs::read_to_string(path).ok())
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok());
+        Self {
+            engine: IncrementalEngine::new(lexicon, language, entry),
+            language: language.to_string(),
+            encoding: PositionEncoding::Utf16,
+            format_model,
+            vocabulary,
+            semantic_cache: HashMap::new(),
+            open_docs: Vec::new(),
+            cancelled: HashSet::new(),
+            lsp319: false,
+            shutdown: false,
+            index_cache,
+            index_snapshot: RefCell::new(index_snapshot),
+            completion_item_defaults: Vec::new(),
+            completion_apply_kind: false,
+            folding_refresh: false,
+            next_request_id: 0,
+            snippet_support: false,
+            workspace_snippet_edits: false,
+            workspace_document_changes: false,
+            code_action_documentation: false,
+        }
+    }
+
     fn model_for(&self) -> FormattingModel {
         self.format_model
             .clone()
@@ -430,13 +473,25 @@ impl LspState {
     }
 
     fn semantic_index(&self) -> Option<crate::SemanticIndex<'_>> {
-        let mut docs = std::collections::BTreeMap::new();
+        let restored = self.index_snapshot.borrow_mut().take();
+        let mut index = restored
+            .and_then(|value| crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok())
+            .unwrap_or_else(|| crate::SemanticIndex::new(self.engine.lexicon()));
         for uri in self.engine.document_uris() {
             if let Some(document) = self.engine.document(&uri) {
-                docs.insert(uri, (document.language.clone(), document.text.clone()));
+                let _ = index.update_document(&uri, &document.language, &document.text);
             }
         }
-        crate::SemanticIndex::from_documents(self.engine.lexicon(), &docs).ok()
+        let snapshot = index.snapshot();
+        *self.index_snapshot.borrow_mut() = Some(snapshot);
+        Some(index)
+    }
+
+    fn persist_index_cache(&self) {
+        let Some(path) = &self.index_cache else { return };
+        if let Some(index) = self.semantic_index() {
+            let _ = index.save_snapshot(path);
+        }
     }
 
     fn token_at(&self, uri: &str, offset: usize) -> Option<(crate::Token, String, usize, usize)> {
@@ -752,6 +807,7 @@ impl LspState {
                     if !self.open_docs.contains(&uri) {
                         self.open_docs.push(uri.clone());
                     }
+                    self.persist_index_cache();
                     out.push(json!({
                         "jsonrpc": "2.0",
                         "method": "textDocument/publishDiagnostics",
@@ -797,6 +853,7 @@ impl LspState {
                 }
                 let _ = self.engine.change(&uri, version, &changes);
                 let _ = text;
+                self.persist_index_cache();
                 out.push(json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
@@ -826,6 +883,7 @@ impl LspState {
                 self.engine.close(uri);
                 self.semantic_cache.remove(uri);
                 self.open_docs.retain(|open| open != uri);
+                self.persist_index_cache();
                 out.push(json!({
                     "jsonrpc": "2.0",
                     "method": "textDocument/publishDiagnostics",
@@ -1830,27 +1888,18 @@ pub fn serve(
     format_model: Option<FormattingModel>,
     vocabulary: Option<Vocabulary>,
 ) -> io::Result<()> {
-    let engine = IncrementalEngine::new(lexicon, language, entry);
-    let mut state = LspState {
-        engine,
-        language: language.to_string(),
-        encoding: PositionEncoding::Utf16,
-        format_model,
-        vocabulary,
-        semantic_cache: HashMap::new(),
-        open_docs: Vec::new(),
-        cancelled: HashSet::new(),
-        lsp319: false,
-        shutdown: false,
-        completion_item_defaults: Vec::new(),
-        completion_apply_kind: false,
-        folding_refresh: false,
-        next_request_id: 0,
-        snippet_support: false,
-        workspace_snippet_edits: false,
-        workspace_document_changes: false,
-        code_action_documentation: false,
-    };
+    serve_with_index_cache(lexicon, language, entry, format_model, vocabulary, None)
+}
+
+pub fn serve_with_index_cache(
+    lexicon: crate::Lexicon,
+    language: &str,
+    entry: Option<&str>,
+    format_model: Option<FormattingModel>,
+    vocabulary: Option<Vocabulary>,
+    index_cache: Option<PathBuf>,
+) -> io::Result<()> {
+    let mut state = LspState::new(lexicon, language, entry, format_model, vocabulary, index_cache);
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(io::stdout());
@@ -1868,31 +1917,201 @@ pub fn serve(
     Ok(())
 }
 
+struct WorkspaceState {
+    manifest: WorkspaceManifest,
+    states: Vec<LspState>,
+    uri_languages: HashMap<String, String>,
+}
+
+impl WorkspaceState {
+    fn new(
+        manifest: WorkspaceManifest,
+        format_model: Option<FormattingModel>,
+        vocabulary: Option<Vocabulary>,
+    ) -> io::Result<Self> {
+        let mut states = Vec::with_capacity(manifest.languages.len());
+        for language in &manifest.languages {
+            let mut lexicon = crate::Lexicon::new();
+            lexicon
+                .load_language_with_embedded(&language.id, &language.grammar, &language.classification)
+                .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            if let Some(lint) = &language.lint {
+                lexicon
+                    .load_semantic_lint(&language.id, lint)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            }
+            let cache = manifest.index_cache_for(&language.id);
+            states.push(LspState::new(
+                lexicon,
+                &language.id,
+                language.entry.as_deref(),
+                format_model.clone(),
+                vocabulary.clone(),
+                cache,
+            ));
+        }
+        Ok(Self {
+            manifest,
+            states,
+            uri_languages: HashMap::new(),
+        })
+    }
+
+    fn state_index_for_language(&self, language: &str) -> Option<usize> {
+        self.manifest
+            .languages
+            .iter()
+            .position(|entry| entry.id == language)
+    }
+
+    fn state_index_for_uri(&self, uri: &str) -> Option<usize> {
+        if let Some(language) = self.uri_languages.get(uri) {
+            return self.state_index_for_language(language);
+        }
+        self.manifest
+            .language_for(None, uri)
+            .and_then(|language| self.state_index_for_language(&language.id))
+    }
+
+    fn handle(&mut self, message: &Value) -> Vec<Value> {
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let id = message.get("id").cloned();
+        let params = message.get("params").cloned().unwrap_or(Value::Null);
+        let error_response = |code: i64, text: &str| -> Vec<Value> {
+            id.as_ref()
+                .map(|id| {
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "error": {"code": code, "message": text},
+                    })]
+                })
+                .unwrap_or_default()
+        };
+
+        match method {
+            "initialize" | "shutdown" => {
+                let mut first = None;
+                for state in &mut self.states {
+                    for response in state.handle(message) {
+                        if first.is_none() {
+                            first = Some(response);
+                        }
+                    }
+                }
+                first.into_iter().collect()
+            }
+            "initialized"
+            | "$/cancelRequest"
+            | "$/setTrace"
+            | "workspace/didChangeConfiguration"
+            | "workspace/didChangeWatchedFiles"
+            | "workspace/didChangeWorkspaceFolders" => {
+                for state in &mut self.states {
+                    let _ = state.handle(message);
+                }
+                Vec::new()
+            }
+            "workspace/symbol" => {
+                let mut merged = Vec::new();
+                for state in &mut self.states {
+                    for response in state.handle(message) {
+                        if let Some(items) = response.get("result").and_then(Value::as_array) {
+                            merged.extend(items.clone());
+                        }
+                    }
+                }
+                id.map(|id| {
+                    vec![json!({
+                        "jsonrpc": "2.0",
+                        "id": id,
+                        "result": Value::Array(merged),
+                    })]
+                })
+                .unwrap_or_default()
+            }
+            "textDocument/didOpen" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let language_id = params
+                    .pointer("/textDocument/languageId")
+                    .and_then(Value::as_str);
+                let resolved = self
+                    .manifest
+                    .language_for(language_id, &uri)
+                    .map(|language| language.id.clone());
+                if let Some(language) = resolved {
+                    if let Some(index) = self.state_index_for_language(&language) {
+                        self.uri_languages.insert(uri, language);
+                        return self.states[index].handle(message);
+                    }
+                }
+                Vec::new()
+            }
+            "textDocument/didChange" | "textDocument/didClose" | "textDocument/didSave" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if let Some(index) = self.state_index_for_uri(uri) {
+                    return self.states[index].handle(message);
+                }
+                Vec::new()
+            }
+            _ => {
+                if let Some(uri) = params.pointer("/textDocument/uri").and_then(Value::as_str) {
+                    if let Some(index) = self.state_index_for_uri(uri) {
+                        return self.states[index].handle(message);
+                    }
+                    return error_response(-32602, &format!("no workspace language for document: {uri}"));
+                }
+                self.states
+                    .first_mut()
+                    .map(|state| state.handle(message))
+                    .unwrap_or_default()
+            }
+        }
+    }
+}
+
+pub fn serve_workspace(
+    manifest: WorkspaceManifest,
+    format_model: Option<FormattingModel>,
+    vocabulary: Option<Vocabulary>,
+) -> io::Result<()> {
+    let mut state = WorkspaceState::new(manifest, format_model, vocabulary)?;
+    let stdin = io::stdin();
+    let mut reader = io::BufReader::new(stdin.lock());
+    let mut writer = io::BufWriter::new(io::stdout());
+    while let Some(message) = read_message(&mut reader)? {
+        let is_exit = message.get("method").and_then(Value::as_str) == Some("exit");
+        let responses = state.handle(&message);
+        for response in responses {
+            write_message(&mut writer, &response)?;
+        }
+        if is_exit {
+            break;
+        }
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
 
     fn empty_state() -> LspState {
-        LspState {
-            engine: IncrementalEngine::new(crate::Lexicon::new(), "json", None),
-            language: "json".to_string(),
-            encoding: PositionEncoding::Utf16,
-            format_model: None,
-            vocabulary: None,
-            semantic_cache: HashMap::new(),
-            open_docs: Vec::new(),
-            cancelled: HashSet::new(),
-            lsp319: false,
-            shutdown: false,
-            completion_item_defaults: Vec::new(),
-            completion_apply_kind: false,
-            folding_refresh: false,
-            next_request_id: 0,
-            snippet_support: false,
-            workspace_snippet_edits: false,
-            workspace_document_changes: false,
-            code_action_documentation: false,
-        }
+        LspState::new(
+            crate::Lexicon::new(),
+            "json",
+            None,
+            None,
+            None,
+            None,
+        )
     }
 
     #[test]
@@ -2158,5 +2377,183 @@ mod tests {
             "params": {"uri": "file:///missing.json"}
         }));
         assert_eq!(responses[0]["error"]["code"], json!(-32602));
+    }
+
+    fn artifact_paths(id: &str) -> Option<(PathBuf, PathBuf)> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../build/artifacts/languages")
+            .join(id);
+        let grammar = dir.join(format!("{id}.parg.json"));
+        let classification = dir.join(format!("{id}.smls.json"));
+        if grammar.is_file() && classification.is_file() {
+            Some((grammar, classification))
+        } else {
+            None
+        }
+    }
+
+    fn real_lexicon(id: &str) -> Option<crate::Lexicon> {
+        let (grammar, classification) = artifact_paths(id)?;
+        let mut lexicon = crate::Lexicon::new();
+        lexicon
+            .load_language(id, &grammar, &classification)
+            .expect("load language");
+        Some(lexicon)
+    }
+
+    #[test]
+    fn workspace_routes_two_languages_and_aggregates_symbols() {
+        let (Some((json_grammar, json_classification)), Some((ruby_grammar, ruby_classification))) =
+            (artifact_paths("json"), artifact_paths("ruby"))
+        else {
+            return;
+        };
+        let manifest = WorkspaceManifest {
+            root: PathBuf::from("."),
+            index_cache: None,
+            languages: vec![
+                crate::workspace::WorkspaceLanguage {
+                    id: "json".to_string(),
+                    grammar: json_grammar,
+                    classification: json_classification,
+                    entry: None,
+                    lint: None,
+                    extensions: vec![".json".to_string()],
+                    filenames: Vec::new(),
+                },
+                crate::workspace::WorkspaceLanguage {
+                    id: "ruby".to_string(),
+                    grammar: ruby_grammar,
+                    classification: ruby_classification,
+                    entry: None,
+                    lint: None,
+                    extensions: vec![".rb".to_string()],
+                    filenames: Vec::new(),
+                },
+            ],
+        };
+        let mut state = WorkspaceState::new(manifest, None, None).expect("workspace state");
+        let initialized = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {"capabilities": {}}
+        }));
+        assert_eq!(initialized.len(), 1);
+
+        state.handle(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///a.json",
+                    "languageId": "json",
+                    "version": 1,
+                    "text": "{\"alpha\": 1}\n"
+                }
+            }
+        }));
+        state.handle(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///b.rb",
+                    "languageId": "ruby",
+                    "version": 1,
+                    "text": "class Alpha\nend\n"
+                }
+            }
+        }));
+
+        let json_symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "textDocument/documentSymbol",
+            "params": {"textDocument": {"uri": "file:///a.json"}}
+        }));
+        assert!(json_symbols[0]["result"][0]["name"]
+            .as_str()
+            .unwrap()
+            .contains("alpha"));
+        let ruby_symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "textDocument/documentSymbol",
+            "params": {"textDocument": {"uri": "file:///b.rb"}}
+        }));
+        assert!(ruby_symbols[0]["result"].is_array());
+        assert!(!ruby_symbols[0]["result"].as_array().unwrap().is_empty());
+
+        let workspace_symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "workspace/symbol",
+            "params": {"query": "alpha"}
+        }));
+        let symbols = workspace_symbols[0]["result"].as_array().unwrap();
+        assert!(symbols
+            .iter()
+            .any(|symbol| symbol["name"] == json!("alpha")));
+
+        let unknown = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "textDocument/documentSymbol",
+            "params": {"textDocument": {"uri": "file:///unknown.xyz"}}
+        }));
+        assert_eq!(unknown[0]["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn semantic_index_cache_restores_symbols_after_restart() {
+        let Some(lexicon) = real_lexicon("json") else {
+            return;
+        };
+        let cache_path = std::env::temp_dir().join(format!(
+            "semalume-lsp-index-{}-{}.json",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        let mut state = LspState::new(lexicon, "json", None, None, None, Some(cache_path.clone()));
+        state.handle(&json!({
+            "jsonrpc": "2.0",
+            "method": "textDocument/didOpen",
+            "params": {
+                "textDocument": {
+                    "uri": "file:///a.json",
+                    "languageId": "json",
+                    "version": 1,
+                    "text": "{\"alpha\": 1}\n"
+                }
+            }
+        }));
+        drop(state);
+        let Some(restored_lexicon) = real_lexicon("json") else {
+            return;
+        };
+        let mut restored = LspState::new(
+            restored_lexicon,
+            "json",
+            None,
+            None,
+            None,
+            Some(cache_path.clone()),
+        );
+        let responses = restored.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "workspace/symbol",
+            "params": {"query": "alpha"}
+        }));
+        assert!(responses[0]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| symbol["name"] == json!("alpha")));
+        let _ = std::fs::remove_file(&cache_path);
     }
 }

@@ -26,6 +26,7 @@ pub mod tailor;
 pub mod tokenize;
 pub mod validate;
 pub mod vocabulary;
+pub mod workspace;
 
 pub use artifact::{
     AppearanceProfile, ClassificationArtifact, LoadedGrammar, ResolvedStyle, ThemeArtifact,
@@ -46,3 +47,4 @@ pub use semantic_index::{
 pub use semantic_lint::{LintDiagnostic, SemanticLintArtifact};
 pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream};
 pub use vocabulary::Vocabulary;
+pub use workspace::{WorkspaceLanguage, WorkspaceManifest};

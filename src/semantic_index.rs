@@ -212,7 +212,7 @@ struct IdentifierSpan {
     name: String,
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct Occurrence {
     uri: String,
     language: String,
@@ -238,9 +238,28 @@ struct Occurrence {
     scope_ranges: Vec<(usize, usize)>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct IndexedDocument {
     language: String,
     indices: Vec<usize>,
+}
+
+const SNAPSHOT_KIND: &str = "semalume.semantic-index-snapshot";
+const SNAPSHOT_SCHEMA_VERSION: &str = "1.0.0";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct SemanticIndexSnapshot {
+    kind: String,
+    schema_version: String,
+    documents: BTreeMap<String, IndexedDocument>,
+    occurrences: Vec<Option<Occurrence>>,
+    vacant: Vec<usize>,
+    by_name: BTreeMap<String, Vec<usize>>,
+    overlays: BTreeMap<String, SemanticOverlay>,
+    resolved: Vec<Option<usize>>,
+    symbol_roots: Vec<usize>,
+    parent: Vec<usize>,
+    stats: IndexStats,
 }
 
 /// Workspace semantic index built from `uri -> (language, text)` documents.
@@ -305,6 +324,114 @@ impl<'a> SemanticIndex<'a> {
         stats.occurrences = (self.occurrences.len() - self.vacant.len()) as u64;
         stats.vacant_slots = self.vacant.len() as u64;
         stats
+    }
+
+    /// Serializes the complete index state (documents, occurrence slots,
+    /// resolution tables, overlays, and counters) to a JSON snapshot.
+    pub fn snapshot(&self) -> Value {
+        let snapshot = SemanticIndexSnapshot {
+            kind: SNAPSHOT_KIND.to_string(),
+            schema_version: SNAPSHOT_SCHEMA_VERSION.to_string(),
+            documents: self.documents.clone(),
+            occurrences: self.occurrences.clone(),
+            vacant: self.vacant.clone(),
+            by_name: self.by_name.clone(),
+            overlays: self.overlays.clone(),
+            resolved: self.resolved.clone(),
+            symbol_roots: self.symbol_roots.clone(),
+            parent: self.parent.clone(),
+            stats: self.stats,
+        };
+        serde_json::to_value(snapshot).unwrap_or(Value::Null)
+    }
+
+    /// Restores an index snapshot against `lexicon`. The snapshot tables are
+    /// validated before use; malformed or incompatible snapshots are rejected.
+    pub fn from_snapshot(lexicon: &'a Lexicon, value: &Value) -> Result<Self> {
+        let snapshot: SemanticIndexSnapshot = serde_json::from_value(value.clone())
+            .map_err(|error| crate::error::SemalumeError::InvalidManifest {
+                kind: "semantic-index-snapshot".to_string(),
+                detail: error.to_string(),
+            })?;
+        if snapshot.kind != SNAPSHOT_KIND {
+            return Err(crate::error::SemalumeError::InvalidManifest {
+                kind: "semantic-index-snapshot".to_string(),
+                detail: format!("unexpected kind {}", snapshot.kind),
+            });
+        }
+        if snapshot.schema_version != SNAPSHOT_SCHEMA_VERSION {
+            return Err(crate::error::SemalumeError::UnsupportedManifestSchema {
+                kind: "semantic-index-snapshot".to_string(),
+                got: snapshot.schema_version,
+                supported: SNAPSHOT_SCHEMA_VERSION.to_string(),
+            });
+        }
+        let occurrence_count = snapshot.occurrences.len();
+        if snapshot.resolved.len() != occurrence_count
+            || snapshot.symbol_roots.len() != occurrence_count
+            || snapshot.parent.len() != occurrence_count
+        {
+            return Err(crate::error::SemalumeError::InvalidManifest {
+                kind: "semantic-index-snapshot".to_string(),
+                detail: "occurrence tables have inconsistent lengths".to_string(),
+            });
+        }
+        if snapshot
+            .vacant
+            .iter()
+            .any(|&index| index >= occurrence_count || snapshot.occurrences[index].is_some())
+        {
+            return Err(crate::error::SemalumeError::InvalidManifest {
+                kind: "semantic-index-snapshot".to_string(),
+                detail: "vacant slots are inconsistent".to_string(),
+            });
+        }
+        if snapshot
+            .documents
+            .values()
+            .flat_map(|document| document.indices.iter())
+            .any(|&index| index >= occurrence_count)
+        {
+            return Err(crate::error::SemalumeError::InvalidManifest {
+                kind: "semantic-index-snapshot".to_string(),
+                detail: "document indices are out of range".to_string(),
+            });
+        }
+        Ok(Self {
+            lexicon,
+            documents: snapshot.documents,
+            occurrences: snapshot.occurrences,
+            vacant: snapshot.vacant,
+            by_name: snapshot.by_name,
+            overlays: snapshot.overlays,
+            resolved: snapshot.resolved,
+            symbol_roots: snapshot.symbol_roots,
+            parent: snapshot.parent,
+            stats: snapshot.stats,
+        })
+    }
+
+    /// Writes the snapshot to `path`, creating parent directories as needed.
+    pub fn save_snapshot(&self, path: &std::path::Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                std::fs::create_dir_all(parent)
+                    .map_err(|error| crate::error::SemalumeError::Io(error.to_string()))?;
+            }
+        }
+        let text = serde_json::to_string_pretty(&self.snapshot())
+            .map_err(|error| crate::error::SemalumeError::Json(error.to_string()))?;
+        std::fs::write(path, format!("{text}\n"))
+            .map_err(|error| crate::error::SemalumeError::Io(error.to_string()))
+    }
+
+    /// Loads a snapshot from `path` against `lexicon`.
+    pub fn load_snapshot(lexicon: &'a Lexicon, path: &std::path::Path) -> Result<Self> {
+        let text = std::fs::read_to_string(path)
+            .map_err(|error| crate::error::SemalumeError::Io(error.to_string()))?;
+        let value: Value = serde_json::from_str(&text)
+            .map_err(|error| crate::error::SemalumeError::Json(error.to_string()))?;
+        Self::from_snapshot(lexicon, &value)
     }
 
     /// Whether `uri` is currently indexed.
