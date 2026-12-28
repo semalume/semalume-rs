@@ -13,13 +13,18 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   `semalume.collection`, `semalume.lock`): local-only (never network), verifies blob byte sha256
   and canonical artifact checksums, evaluates semver constraints (`*`, exact, `>= <= > < = !=`,
   `^`, `~`), validates `runtime_compat` / `schema_version` / `vocabulary_version`, and reports
-  actionable missing-artifact errors suggesting `semalume data install <id>`.
+  actionable missing-artifact errors suggesting `semalume data install <id>`. Language entries
+  may carry an optional `compiled` file role (`semalume.compiled-plan`); its blob digest,
+  canonical plan checksum, language membership, and artifact provenance are verified and the
+  resolved path is exposed to the compiled backend. Legacy entries without the role remain valid.
 - `tokenize` — total-coverage semantic token streams over PARG parse trees, embedded-language
   delegation (`.smls` `embed ... with grammar ...`), recovery gap policy, line/column service.
-  `TokenizeBackend::Auto` uses the default `compiled-json` feature's generated JSON fast path
-  (from `semalume-codegen`) and falls back to the interpreter on unsupported constructs;
+  `TokenizeBackend::Auto` uses the default `compiled` feature's generic compiled-plan runtime
+  (from `semalume-codegen`): registered plans loaded from verified cache/bundle data take
+  precedence, embedded plans cover `json`, `markdown`, `adoc`, `ruby`, `python`, `html`, `css`,
+  and `javascript`, and unsupported constructs or parse recovery fall back to the interpreter.
   `TokenizeBackend::Interpreter` and `TokenizeBackend::Compiled` are explicit for testing and
-  benchmarking. Receipt: `benchmarks/receipts/2026-12-28-compiled-json.md`.
+  benchmarking. Receipt: `benchmarks/receipts/2026-12-28-compiled-plan.md`.
 - `fastparse` — direct parsanol portable-parse path + in-arena AST walk (avoids quadratic shape
   JSON materialization); byte-identical to the shape path (verified on all corpora).
 - `cst` — lossless concrete syntax tree (grammar node kinds/paths, roles/modifiers, trivia,

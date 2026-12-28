@@ -8,7 +8,7 @@ use semalume::bundle::{
 };
 use semalume::cache::sha256_prefixed;
 use semalume::error::SemalumeError;
-use semalume::{canonical, Bundle, Cache, Lexicon};
+use semalume::{canonical, Bundle, Cache, Lexicon, TokenizeBackend};
 
 fn artifacts_dir() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -325,6 +325,41 @@ fn build_bundle_fixture() -> BundleFixture {
     }
 }
 
+fn compiled_json_plan_bytes() -> &'static str {
+    include_str!("../src/compiled/plans/json.json")
+}
+
+fn install_cache_compiled_plan(fx: &mut CacheFixture, bytes: &[u8]) -> PathBuf {
+    let sha = sha256_prefixed(bytes);
+    let hex = sha.strip_prefix("sha256:").unwrap();
+    let rel = format!("objects/sha256/{hex}/json.compiled.json");
+    fx.temp.write(&rel, bytes);
+    let materialized = fx.temp.write_text(
+        "languages/json/json.compiled.json",
+        &String::from_utf8_lossy(bytes),
+    );
+    fx.index["artifacts"][0]["files"]["compiled"] = json!({"path": rel, "sha256": sha});
+    fx.temp.write_text(
+        "index.json",
+        &serde_json::to_string_pretty(&fx.index).unwrap(),
+    );
+    materialized
+}
+
+fn add_compiled_plan_to_bundle(fx: &mut BundleFixture, bytes: &[u8]) -> PathBuf {
+    let path = fx.temp.write_text(
+        "languages/json/json.compiled.json",
+        &String::from_utf8_lossy(bytes),
+    );
+    let mut manifest = fx.manifest_value.clone();
+    manifest["entries"][1]["files"]["compiled"] = json!("languages/json/json.compiled.json");
+    manifest["entries"][1]["file_sha256"]["compiled"] = json!(sha256_prefixed(bytes));
+    fx.manifest_path = write_bundle_manifest(&fx.temp, &manifest);
+    fx.manifest_value =
+        serde_json::from_str(&std::fs::read_to_string(&fx.manifest_path).unwrap()).unwrap();
+    path
+}
+
 fn collection_value() -> Value {
     json!({
         "kind": "semalume.collection",
@@ -454,6 +489,108 @@ fn cache_token_stream_matches_explicit_paths() {
         explicit_stream.canonical_json()
     );
     assert_eq!(cached_stream.tokens.len(), explicit_stream.tokens.len());
+}
+
+#[test]
+fn cache_resolves_and_executes_optional_compiled_plan() {
+    let mut fx = build_cache_fixture();
+    let legacy = Cache::open(fx.temp.path()).unwrap();
+    assert!(legacy
+        .resolve_language("json", None)
+        .unwrap()
+        .compiled
+        .is_none());
+
+    let _plan_path = install_cache_compiled_plan(&mut fx, compiled_json_plan_bytes().as_bytes());
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let resolved = cache.resolve_language("json", None).unwrap();
+    let compiled_path = resolved.compiled.clone().expect("compiled path resolved");
+    assert!(compiled_path.is_file());
+    assert_eq!(
+        std::fs::read_to_string(&compiled_path).unwrap(),
+        compiled_json_plan_bytes()
+    );
+    cache.verify_all().unwrap();
+
+    let (grammar, semantics) = resolved.language_paths().unwrap();
+    let mut lexicon = Lexicon::new();
+    lexicon.load_language("json", grammar, semantics).unwrap();
+    lexicon.load_compiled_plan(&compiled_path).unwrap();
+    let input = "{\"a\": 1, \"b\": [true, null, \"x\"]}";
+    let compiled = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Compiled)
+        .expect("registered compiled plan must execute");
+    let interpreter = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Interpreter)
+        .unwrap();
+    let auto = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Auto)
+        .unwrap();
+    assert_eq!(compiled.canonical_json(), interpreter.canonical_json());
+    assert_eq!(auto.canonical_json(), interpreter.canonical_json());
+}
+
+#[test]
+fn cache_rejects_malformed_or_mismatched_compiled_plan_role() {
+    let mut fx = build_cache_fixture();
+    install_cache_compiled_plan(&mut fx, compiled_json_plan_bytes().as_bytes());
+    let compiled_rel = fx.index["artifacts"][0]["files"]["compiled"]["path"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    fx.temp.write(&compiled_rel, b"tampered plan bytes");
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let error = cache.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::BlobChecksumMismatch { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut fx = build_cache_fixture();
+    let mut value: Value = serde_json::from_str(compiled_json_plan_bytes()).unwrap();
+    value["codegen_version"] = json!("tampered");
+    let tampered = serde_json::to_string(&value).unwrap();
+    install_cache_compiled_plan(&mut fx, tampered.as_bytes());
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let error = cache.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::InvalidManifest { ref kind, .. } if kind == "semalume.compiled-plan"),
+        "unexpected error: {error}"
+    );
+    assert!(error.to_string().contains("checksum mismatch"), "{error}");
+
+    let mut fx = build_cache_fixture();
+    let mut value: Value = serde_json::from_str(compiled_json_plan_bytes()).unwrap();
+    value["sources"][0]["source_hash"] =
+        json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+    value["checksum"] = Value::String(canonical::checksum(&value, &["checksum"]));
+    let mismatched = serde_json::to_string(&value).unwrap();
+    install_cache_compiled_plan(&mut fx, mismatched.as_bytes());
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let error = cache.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::InvalidManifest { ref kind, .. } if kind == "semalume.compiled-plan"),
+        "unexpected error: {error}"
+    );
+    assert!(error.to_string().contains("source_hash"), "{error}");
+
+    let mut fx = build_cache_fixture();
+    install_cache_compiled_plan(&mut fx, compiled_json_plan_bytes().as_bytes());
+    fx.index["artifacts"][0]["files"]["compiled"]
+        .as_object_mut()
+        .unwrap()
+        .remove("sha256");
+    fx.temp.write_text(
+        "index.json",
+        &serde_json::to_string_pretty(&fx.index).unwrap(),
+    );
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let error = cache.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::InvalidManifest { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(error.to_string().contains("sha256"), "{error}");
 }
 
 #[test]
@@ -599,6 +736,92 @@ fn bundle_loads_resolves_and_matches_explicit_paths() {
     let formatting = bundle.resolve("formatting", "json", None).unwrap();
     assert_eq!(formatting.checksum, fx.formatting_checksum);
     assert!(formatting.formatting_path().unwrap().is_file());
+}
+
+#[test]
+fn bundle_resolves_and_executes_optional_compiled_plan() {
+    let mut fx = build_bundle_fixture();
+    let legacy = Bundle::load(&fx.manifest_path).unwrap();
+    assert!(legacy
+        .resolve_language("json", None)
+        .unwrap()
+        .compiled_plan_path()
+        .is_none());
+
+    let plan_path = add_compiled_plan_to_bundle(&mut fx, compiled_json_plan_bytes().as_bytes());
+    let bundle = Bundle::load(&fx.manifest_path).unwrap();
+    let resolved = bundle.resolve_language("json", None).unwrap();
+    assert_eq!(resolved.compiled_plan_path(), Some(&plan_path));
+    let (grammar, semantics) = resolved.language_paths().unwrap();
+    let mut lexicon = Lexicon::new();
+    lexicon.load_language("json", grammar, semantics).unwrap();
+    lexicon.load_compiled_plan(&plan_path).unwrap();
+    let input = "{\"k\": [1, 2, 3]}";
+    let compiled = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Compiled)
+        .expect("bundle compiled plan must execute");
+    let interpreter = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Interpreter)
+        .unwrap();
+    assert_eq!(compiled.canonical_json(), interpreter.canonical_json());
+
+    let collection =
+        CollectionManifest::from_json(&serde_json::to_string(&collection_value()).unwrap())
+            .unwrap();
+    let collection_paths = bundle.resolve_collection(&collection, None).unwrap();
+    assert_eq!(
+        collection_paths.languages["json"].compiled.as_deref(),
+        Some(plan_path.as_path())
+    );
+}
+
+#[test]
+fn bundle_rejects_malformed_or_mismatched_compiled_plan_role() {
+    let mut fx = build_bundle_fixture();
+    let plan_path = add_compiled_plan_to_bundle(&mut fx, compiled_json_plan_bytes().as_bytes());
+    fx.temp
+        .write("languages/json/json.compiled.json", b"tampered");
+    let bundle = Bundle::load(&fx.manifest_path).unwrap();
+    let error = bundle.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::BlobChecksumMismatch { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut fx = build_bundle_fixture();
+    let mut value: Value = serde_json::from_str(compiled_json_plan_bytes()).unwrap();
+    value["sources"][0]["grammar_checksum"] =
+        json!("sha256:0000000000000000000000000000000000000000000000000000000000000000");
+    value["checksum"] = Value::String(canonical::checksum(&value, &["checksum"]));
+    let mismatched = serde_json::to_string(&value).unwrap();
+    add_compiled_plan_to_bundle(&mut fx, mismatched.as_bytes());
+    let bundle = Bundle::load(&fx.manifest_path).unwrap();
+    let error = bundle.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::InvalidManifest { ref kind, .. } if kind == "semalume.compiled-plan"),
+        "unexpected error: {error}"
+    );
+    assert!(error.to_string().contains("grammar_checksum"), "{error}");
+
+    let mut fx = build_bundle_fixture();
+    add_compiled_plan_to_bundle(&mut fx, compiled_json_plan_bytes().as_bytes());
+    let mut manifest = fx.manifest_value.clone();
+    manifest["entries"][1]["file_sha256"]
+        .as_object_mut()
+        .unwrap()
+        .remove("compiled");
+    let manifest_path = write_bundle_manifest(&fx.temp, &manifest);
+    let bundle = Bundle::load(&manifest_path).unwrap();
+    let error = bundle.resolve_language("json", None).unwrap_err();
+    assert!(
+        matches!(error, SemalumeError::InvalidManifest { .. }),
+        "unexpected error: {error}"
+    );
+    assert!(
+        error.to_string().contains("file_sha256.compiled"),
+        "{error}"
+    );
+    assert!(plan_path.exists());
 }
 
 #[test]

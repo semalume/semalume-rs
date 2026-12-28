@@ -368,6 +368,10 @@ impl ResolvedBundleArtifact {
     pub fn formatting_path(&self) -> Option<&PathBuf> {
         self.files.get("formatting")
     }
+
+    pub fn compiled_plan_path(&self) -> Option<&PathBuf> {
+        self.files.get("compiled")
+    }
 }
 
 pub fn runtime_version() -> &'static str {
@@ -551,6 +555,14 @@ impl Bundle {
                     full.display()
                 )));
             }
+            if role == "compiled" && !entry.file_sha256.contains_key("compiled") {
+                return Err(SemalumeError::InvalidManifest {
+                    kind: "semalume.bundle".to_string(),
+                    detail: format!(
+                        "language `{id}` compiled plan is missing `file_sha256.compiled`"
+                    ),
+                });
+            }
             if let Some(expected) = entry.file_sha256.get(role) {
                 let bytes = std::fs::read(&full)?;
                 let actual = sha256_prefixed(&bytes);
@@ -630,6 +642,7 @@ impl Bundle {
                             package: resolved.files.get("package").cloned(),
                             grammar: grammar.to_path_buf(),
                             semantics: semantics.to_path_buf(),
+                            compiled: resolved.compiled_plan_path().cloned(),
                         },
                     );
                 }
@@ -876,6 +889,25 @@ fn verify_entry_artifacts(entry: &ArtifactRef, files: &BTreeMap<String, PathBuf>
                 }
             }
             crate::artifact::verify_pairing(&classification, &grammar)?;
+            if let Some(compiled_path) = files.get("compiled") {
+                let text = std::fs::read_to_string(compiled_path)?;
+                let plan = crate::compiled::CompiledPlan::from_json(&text).map_err(|detail| {
+                    SemalumeError::InvalidManifest {
+                        kind: "semalume.compiled-plan".to_string(),
+                        detail,
+                    }
+                })?;
+                plan.validate_for_language(
+                    &entry.id,
+                    entry.grammar_checksum.as_deref(),
+                    &entry.checksum,
+                    entry.source_hash.as_deref(),
+                )
+                .map_err(|detail| SemalumeError::InvalidManifest {
+                    kind: "semalume.compiled-plan".to_string(),
+                    detail,
+                })?;
+            }
             Ok(())
         }
         "theme" => {
@@ -1204,6 +1236,7 @@ pub struct LanguagePaths {
     pub package: Option<PathBuf>,
     pub grammar: PathBuf,
     pub semantics: PathBuf,
+    pub compiled: Option<PathBuf>,
 }
 
 /// Collection resolution plus verified local paths (bundle or cache).
@@ -1492,6 +1525,7 @@ impl Cache {
                                 package: resolved.package.clone(),
                                 grammar,
                                 semantics,
+                                compiled: resolved.compiled.clone(),
                             },
                         );
                     } else {

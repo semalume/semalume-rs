@@ -59,11 +59,40 @@ struct Args {
 
 /// Every value-taking option the CLI understands; anything else is rejected.
 const KNOWN_OPTIONS: &[&str] = &[
-    "bindings", "build-dir", "bundle", "cache", "changes", "classification", "collection",
-    "deep-grammar", "dir", "edits", "encoding", "entry", "file", "format", "grammar",
-    "grammar-name", "index-cache", "input", "language", "language-dir", "lint", "lockfile",
-    "mode", "model", "offset", "on-type", "out-dir", "output", "profile", "range", "smls",
-    "theme", "vocabulary", "workspace",
+    "bindings",
+    "build-dir",
+    "bundle",
+    "cache",
+    "changes",
+    "classification",
+    "collection",
+    "deep-grammar",
+    "dir",
+    "edits",
+    "encoding",
+    "entry",
+    "file",
+    "format",
+    "grammar",
+    "grammar-name",
+    "index-cache",
+    "input",
+    "language",
+    "language-dir",
+    "lint",
+    "lockfile",
+    "mode",
+    "model",
+    "offset",
+    "on-type",
+    "out-dir",
+    "output",
+    "profile",
+    "range",
+    "smls",
+    "theme",
+    "vocabulary",
+    "workspace",
 ];
 
 impl Args {
@@ -232,6 +261,11 @@ fn load_bundle_closure(
             lexicon
                 .load_language(&current, grammar, semantics)
                 .map_err(|error| error.to_string())?;
+            if let Some(plan_path) = resolved.compiled_plan_path() {
+                lexicon
+                    .load_compiled_plan(plan_path)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         if let Some(loaded) = lexicon.language(&current) {
             for dependency in loaded.classification.dependency_languages() {
@@ -263,6 +297,11 @@ fn load_language_from_bundle(args: &Args) -> Result<Lexicon, String> {
             lexicon
                 .load_language(id, &paths.grammar, &paths.semantics)
                 .map_err(|error| error.to_string())?;
+            if let Some(plan_path) = &paths.compiled {
+                lexicon
+                    .load_compiled_plan(plan_path)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         let seeds: Vec<String> = resolved.languages.keys().cloned().collect();
         load_bundle_closure(&bundle, &mut lexicon, &seeds)?;
@@ -300,6 +339,11 @@ fn load_cache_closure(
             lexicon
                 .load_language(&current, grammar, semantics)
                 .map_err(|error| error.to_string())?;
+            if let Some(plan_path) = &resolved.compiled {
+                lexicon
+                    .load_compiled_plan(plan_path)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         if let Some(loaded) = lexicon.language(&current) {
             for dependency in loaded.classification.dependency_languages() {
@@ -331,6 +375,11 @@ fn load_language_from_cache(args: &Args) -> Result<Lexicon, String> {
             lexicon
                 .load_language(id, &paths.grammar, &paths.semantics)
                 .map_err(|error| error.to_string())?;
+            if let Some(plan_path) = &paths.compiled {
+                lexicon
+                    .load_compiled_plan(plan_path)
+                    .map_err(|error| error.to_string())?;
+            }
         }
         let seeds: Vec<String> = resolved.languages.keys().cloned().collect();
         load_cache_closure(&cache, &mut lexicon, &seeds)?;
@@ -436,8 +485,7 @@ fn cmd_tailor(args: &Args) -> Result<(), String> {
     let smls_source = std::fs::read_to_string(&smls_path)
         .map_err(|error| format!("cannot read appearance bindings: {error}"))?;
     let selectors = semalume::tailor::parse_smls_selectors(&smls_source)?;
-    let extracted =
-        semalume::tailor::extract_tokenizer_grammar(&deep_source, &selectors)?;
+    let extracted = semalume::tailor::extract_tokenizer_grammar(&deep_source, &selectors)?;
     semalume::tailor::compile_tailored(&extracted.source)
         .map_err(|error| format!("extracted grammar does not compile: {error}"))?;
 
@@ -609,7 +657,11 @@ fn cmd_cst(args: &Args) -> Result<(), String> {
     let entry_name = stream.entry.clone();
     let (shape, complete) = match loaded.grammar.artifact.parse_shape(&entry_name, &input) {
         Ok(shape) => (Some(shape), true),
-        Err(_) => match loaded.grammar.artifact.parse_shape_recovering(&entry_name, &input) {
+        Err(_) => match loaded
+            .grammar
+            .artifact
+            .parse_shape_recovering(&entry_name, &input)
+        {
             Ok(envelope) => {
                 if envelope.get("ok").and_then(serde_json::Value::as_bool) == Some(true) {
                     (envelope.get("shape").cloned(), true)
@@ -1199,23 +1251,27 @@ fn cmd_validate(args: &Args) -> Result<(), String> {
     );
     if let Some(theme_path) = args.get("theme") {
         if let Err(error) = ThemeArtifact::load(&PathBuf::from(theme_path)) {
-            report.diagnostics.push(semalume::validate::ValidationDiagnostic {
-                severity: "error".to_string(),
-                code: "theme-artifact".to_string(),
-                message: error.to_string(),
-                file: Some(theme_path.to_string()),
-            });
+            report
+                .diagnostics
+                .push(semalume::validate::ValidationDiagnostic {
+                    severity: "error".to_string(),
+                    code: "theme-artifact".to_string(),
+                    message: error.to_string(),
+                    file: Some(theme_path.to_string()),
+                });
             report.ok = false;
         }
     }
     if let Some(lint_path) = args.get("lint") {
         if let Err(error) = semalume::SemanticLintArtifact::load(&PathBuf::from(lint_path)) {
-            report.diagnostics.push(semalume::validate::ValidationDiagnostic {
-                severity: "error".to_string(),
-                code: "lint-artifact".to_string(),
-                message: error.to_string(),
-                file: Some(lint_path.to_string()),
-            });
+            report
+                .diagnostics
+                .push(semalume::validate::ValidationDiagnostic {
+                    severity: "error".to_string(),
+                    code: "lint-artifact".to_string(),
+                    message: error.to_string(),
+                    file: Some(lint_path.to_string()),
+                });
             report.ok = false;
         }
     }
