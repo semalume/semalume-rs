@@ -1,0 +1,3197 @@
+#![allow(dead_code)]
+//! Shared compiled-plan tokenization runtime.
+//!
+//! Executes the accepted PARG subset from canonical `semalume.compiled-plan`
+//! data produced by `semalume-codegen`. One runtime implementation serves all
+//! compiled plans (embedded or loaded from verified cache/bundle data).
+
+use std::time::Instant;
+
+use serde::Deserialize;
+use serde_json::Value;
+
+/// A classified token span.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub offset: usize,
+    pub length: usize,
+    pub line: usize,
+    pub column: usize,
+    pub role: String,
+    pub modifiers: Vec<String>,
+    pub language: Option<String>,
+}
+
+/// A tokenization diagnostic.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct Diagnostic {
+    pub code: String,
+    pub severity: String,
+    pub message: String,
+    pub rule: Option<String>,
+    pub offset: Option<usize>,
+    pub end_offset: Option<usize>,
+    pub line: Option<usize>,
+    pub column: Option<usize>,
+    pub end_line: Option<usize>,
+    pub end_column: Option<usize>,
+}
+
+impl Diagnostic {
+    fn new(code: &str, severity: &str, message: String, offset: Option<usize>) -> Self {
+        Self {
+            code: code.to_string(),
+            severity: severity.to_string(),
+            message,
+            offset,
+            ..Self::default()
+        }
+    }
+}
+
+/// The result of tokenizing one input string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenStream {
+    pub language: String,
+    pub entry: String,
+    pub tokens: Vec<Token>,
+    pub diagnostics: Vec<Diagnostic>,
+}
+
+/// Phase timing breakdown collected by [`CompiledPlan::profile_tokenize`].
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TokenizeProfile {
+    pub parse_ms: f64,
+    pub binding_ms: f64,
+}
+
+#[derive(Default)]
+struct ProfileAccum {
+    parse_ns: u128,
+    binding_ns: u128,
+}
+
+/// Errors returned by generated code. Constructs outside the accepted subset
+/// (and runtime recovery) are reported explicitly rather than approximated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Error {
+    Unsupported { construct: String, detail: String },
+}
+
+impl Error {
+    fn unsupported(construct: &str, detail: impl Into<String>) -> Self {
+        Self::Unsupported {
+            construct: construct.to_string(),
+            detail: detail.into(),
+        }
+    }
+
+    fn is_parse_recovery(&self) -> bool {
+        matches!(self, Self::Unsupported { construct, .. } if construct == "parse-recovery")
+    }
+}
+
+impl std::fmt::Display for Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Unsupported { construct, detail } => {
+                write!(f, "unsupported construct {construct:?}: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for Error {}
+
+impl TokenStream {
+    /// Canonical JSON encoding matching `semalume-rs`'s
+    /// `TokenStream::canonical_json` (sorted object keys, no whitespace).
+    pub fn to_json(&self) -> String {
+        let mut out = String::new();
+        out.push_str("{\"diagnostics\":[");
+        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_diagnostic_json(diagnostic, &mut out);
+        }
+        out.push_str("],\"entry\":");
+        write_json_string(&self.entry, &mut out);
+        out.push_str(",\"language\":");
+        write_json_string(&self.language, &mut out);
+        out.push_str(",\"tokens\":[");
+        for (index, token) in self.tokens.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_token_json(token, &mut out);
+        }
+        out.push_str("]}");
+        out
+    }
+}
+
+fn write_json_string(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if (other as u32) < 0x20 => {
+                out.push_str(&format!("\\u{:04x}", other as u32));
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+fn write_string_array(items: &[String], out: &mut String) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write_json_string(item, out);
+    }
+    out.push(']');
+}
+
+fn write_token_json(token: &Token, out: &mut String) {
+    out.push_str("{\"column\":");
+    out.push_str(&token.column.to_string());
+    if let Some(language) = &token.language {
+        out.push_str(",\"language\":");
+        write_json_string(language, out);
+    }
+    out.push_str(",\"length\":");
+    out.push_str(&token.length.to_string());
+    out.push_str(",\"line\":");
+    out.push_str(&token.line.to_string());
+    out.push_str(",\"modifiers\":");
+    write_string_array(&token.modifiers, out);
+    out.push_str(",\"offset\":");
+    out.push_str(&token.offset.to_string());
+    out.push_str(",\"role\":");
+    write_json_string(&token.role, out);
+    out.push('}');
+}
+
+fn write_diagnostic_json(diagnostic: &Diagnostic, out: &mut String) {
+    out.push_str("{\"code\":");
+    write_json_string(&diagnostic.code, out);
+    if let Some(value) = diagnostic.column {
+        out.push_str(",\"column\":");
+        out.push_str(&value.to_string());
+    }
+    if let Some(value) = diagnostic.end_offset {
+        out.push_str(",\"end\":");
+        out.push_str(&value.to_string());
+    }
+    if let Some(value) = diagnostic.end_column {
+        out.push_str(",\"endColumn\":");
+        out.push_str(&value.to_string());
+    }
+    if let Some(value) = diagnostic.end_line {
+        out.push_str(",\"endLine\":");
+        out.push_str(&value.to_string());
+    }
+    if let Some(value) = diagnostic.end_offset {
+        out.push_str(",\"endOffset\":");
+        out.push_str(&value.to_string());
+    }
+    if let Some(value) = diagnostic.line {
+        out.push_str(",\"line\":");
+        out.push_str(&value.to_string());
+    }
+    out.push_str(",\"message\":");
+    write_json_string(&diagnostic.message, out);
+    if let Some(value) = diagnostic.offset {
+        out.push_str(",\"offset\":");
+        out.push_str(&value.to_string());
+    }
+    if let Some(rule) = &diagnostic.rule {
+        out.push_str(",\"rule\":");
+        write_json_string(rule, out);
+    }
+    out.push_str(",\"severity\":");
+    write_json_string(&diagnostic.severity, out);
+    if let Some(value) = diagnostic.offset {
+        out.push_str(",\"start\":");
+        out.push_str(&value.to_string());
+    }
+    out.push('}');
+}
+
+// ---------------------------------------------------------------------------
+// PARG parser (strict PEG semantics of parsanol's portable parser)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RepetitionTag {
+    Repetition,
+    Maybe,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub enum Atom {
+    Str(String),
+    CharClass(usize),
+    CharSeq(Vec<usize>),
+    Sequence(Vec<usize>),
+    Alternative(Vec<usize>),
+    Repetition {
+        atom: usize,
+        min: usize,
+        max: Option<usize>,
+        maybe: bool,
+    },
+    LazyRepetition {
+        atom: usize,
+        min: usize,
+        max: Option<usize>,
+        maybe: bool,
+    },
+    Named {
+        name: String,
+        atom: usize,
+    },
+    Entity {
+        atom: usize,
+    },
+    Lookahead {
+        atom: usize,
+        positive: bool,
+    },
+    LookbehindLiteral {
+        count: usize,
+        pattern: String,
+        positive: bool,
+    },
+    LookbehindRegex {
+        classes: Vec<usize>,
+        positive: bool,
+    },
+    WordBoundary {
+        class: usize,
+        positive: bool,
+    },
+    Capture {
+        name: String,
+        atom: usize,
+    },
+    Scope {
+        atom: usize,
+    },
+    Ignore {
+        atom: usize,
+    },
+    Trivia {
+        atom: usize,
+    },
+    Cut,
+    StateSet {
+        slot: String,
+        value: Option<String>,
+        expr: Option<usize>,
+    },
+    StatePush {
+        slot: String,
+        value: Option<String>,
+        expr: Option<usize>,
+    },
+    StatePop {
+        slot: String,
+    },
+    StatePeek {
+        slot: String,
+    },
+    StateShift {
+        slot: String,
+    },
+    StateInc {
+        slot: String,
+    },
+    StateDec {
+        slot: String,
+    },
+    StateCount {
+        slot: String,
+        value: i64,
+    },
+    StateCopy {
+        src: String,
+        dst: String,
+    },
+    StateEq {
+        slot: String,
+        value: String,
+    },
+    StateMatch {
+        slot: String,
+        ascii: bool,
+    },
+    StateSwitch {
+        slot: String,
+        arms: Vec<(String, usize)>,
+        default: Option<usize>,
+    },
+}
+
+/// Non-cryptographic hasher for the parser's internal memo/interner maps.
+#[derive(Default)]
+struct FastHasher(u64);
+
+impl std::hash::Hasher for FastHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        let mut hash = self.0;
+        for &byte in bytes {
+            hash = (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3);
+        }
+        self.0 = hash;
+    }
+
+    fn write_u8(&mut self, value: u8) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u32(&mut self, value: u32) {
+        self.write_u64(u64::from(value));
+    }
+
+    fn write_u64(&mut self, value: u64) {
+        self.0 = (self.0 ^ value).wrapping_mul(0x517C_C1B7_2722_0A95);
+    }
+
+    fn write_usize(&mut self, value: usize) {
+        self.write_u64(value as u64);
+    }
+}
+
+#[derive(Default, Clone, Copy)]
+struct FastBuild;
+
+impl std::hash::BuildHasher for FastBuild {
+    type Hasher = FastHasher;
+
+    fn build_hasher(&self) -> FastHasher {
+        FastHasher(0xCBF2_9CE4_8422_2325)
+    }
+}
+
+type FastMap<K, V> = std::collections::HashMap<K, V, FastBuild>;
+
+/// Interned hash key: parsanol compares hash keys by string-pool index while
+/// rendering them by text. Equal text may legitimately have distinct ids (its
+/// `store_hash` does not populate the intern lookup), and the shape transform
+/// observes that distinction.
+#[derive(Clone, Debug)]
+struct Key {
+    id: usize,
+    text: String,
+}
+
+type NodeId = usize;
+
+#[derive(Clone, Debug)]
+enum NodeData {
+    Nil,
+    InputRef { offset: usize, length: usize },
+    Str(String),
+    Array { items: Vec<NodeId> },
+    Hash { pairs: Vec<(Key, NodeId)> },
+}
+
+/// Flat arena of parse-tree nodes: memo entries and transform results are
+/// `NodeId` handles, so cache hits and tree rewrites never deep-clone nodes.
+#[derive(Default)]
+struct AstArena {
+    nodes: Vec<NodeData>,
+}
+
+impl AstArena {
+    fn new() -> Self {
+        Self {
+            nodes: Vec::with_capacity(1024),
+        }
+    }
+
+    fn alloc(&mut self, data: NodeData) -> NodeId {
+        let id = self.nodes.len();
+        self.nodes.push(data);
+        id
+    }
+
+    fn get(&self, id: NodeId) -> &NodeData {
+        &self.nodes[id]
+    }
+}
+
+/// Minimal model of parsanol's `AstArena` string pool for key identity.
+#[derive(Default)]
+struct Interner {
+    next_id: usize,
+    input_offsets: Vec<usize>,
+    interned: FastMap<String, usize>,
+}
+
+impl Interner {
+    fn new() -> Self {
+        Self::default()
+    }
+
+    fn allocate(&mut self, input_offset: usize) -> usize {
+        let id = self.next_id;
+        self.next_id += 1;
+        self.input_offsets.push(input_offset);
+        id
+    }
+
+    fn find(&self, text: &str) -> Option<usize> {
+        self.interned.get(text).copied()
+    }
+
+    /// `string_pool` entry inserted by `store_hash`: not added to the intern
+    /// lookup map.
+    fn store_hash_key(&mut self, text: &str) -> Key {
+        let id = match self.find(text) {
+            Some(id) => id,
+            None => self.allocate(0),
+        };
+        Key {
+            id,
+            text: text.to_string(),
+        }
+    }
+
+    fn intern_string_index(&mut self, text: &str) -> usize {
+        if let Some(id) = self.find(text) {
+            return id;
+        }
+        let id = self.allocate(0);
+        self.interned.insert(text.to_string(), id);
+        id
+    }
+
+    fn intern_string(&mut self, arena: &mut AstArena, text: &str) -> NodeId {
+        self.intern_string_index(text);
+        arena.alloc(NodeData::Str(text.to_string()))
+    }
+
+    fn intern_string_with_offset(
+        &mut self,
+        arena: &mut AstArena,
+        text: &str,
+        offset: usize,
+    ) -> NodeId {
+        if let Some(id) = self.find(text) {
+            if self.input_offsets[id] == offset {
+                return arena.alloc(NodeData::InputRef {
+                    offset,
+                    length: text.len(),
+                });
+            }
+        }
+        let id = self.allocate(offset);
+        self.interned.insert(text.to_string(), id);
+        arena.alloc(NodeData::InputRef {
+            offset,
+            length: text.len(),
+        })
+    }
+}
+
+const MAX_RECURSION_DEPTH: usize = 1000;
+const MAX_SCOPE_DEPTH: usize = 1000;
+
+/// A PARG runtime-state slot value (the capture store's state subset).
+#[derive(Clone, Debug)]
+enum StateValue {
+    Span { offset: usize, length: usize },
+    Text(String),
+    Stack(Vec<String>),
+    Counter(i64),
+}
+
+/// Generational scoped state store mirroring parsanol's `CaptureState` undo
+/// discipline: every write logs the previous value; scopes restore or commit
+/// the log prefix.
+#[derive(Default)]
+struct StateStore {
+    slots: std::collections::BTreeMap<String, StateValue>,
+    log: Vec<(String, Option<StateValue>)>,
+    scopes: Vec<usize>,
+}
+
+impl StateStore {
+    fn push_scope(&mut self) -> Result<(), Error> {
+        if self.scopes.len() >= MAX_SCOPE_DEPTH {
+            return Err(Error::unsupported(
+                "recursion-limit",
+                format!("parser scope depth limit {MAX_SCOPE_DEPTH} exceeded"),
+            ));
+        }
+        self.scopes.push(self.log.len());
+        Ok(())
+    }
+
+    fn commit_scope(&mut self) {
+        self.scopes.pop();
+    }
+
+    fn pop_scope(&mut self) {
+        if let Some(start) = self.scopes.pop() {
+            while self.log.len() > start {
+                let (slot, previous) = self.log.pop().expect("logged write");
+                match previous {
+                    Some(value) => {
+                        self.slots.insert(slot, value);
+                    }
+                    None => {
+                        self.slots.remove(&slot);
+                    }
+                }
+            }
+        }
+    }
+
+    fn store(&mut self, slot: &str, value: StateValue) {
+        let previous = self.slots.get(slot).cloned();
+        self.log.push((slot.to_string(), previous));
+        self.slots.insert(slot.to_string(), value);
+    }
+
+    fn get(&self, slot: &str) -> Option<&StateValue> {
+        self.slots.get(slot)
+    }
+
+    fn state_text(&self, slot: &str, input: &str) -> Option<String> {
+        match self.slots.get(slot)? {
+            StateValue::Span { offset, length } => input
+                .get(*offset..offset.saturating_add(*length))
+                .map(str::to_string),
+            StateValue::Text(text) => Some(text.clone()),
+            StateValue::Stack(_) | StateValue::Counter(_) => None,
+        }
+    }
+
+    /// Content signature of the visible state; used as the memo key for
+    /// state-dependent atoms so backtracking converges to the same key.
+    fn signature(&self) -> u64 {
+        let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+        let mut mix = |value: u64| {
+            hash ^= value;
+            hash = hash.wrapping_mul(0x1000_0000_01B3);
+        };
+        for (slot, value) in &self.slots {
+            for byte in slot.as_bytes() {
+                mix(*byte as u64);
+            }
+            match value {
+                StateValue::Span { offset, length } => {
+                    mix(1);
+                    mix(*offset as u64);
+                    mix(*length as u64);
+                }
+                StateValue::Text(text) => {
+                    mix(2);
+                    mix(text.len() as u64);
+                    for byte in text.as_bytes() {
+                        mix(*byte as u64);
+                    }
+                }
+                StateValue::Stack(items) => {
+                    mix(3);
+                    mix(items.len() as u64);
+                    for item in items {
+                        mix(item.len() as u64);
+                        for byte in item.as_bytes() {
+                            mix(*byte as u64);
+                        }
+                    }
+                }
+                StateValue::Counter(counter) => {
+                    mix(4);
+                    mix(*counter as u64);
+                }
+            }
+            mix(0xff);
+        }
+        hash
+    }
+}
+
+type MemoResult = Option<(usize, NodeId)>;
+type MemoKey = (usize, usize, bool);
+type DynMemoKey = (usize, usize, bool, u64);
+
+#[derive(Clone)]
+struct LazySpine {
+    body: usize,
+    min: usize,
+    max: Option<usize>,
+    tag: RepetitionTag,
+    names: Vec<String>,
+}
+
+struct Parser<'a> {
+    input: &'a str,
+    atoms: &'a [Atom],
+    memo_modes: &'a [u8],
+    char_classes: &'a [Vec<(u32, u32)>],
+    memo: FastMap<MemoKey, MemoResult>,
+    dyn_memo: FastMap<DynMemoKey, MemoResult>,
+    depth: usize,
+    interner: Interner,
+    arena: AstArena,
+    sequence_tag: Option<NodeId>,
+    repetition_tag: Option<NodeId>,
+    maybe_tag: Option<NodeId>,
+    state: StateStore,
+    stateful: bool,
+}
+
+impl<'a> Parser<'a> {
+    fn new(
+        input: &'a str,
+        atoms: &'a [Atom],
+        memo_modes: &'a [u8],
+        char_classes: &'a [Vec<(u32, u32)>],
+    ) -> Self {
+        Self {
+            input,
+            atoms,
+            memo_modes,
+            char_classes,
+            memo: FastMap::default(),
+            dyn_memo: FastMap::default(),
+            depth: 0,
+            interner: Interner::new(),
+            arena: AstArena::new(),
+            sequence_tag: None,
+            repetition_tag: None,
+            maybe_tag: None,
+            state: StateStore::default(),
+            stateful: !memo_modes.is_empty(),
+        }
+    }
+
+    fn memo_mode(&self, atom_id: usize) -> u8 {
+        self.memo_modes.get(atom_id).copied().unwrap_or(0)
+    }
+
+    fn apply_consume_all(
+        &self,
+        result: Option<(usize, NodeId)>,
+        consume_all: bool,
+    ) -> Option<(usize, NodeId)> {
+        match result {
+            Some((end, _)) if consume_all && end != self.input.len() => None,
+            other => other,
+        }
+    }
+
+    fn tag_node(&mut self, tag: &'static str) -> NodeId {
+        let cached = match tag {
+            ":sequence" => self.sequence_tag,
+            ":repetition" => self.repetition_tag,
+            _ => self.maybe_tag,
+        };
+        if let Some(id) = cached {
+            return id;
+        }
+        let id = self.arena.alloc(NodeData::Str(tag.to_string()));
+        match tag {
+            ":sequence" => self.sequence_tag = Some(id),
+            ":repetition" => self.repetition_tag = Some(id),
+            _ => self.maybe_tag = Some(id),
+        }
+        id
+    }
+
+    fn nil_node(&mut self) -> NodeId {
+        self.arena.alloc(NodeData::Nil)
+    }
+
+    fn parse(&mut self, root: usize) -> Result<Option<NodeId>, Error> {
+        match self.match_atom(root, 0, true)? {
+            Some((end, node)) if end == self.input.len() => Ok(Some(node)),
+            _ => Ok(None),
+        }
+    }
+
+    fn match_atom(
+        &mut self,
+        atom_id: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        match self.memo_mode(atom_id) {
+            2 => self.match_atom_uncached(atom_id, pos, consume_all),
+            1 => {
+                let signature = self.state.signature();
+                let key = (atom_id, pos, consume_all, signature);
+                if let Some(cached) = self.dyn_memo.get(&key).copied() {
+                    return Ok(self.apply_consume_all(cached, consume_all));
+                }
+                let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                self.dyn_memo.insert(key, raw);
+                Ok(self.apply_consume_all(raw, consume_all))
+            }
+            _ => {
+                let key = (atom_id, pos, consume_all);
+                if let Some(cached) = self.memo.get(&key).copied() {
+                    return Ok(cached);
+                }
+                let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                let result = self.apply_consume_all(raw, consume_all);
+                self.memo.insert(key, result);
+                Ok(result)
+            }
+        }
+    }
+
+    fn match_atom_uncached(
+        &mut self,
+        atom_id: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        let atoms_slice = self.atoms;
+        let atom = atoms_slice.get(atom_id).ok_or_else(|| {
+            Error::unsupported(
+                "atom-index",
+                format!("atom index {atom_id} is out of range"),
+            )
+        })?;
+        match atom {
+            Atom::Str(pattern) => Ok(self.match_str(pattern, pos)),
+            Atom::CharClass(class) => Ok(self.match_class(*class, pos)),
+            Atom::CharSeq(classes) => Ok(self.match_class_seq(classes, pos)),
+            Atom::Sequence(atoms) => {
+                if atoms.iter().any(|&child| self.lazy_spine(child).is_some()) {
+                    return self.match_sequence_lazy(atoms, pos, consume_all);
+                }
+                if self.stateful {
+                    self.state.push_scope()?;
+                }
+                let outcome = (|| -> Result<Option<(usize, NodeId)>, Error> {
+                    let mut current = pos;
+                    let mut items = Vec::with_capacity(atoms.len() + 1);
+                    for (index, &child) in atoms.iter().enumerate() {
+                        let last = index + 1 == atoms.len();
+                        match self.match_atom(child, current, consume_all && last)? {
+                            Some((end, node)) => {
+                                items.push(node);
+                                current = end;
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    self.interner.intern_string_index(":sequence");
+                    let tag = self.tag_node(":sequence");
+                    let mut tagged = Vec::with_capacity(items.len() + 1);
+                    tagged.push(tag);
+                    tagged.extend(items);
+                    let node = self.arena.alloc(NodeData::Array { items: tagged });
+                    Ok(Some((current, node)))
+                })();
+                if self.stateful {
+                    match &outcome {
+                        Ok(Some(_)) => self.state.commit_scope(),
+                        _ => self.state.pop_scope(),
+                    }
+                }
+                outcome
+            }
+            Atom::Alternative(atoms) => {
+                for &child in atoms {
+                    if self.stateful {
+                        self.state.push_scope()?;
+                    }
+                    match self.match_atom(child, pos, consume_all) {
+                        Ok(Some(result)) => {
+                            if self.stateful {
+                                self.state.commit_scope();
+                            }
+                            return Ok(Some(result));
+                        }
+                        Err(error) => {
+                            if self.stateful {
+                                self.state.pop_scope();
+                            }
+                            return Err(error);
+                        }
+                        Ok(None) => {
+                            if self.stateful {
+                                self.state.pop_scope();
+                            }
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            Atom::Repetition {
+                atom,
+                min,
+                max,
+                maybe,
+            } => {
+                let tag = if *maybe {
+                    RepetitionTag::Maybe
+                } else {
+                    RepetitionTag::Repetition
+                };
+                self.match_repetition(*atom, *min, *max, tag, pos, consume_all)
+            }
+            Atom::LazyRepetition {
+                atom, min, maybe, ..
+            } => {
+                let tag = if *maybe {
+                    RepetitionTag::Maybe
+                } else {
+                    RepetitionTag::Repetition
+                };
+                self.match_repetition(*atom, *min, Some(*min), tag, pos, consume_all)
+            }
+            Atom::Named { name, atom } => match self.match_atom(*atom, pos, consume_all)? {
+                Some((end, value)) => {
+                    let key = self.interner.store_hash_key(name);
+                    let node = self.arena.alloc(NodeData::Hash {
+                        pairs: vec![(key, value)],
+                    });
+                    Ok(Some((end, node)))
+                }
+                None => Ok(None),
+            },
+            Atom::Entity { atom } => {
+                self.depth += 1;
+                if self.depth > MAX_RECURSION_DEPTH {
+                    self.depth -= 1;
+                    return Err(Error::unsupported(
+                        "recursion-limit",
+                        format!("parser recursion limit {MAX_RECURSION_DEPTH} exceeded"),
+                    ));
+                }
+                let result = self.match_atom(*atom, pos, consume_all);
+                self.depth -= 1;
+                result
+            }
+            Atom::Lookahead { atom, positive } => {
+                if self.stateful {
+                    self.state.push_scope()?;
+                }
+                let inner = self.match_atom(*atom, pos, consume_all);
+                if self.stateful {
+                    self.state.pop_scope();
+                }
+                let inner = inner?;
+                if inner.is_some() == *positive {
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::LookbehindLiteral {
+                count,
+                pattern,
+                positive,
+            } => {
+                let matched = pos >= *count
+                    && self
+                        .input
+                        .as_bytes()
+                        .get(pos - *count..pos)
+                        .is_some_and(|bytes| bytes == pattern.as_bytes());
+                if matched == *positive {
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::LookbehindRegex { classes, positive } => {
+                let matched = self.match_classes_ending_at(pos, classes);
+                if matched == *positive {
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::WordBoundary { class, positive } => {
+                let before = self
+                    .input
+                    .get(..pos)
+                    .and_then(|prefix| prefix.chars().next_back())
+                    .is_some_and(|character| self.class_matches_char(*class, character));
+                let after = self
+                    .input
+                    .get(pos..)
+                    .and_then(|rest| rest.chars().next())
+                    .is_some_and(|character| self.class_matches_char(*class, character));
+                if (before != after) == *positive {
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::Capture { name, atom } => match self.match_atom(*atom, pos, consume_all)? {
+                Some((end, node)) => {
+                    self.state.store(
+                        name,
+                        StateValue::Span {
+                            offset: pos,
+                            length: end - pos,
+                        },
+                    );
+                    Ok(Some((end, node)))
+                }
+                None => Ok(None),
+            },
+            Atom::Scope { atom } => {
+                if self.stateful {
+                    self.state.push_scope()?;
+                }
+                let result = self.match_atom(*atom, pos, consume_all);
+                if self.stateful {
+                    self.state.pop_scope();
+                }
+                result
+            }
+            Atom::Ignore { atom } => match self.match_atom(*atom, pos, consume_all)? {
+                Some((end, _)) => Ok(Some((end, self.nil_node()))),
+                None => Ok(None),
+            },
+            Atom::Trivia { atom } => match self.match_atom(*atom, pos, consume_all)? {
+                Some((end, _)) => Ok(Some((end, self.nil_node()))),
+                None => Ok(None),
+            },
+            Atom::Cut => Ok(Some((pos, self.nil_node()))),
+            Atom::StateSet { slot, value, expr } => {
+                if let Some(literal) = value {
+                    self.state
+                        .store(slot, StateValue::Text(literal.to_string()));
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    let expr = expr.ok_or_else(|| {
+                        Error::unsupported(
+                            "StateSet",
+                            "StateSet carries neither a literal value nor an expression",
+                        )
+                    })?;
+                    match self.match_atom(expr, pos, consume_all)? {
+                        Some((end, node)) => {
+                            let span = self
+                                .input
+                                .get(pos..end)
+                                .ok_or_else(|| {
+                                    Error::unsupported(
+                                        "state-span",
+                                        "StateSet expression ended outside the input",
+                                    )
+                                })?
+                                .to_string();
+                            self.state.store(slot, StateValue::Text(span));
+                            Ok(Some((end, node)))
+                        }
+                        None => Ok(None),
+                    }
+                }
+            }
+            Atom::StatePush { slot, value, expr } => {
+                let base = match self.state.get(slot).cloned() {
+                    None => Vec::new(),
+                    Some(StateValue::Stack(items)) => items,
+                    Some(_) => return Ok(None),
+                };
+                if let Some(literal) = value {
+                    let mut items = base;
+                    items.push(literal.to_string());
+                    self.state.store(slot, StateValue::Stack(items));
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    let expr = expr.ok_or_else(|| {
+                        Error::unsupported(
+                            "StatePush",
+                            "StatePush carries neither a literal value nor an expression",
+                        )
+                    })?;
+                    match self.match_atom(expr, pos, consume_all)? {
+                        Some((end, node)) => {
+                            let span = self
+                                .input
+                                .get(pos..end)
+                                .ok_or_else(|| {
+                                    Error::unsupported(
+                                        "state-span",
+                                        "StatePush expression ended outside the input",
+                                    )
+                                })?
+                                .to_string();
+                            let mut items = base;
+                            items.push(span);
+                            self.state.store(slot, StateValue::Stack(items));
+                            Ok(Some((end, node)))
+                        }
+                        None => Ok(None),
+                    }
+                }
+            }
+            Atom::StatePop { slot } => Ok(self.state_stack_op(slot, pos, false, true)),
+            Atom::StatePeek { slot } => Ok(self.state_stack_op(slot, pos, false, false)),
+            Atom::StateShift { slot } => Ok(self.state_stack_op(slot, pos, true, true)),
+            Atom::StateInc { slot } => self.state_counter(slot, 1, pos),
+            Atom::StateDec { slot } => self.state_counter(slot, -1, pos),
+            Atom::StateCount { slot, value } => {
+                let current = match self.state.get(slot) {
+                    None => 0i64,
+                    Some(StateValue::Counter(current)) => *current,
+                    Some(_) => return Ok(None),
+                };
+                if current == *value {
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::StateCopy { src, dst } => {
+                let Some(value) = self.state.get(src).cloned() else {
+                    return Ok(None);
+                };
+                self.state.store(dst, value);
+                Ok(Some((pos, self.nil_node())))
+            }
+            Atom::StateEq { slot, value } => {
+                let matched = self
+                    .state
+                    .state_text(slot, self.input)
+                    .as_deref()
+                    .is_some_and(|actual| actual == value.as_str());
+                if matched {
+                    Ok(Some((pos, self.nil_node())))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::StateMatch { slot, ascii } => {
+                let Some(expected) = self.state.state_text(slot, self.input) else {
+                    return Ok(None);
+                };
+                let bytes = self.input.as_bytes();
+                let length = expected.len();
+                let matched = if *ascii {
+                    pos.checked_add(length)
+                        .and_then(|end| bytes.get(pos..end))
+                        .is_some_and(|actual| actual.eq_ignore_ascii_case(expected.as_bytes()))
+                } else {
+                    bytes
+                        .get(pos..)
+                        .is_some_and(|rest| rest.starts_with(expected.as_bytes()))
+                };
+                if matched {
+                    let node = self.arena.alloc(NodeData::InputRef {
+                        offset: pos,
+                        length,
+                    });
+                    Ok(Some((pos + length, node)))
+                } else {
+                    Ok(None)
+                }
+            }
+            Atom::StateSwitch {
+                slot,
+                arms,
+                default,
+            } => {
+                let Some(current) = self.state.state_text(slot, self.input) else {
+                    return Ok(None);
+                };
+                let mut target = None;
+                for (value, atom) in arms {
+                    if value == current.as_str() {
+                        target = Some(*atom);
+                        break;
+                    }
+                }
+                let target = target.or(*default);
+                match target {
+                    Some(atom) => self.match_atom(atom, pos, consume_all),
+                    None => Ok(None),
+                }
+            }
+        }
+    }
+
+    fn match_str(&mut self, pattern: &str, pos: usize) -> Option<(usize, NodeId)> {
+        let bytes = self.input.as_bytes();
+        let end = pos.checked_add(pattern.len())?;
+        if end > bytes.len() || &bytes[pos..end] != pattern.as_bytes() {
+            return None;
+        }
+        let node = self.arena.alloc(NodeData::InputRef {
+            offset: pos,
+            length: pattern.len(),
+        });
+        Some((end, node))
+    }
+
+    fn match_class(&mut self, class_id: usize, pos: usize) -> Option<(usize, NodeId)> {
+        let char_classes = self.char_classes;
+        let ranges = char_classes.get(class_id)?;
+        self.match_ranges(ranges, pos)
+    }
+
+    fn match_ranges(&mut self, ranges: &[(u32, u32)], pos: usize) -> Option<(usize, NodeId)> {
+        let rest = self.input.get(pos..)?;
+        let character = rest.chars().next()?;
+        let code = character as u32;
+        if !ranges
+            .iter()
+            .any(|&(start, end)| start <= code && code <= end)
+        {
+            return None;
+        }
+        let length = character.len_utf8();
+        let node = self.arena.alloc(NodeData::InputRef {
+            offset: pos,
+            length,
+        });
+        Some((pos + length, node))
+    }
+
+    fn match_class_seq(&mut self, classes: &[usize], pos: usize) -> Option<(usize, NodeId)> {
+        let mut current = pos;
+        let char_classes = self.char_classes;
+        for &class_id in classes {
+            let ranges = char_classes.get(class_id)?;
+            let (end, _) = self.match_ranges(ranges, current)?;
+            current = end;
+        }
+        let node = self.arena.alloc(NodeData::InputRef {
+            offset: pos,
+            length: current - pos,
+        });
+        Some((current, node))
+    }
+
+    fn class_matches_char(&self, class_id: usize, character: char) -> bool {
+        let code = character as u32;
+        self.char_classes.get(class_id).is_some_and(|ranges| {
+            ranges
+                .iter()
+                .any(|&(start, end)| start <= code && code <= end)
+        })
+    }
+
+    fn match_classes_ending_at(&self, pos: usize, classes: &[usize]) -> bool {
+        let Some(prefix) = self.input.get(..pos) else {
+            return false;
+        };
+        let mut characters = prefix.chars().rev();
+        for &class_id in classes.iter().rev() {
+            let Some(character) = characters.next() else {
+                return false;
+            };
+            if !self.class_matches_char(class_id, character) {
+                return false;
+            }
+        }
+        true
+    }
+
+    fn state_stack_op(
+        &mut self,
+        slot: &str,
+        pos: usize,
+        shift: bool,
+        remove: bool,
+    ) -> Option<(usize, NodeId)> {
+        let items = match self.state.get(slot) {
+            Some(StateValue::Stack(items)) if !items.is_empty() => items.clone(),
+            _ => return None,
+        };
+        let expected = if shift {
+            items.first()?.clone()
+        } else {
+            items.last()?.clone()
+        };
+        let rest = self.input.as_bytes().get(pos..)?;
+        if !rest.starts_with(expected.as_bytes()) {
+            return None;
+        }
+        let length = expected.len();
+        if remove {
+            let mut remaining = items;
+            if shift {
+                remaining.remove(0);
+            } else {
+                remaining.pop();
+            }
+            self.state.store(slot, StateValue::Stack(remaining));
+        }
+        let node = self.arena.alloc(NodeData::InputRef {
+            offset: pos,
+            length,
+        });
+        Some((pos + length, node))
+    }
+
+    fn state_counter(
+        &mut self,
+        slot: &str,
+        delta: i64,
+        pos: usize,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        let current = match self.state.get(slot) {
+            None => 0i64,
+            Some(StateValue::Counter(current)) => *current,
+            Some(_) => return Ok(None),
+        };
+        let Some(next) = current.checked_add(delta) else {
+            return Err(Error::unsupported(
+                "state-counter-overflow",
+                format!("state counter {slot:?} overflowed"),
+            ));
+        };
+        self.state.store(slot, StateValue::Counter(next));
+        Ok(Some((pos, self.nil_node())))
+    }
+
+    fn match_repetition(
+        &mut self,
+        atom: usize,
+        min: usize,
+        max: Option<usize>,
+        tag: RepetitionTag,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        if self.stateful {
+            self.state.push_scope()?;
+        }
+        let mut current = pos;
+        let mut count = 0usize;
+        let mut items: Vec<NodeId> = Vec::new();
+        while max.is_none_or(|max_count| count < max_count) {
+            if self.stateful {
+                if let Err(error) = self.state.push_scope() {
+                    self.state.pop_scope();
+                    return Err(error);
+                }
+            }
+            match self.match_atom(atom, current, false) {
+                Ok(Some((end, node))) => {
+                    if self.stateful {
+                        self.state.commit_scope();
+                    }
+                    let progressed = end != current;
+                    items.push(node);
+                    current = end;
+                    count += 1;
+                    if !progressed {
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                    break;
+                }
+                Err(error) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                        self.state.pop_scope();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if count < min {
+            if self.stateful {
+                self.state.pop_scope();
+            }
+            return Ok(None);
+        }
+        if self.stateful {
+            self.state.commit_scope();
+        }
+        if consume_all && current != self.input.len() {
+            return Ok(None);
+        }
+        if tag == RepetitionTag::Maybe && items.len() == 1 {
+            let value = items.pop().expect("one item");
+            return Ok(Some((current, value)));
+        }
+        let tag_name = match tag {
+            RepetitionTag::Repetition => ":repetition",
+            RepetitionTag::Maybe => ":maybe",
+        };
+        self.interner.intern_string_index(tag_name);
+        let tag_node = self.tag_node(tag_name);
+        let mut tagged = Vec::with_capacity(items.len() + 1);
+        tagged.push(tag_node);
+        tagged.extend(items);
+        let node = self.arena.alloc(NodeData::Array { items: tagged });
+        Ok(Some((current, node)))
+    }
+
+    fn lazy_spine(&self, atom_id: usize) -> Option<LazySpine> {
+        let mut id = atom_id;
+        let mut names: Vec<String> = Vec::new();
+        let atoms = self.atoms;
+        for _ in 0..64 {
+            match atoms.get(id)? {
+                Atom::Entity { atom } => id = *atom,
+                Atom::Named { name, atom } => {
+                    names.push(name.clone());
+                    id = *atom;
+                }
+                Atom::LazyRepetition {
+                    atom,
+                    min,
+                    max,
+                    maybe,
+                } => {
+                    return Some(LazySpine {
+                        body: *atom,
+                        min: *min,
+                        max: *max,
+                        tag: if *maybe {
+                            RepetitionTag::Maybe
+                        } else {
+                            RepetitionTag::Repetition
+                        },
+                        names,
+                    });
+                }
+                _ => return None,
+            }
+        }
+        None
+    }
+
+    fn build_lazy_rep_value(&mut self, tag: RepetitionTag, items: &[NodeId]) -> NodeId {
+        if tag == RepetitionTag::Maybe && items.len() == 1 {
+            return items[0];
+        }
+        let tag_name = match tag {
+            RepetitionTag::Repetition => ":repetition",
+            RepetitionTag::Maybe => ":maybe",
+        };
+        self.interner.intern_string_index(tag_name);
+        let tag_node = self.tag_node(tag_name);
+        let mut tagged = Vec::with_capacity(items.len() + 1);
+        tagged.push(tag_node);
+        tagged.extend_from_slice(items);
+        self.arena.alloc(NodeData::Array { items: tagged })
+    }
+
+    fn wrap_lazy_named(&mut self, names: &[String], mut value: NodeId) -> NodeId {
+        for name in names.iter().rev() {
+            let key = self.interner.store_hash_key(name);
+            value = self.arena.alloc(NodeData::Hash {
+                pairs: vec![(key, value)],
+            });
+        }
+        value
+    }
+
+    fn match_sequence_lazy(
+        &mut self,
+        atoms: &[usize],
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        if self.stateful {
+            self.state.push_scope()?;
+        }
+        let outcome = (|| -> Result<Option<(usize, NodeId)>, Error> {
+            let Some((values, end_pos)) = self.match_lazy_range(atoms, 0, pos, consume_all)? else {
+                return Ok(None);
+            };
+            self.interner.intern_string_index(":sequence");
+            let tag = self.tag_node(":sequence");
+            let mut tagged = Vec::with_capacity(values.len() + 1);
+            tagged.push(tag);
+            tagged.extend(values);
+            let node = self.arena.alloc(NodeData::Array { items: tagged });
+            Ok(Some((end_pos, node)))
+        })();
+        if self.stateful {
+            match &outcome {
+                Ok(Some(_)) => self.state.commit_scope(),
+                _ => self.state.pop_scope(),
+            }
+        }
+        outcome
+    }
+
+    fn match_lazy_range(
+        &mut self,
+        atoms: &[usize],
+        idx: usize,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(Vec<NodeId>, usize)>, Error> {
+        if idx >= atoms.len() {
+            if consume_all && pos != self.input.len() {
+                return Ok(None);
+            }
+            return Ok(Some((Vec::new(), pos)));
+        }
+        if let Some(spine) = self.lazy_spine(atoms[idx]) {
+            return self.match_lazy_element(atoms, idx, &spine, pos, consume_all);
+        }
+        let last = idx + 1 == atoms.len();
+        let Some((end, node)) = self.match_atom(atoms[idx], pos, consume_all && last)? else {
+            return Ok(None);
+        };
+        let Some((mut rest, end_pos)) = self.match_lazy_range(atoms, idx + 1, end, consume_all)?
+        else {
+            return Ok(None);
+        };
+        let mut values = Vec::with_capacity(rest.len() + 1);
+        values.push(node);
+        values.append(&mut rest);
+        Ok(Some((values, end_pos)))
+    }
+
+    fn match_lazy_element(
+        &mut self,
+        atoms: &[usize],
+        idx: usize,
+        spine: &LazySpine,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(Vec<NodeId>, usize)>, Error> {
+        let mut values: Vec<NodeId> = Vec::new();
+        let mut positions: Vec<usize> = vec![pos];
+        let mut zero_width_stopped = false;
+
+        while values.len() < spine.min {
+            let iteration_start = *positions.last().unwrap_or(&pos);
+            if self.stateful {
+                self.state.push_scope()?;
+            }
+            match self.match_atom(spine.body, iteration_start, false) {
+                Ok(Some((end, node))) => {
+                    if self.stateful {
+                        self.state.commit_scope();
+                    }
+                    let progressed = end != iteration_start;
+                    values.push(node);
+                    positions.push(end);
+                    if !progressed {
+                        zero_width_stopped = true;
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                    return Ok(None);
+                }
+                Err(error) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        if values.len() < spine.min {
+            return Ok(None);
+        }
+
+        let mut k = values.len();
+        loop {
+            let rep_value = self.build_lazy_rep_value(spine.tag, &values);
+            let wrapped = self.wrap_lazy_named(&spine.names, rep_value);
+            let attempt_pos = positions[k];
+            if self.stateful {
+                self.state.push_scope()?;
+            }
+            match self.match_lazy_range(atoms, idx + 1, attempt_pos, consume_all) {
+                Ok(Some((mut rest_values, end_pos))) => {
+                    if self.stateful {
+                        self.state.commit_scope();
+                    }
+                    let mut out = Vec::with_capacity(rest_values.len() + 1);
+                    out.push(wrapped);
+                    out.append(&mut rest_values);
+                    return Ok(Some((out, end_pos)));
+                }
+                Ok(None) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                }
+                Err(error) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                    return Err(error);
+                }
+            }
+
+            if spine.max.is_some_and(|max| k >= max) {
+                break;
+            }
+            if zero_width_stopped {
+                break;
+            }
+
+            let prev = positions[k];
+            if self.stateful {
+                self.state.push_scope()?;
+            }
+            match self.match_atom(spine.body, prev, false) {
+                Ok(Some((end, node))) => {
+                    if self.stateful {
+                        self.state.commit_scope();
+                    }
+                    let progressed = end != prev;
+                    values.push(node);
+                    positions.push(end);
+                    k += 1;
+                    if !progressed {
+                        zero_width_stopped = true;
+                    }
+                }
+                Ok(None) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                    break;
+                }
+                Err(error) => {
+                    if self.stateful {
+                        self.state.pop_scope();
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        Ok(None)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parslet-compatible tree transformation (ported from parsanol's
+// portable::parslet_transform; byte-compatible shape leaf extraction)
+// ---------------------------------------------------------------------------
+
+fn is_tag_node(arena: &AstArena, node: NodeId, input: &str) -> bool {
+    match arena.get(node) {
+        NodeData::Str(text) => text.starts_with(':'),
+        NodeData::InputRef { offset, length } => input
+            .get(*offset..*offset + *length)
+            .is_some_and(|text| text.starts_with(':')),
+        _ => false,
+    }
+}
+
+fn tag_text(arena: &AstArena, node: NodeId, input: &str) -> String {
+    match arena.get(node) {
+        NodeData::Str(text) => text.clone(),
+        NodeData::InputRef { offset, length } => input
+            .get(*offset..*offset + *length)
+            .unwrap_or("")
+            .to_string(),
+        _ => String::new(),
+    }
+}
+
+fn is_tagged_with(arena: &AstArena, node: NodeId, tag: &str, input: &str) -> bool {
+    match arena.get(node) {
+        NodeData::Array { items } if !items.is_empty() => {
+            is_tag_node(arena, items[0], input) && tag_text(arena, items[0], input) == tag
+        }
+        _ => false,
+    }
+}
+
+fn is_empty_string_node(arena: &AstArena, node: NodeId) -> bool {
+    match arena.get(node) {
+        NodeData::InputRef { length, .. } => *length == 0,
+        NodeData::Str(text) => text.is_empty(),
+        _ => false,
+    }
+}
+
+fn array_items_of(arena: &AstArena, node: NodeId) -> Option<&[NodeId]> {
+    match arena.get(node) {
+        NodeData::Array { items } => Some(items),
+        _ => None,
+    }
+}
+
+fn is_hash_with_key(arena: &AstArena, node: NodeId, key: &str) -> bool {
+    match arena.get(node) {
+        NodeData::Hash { pairs } => pairs.len() == 1 && pairs[0].0.text == key,
+        _ => false,
+    }
+}
+
+fn all_items_hash_with_key(arena: &AstArena, items: &[NodeId], key: &str) -> bool {
+    !items.is_empty() && items.iter().all(|&item| is_hash_with_key(arena, item, key))
+}
+
+fn get_single_key(arena: &AstArena, node: NodeId) -> Option<usize> {
+    match arena.get(node) {
+        NodeData::Hash { pairs } if pairs.len() == 1 => Some(pairs[0].0.id),
+        _ => None,
+    }
+}
+
+fn raw_value_is_absent_maybe(arena: &AstArena, value: NodeId, input: &str) -> bool {
+    is_tagged_with(arena, value, ":maybe", input)
+        && array_items_of(arena, value)
+            .is_some_and(|items| items.iter().all(|&item| is_tag_node(arena, item, input)))
+}
+
+fn wrap_with_key(
+    arena: &mut AstArena,
+    interner: &mut Interner,
+    key: &str,
+    value: NodeId,
+) -> NodeId {
+    let key = interner.store_hash_key(key);
+    arena.alloc(NodeData::Hash {
+        pairs: vec![(key, value)],
+    })
+}
+
+fn store_array_node(arena: &mut AstArena, items: &[NodeId]) -> NodeId {
+    arena.alloc(NodeData::Array {
+        items: items.to_vec(),
+    })
+}
+
+fn to_parslet_compatible(
+    node: NodeId,
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    to_parslet_compatible_in(node, input, false, arena, interner)
+}
+
+fn to_parslet_compatible_in(
+    node: NodeId,
+    input: &str,
+    named: bool,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    let data = arena.get(node).clone();
+    match data {
+        NodeData::Array { items } => {
+            let (tag_kind, content): (Option<String>, Vec<NodeId>) = match items.split_first() {
+                Some((first, rest)) if is_tag_node(arena, *first, input) => {
+                    (Some(tag_text(arena, *first, input)), rest.to_vec())
+                }
+                _ => (None, items),
+            };
+            match tag_kind.as_deref() {
+                Some(":maybe") => {
+                    if content.is_empty() {
+                        return interner.intern_string(arena, "");
+                    }
+                    return to_parslet_compatible_in(content[0], input, false, arena, interner);
+                }
+                Some(":repetition") => {
+                    if content.is_empty() {
+                        if named {
+                            return store_array_node(arena, &[]);
+                        }
+                        return interner.intern_string(arena, "");
+                    }
+                    let transformed_items: Vec<NodeId> = content
+                        .iter()
+                        .map(|&item| to_parslet_compatible_in(item, input, false, arena, interner))
+                        .collect();
+                    return flatten_repetition(&transformed_items, input, arena, interner);
+                }
+                Some(tag) if tag != ":repetition" && tag != ":maybe" && content.is_empty() => {
+                    return interner.intern_string(arena, "");
+                }
+                _ => {}
+            }
+            let transformed_items: Vec<NodeId> = content
+                .iter()
+                .map(|&item| to_parslet_compatible_in(item, input, false, arena, interner))
+                .collect();
+            flatten_sequence(&transformed_items, input, arena, interner)
+        }
+        NodeData::Hash { pairs } => {
+            if pairs.len() == 1 {
+                let key = &pairs[0].0;
+                transform_single_key_hash(&key.text, pairs[0].1, input, arena, interner)
+            } else {
+                transform_multi_key_hash(&pairs, input, arena, interner)
+            }
+        }
+        _ => node,
+    }
+}
+
+fn flatten_repetition(
+    items: &[NodeId],
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    let mut flat: Vec<NodeId> = Vec::with_capacity(items.len());
+    for &item in items {
+        match arena.get(item).clone() {
+            NodeData::Array { items: nested } => flat.extend(nested),
+            _ => flat.push(item),
+        }
+    }
+    if flat.is_empty() {
+        return store_array_node(arena, &[]);
+    }
+    if flat
+        .iter()
+        .any(|&item| matches!(arena.get(item), NodeData::Hash { .. }))
+    {
+        let hashes: Vec<NodeId> = flat
+            .into_iter()
+            .filter(|&item| matches!(arena.get(item), NodeData::Hash { .. }))
+            .collect();
+        return store_array_node(arena, &hashes);
+    }
+    let mut string_parts: Vec<String> = Vec::with_capacity(flat.len());
+    let mut first_input_offset: Option<usize> = None;
+    let mut next_expected: Option<usize> = None;
+    let mut contiguous = true;
+    for &item in &flat {
+        match arena.get(item).clone() {
+            NodeData::InputRef { offset, length } => {
+                if first_input_offset.is_none() {
+                    first_input_offset = Some(offset);
+                }
+                if next_expected.is_some_and(|expected| expected != offset) {
+                    contiguous = false;
+                }
+                next_expected = Some(offset + length);
+                if let Some(text) = input.get(offset..offset + length) {
+                    string_parts.push(text.to_string());
+                }
+            }
+            NodeData::Str(text) => {
+                if !text.starts_with(':') {
+                    if !text.is_empty() {
+                        contiguous = false;
+                    }
+                    string_parts.push(text);
+                }
+            }
+            _ => return store_array_node(arena, &flat),
+        }
+    }
+    join_string_parts(
+        arena,
+        interner,
+        &string_parts,
+        first_input_offset,
+        contiguous,
+    )
+}
+
+fn join_string_parts(
+    arena: &mut AstArena,
+    interner: &mut Interner,
+    string_parts: &[String],
+    first_input_offset: Option<usize>,
+    contiguous: bool,
+) -> NodeId {
+    if string_parts.len() == 1 {
+        if let Some(offset) = first_input_offset {
+            return interner.intern_string_with_offset(arena, &string_parts[0], offset);
+        }
+        return interner.intern_string(arena, &string_parts[0]);
+    }
+    let joined: String = string_parts.concat();
+    match (contiguous, first_input_offset) {
+        (true, Some(offset)) => interner.intern_string_with_offset(arena, &joined, offset),
+        _ => interner.intern_string(arena, &joined),
+    }
+}
+
+fn transform_single_key_hash(
+    key: &str,
+    value: NodeId,
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    if raw_value_is_absent_maybe(arena, value, input) {
+        let nil = arena.alloc(NodeData::Nil);
+        return wrap_with_key(arena, interner, key, nil);
+    }
+    let transformed = to_parslet_compatible_in(value, input, true, arena, interner);
+    let is_tagged_repetition = is_tagged_with(arena, value, ":repetition", input);
+    let is_raw_array_repetition = array_items_of(arena, value)
+        .map(|items| {
+            let content: Vec<NodeId> = items
+                .iter()
+                .filter(|&&item| !is_tag_node(arena, item, input))
+                .copied()
+                .collect();
+            all_items_hash_with_key(arena, &content, key)
+        })
+        .unwrap_or(false);
+    let is_empty_repetition =
+        matches!(arena.get(value), NodeData::Array { items } if items.is_empty());
+    let is_transformed_repetition = array_items_of(arena, transformed)
+        .map(|items| all_items_hash_with_key(arena, items, key))
+        .unwrap_or(false);
+    let is_repetition = is_tagged_repetition
+        || is_raw_array_repetition
+        || is_transformed_repetition
+        || is_empty_repetition;
+    if is_repetition {
+        transform_repetition_value(arena, interner, key, transformed)
+    } else if matches!(arena.get(transformed), NodeData::Array { .. }) {
+        transform_array_value(arena, interner, key, transformed)
+    } else {
+        wrap_with_key(arena, interner, key, transformed)
+    }
+}
+
+fn transform_repetition_value(
+    arena: &mut AstArena,
+    interner: &mut Interner,
+    key: &str,
+    transformed: NodeId,
+) -> NodeId {
+    let data = arena.get(transformed).clone();
+    let replacement = match data {
+        NodeData::Array { items } => {
+            if items.is_empty() {
+                Some(store_array_node(arena, &[]))
+            } else if items
+                .iter()
+                .all(|&item| matches!(arena.get(item), NodeData::Hash { .. }))
+            {
+                None
+            } else {
+                let rewrapped: Vec<NodeId> = items
+                    .iter()
+                    .map(|&item| wrap_with_key(arena, interner, key, item))
+                    .collect();
+                Some(store_array_node(arena, &rewrapped))
+            }
+        }
+        _ if is_empty_string_node(arena, transformed) => Some(store_array_node(arena, &[])),
+        _ => None,
+    };
+    let result = replacement.unwrap_or(transformed);
+    wrap_with_key(arena, interner, key, result)
+}
+
+fn transform_array_value(
+    arena: &mut AstArena,
+    interner: &mut Interner,
+    key: &str,
+    transformed: NodeId,
+) -> NodeId {
+    let is_empty_array =
+        matches!(arena.get(transformed), NodeData::Array { items } if items.is_empty());
+    let value = if is_empty_array {
+        interner.intern_string(arena, "")
+    } else {
+        transformed
+    };
+    wrap_with_key(arena, interner, key, value)
+}
+
+fn transform_multi_key_hash(
+    pairs: &[(Key, NodeId)],
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    let mut transformed_values: Vec<NodeId> = Vec::with_capacity(pairs.len());
+    for (_, value) in pairs {
+        let value = *value;
+        let transformed_value = if raw_value_is_absent_maybe(arena, value, input) {
+            arena.alloc(NodeData::Nil)
+        } else {
+            to_parslet_compatible_in(value, input, true, arena, interner)
+        };
+        transformed_values.push(transformed_value);
+    }
+    let out_pairs: Vec<(Key, NodeId)> = pairs
+        .iter()
+        .zip(transformed_values)
+        .map(|((key, _), value)| (interner.store_hash_key(&key.text), value))
+        .collect();
+    arena.alloc(NodeData::Hash { pairs: out_pairs })
+}
+
+fn count_keys_in_item(arena: &AstArena, item: NodeId, counts: &mut FastMap<usize, usize>) {
+    match arena.get(item) {
+        NodeData::Hash { pairs } => {
+            for (key, _) in pairs {
+                *counts.entry(key.id).or_insert(0) += 1;
+            }
+        }
+        NodeData::Array { items } => {
+            for &nested in items {
+                count_keys_in_item(arena, nested, counts);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn flatten_sequence(
+    items: &[NodeId],
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    if items.is_empty() {
+        return store_array_node(arena, &[]);
+    }
+    if items
+        .iter()
+        .any(|&item| matches!(arena.get(item), NodeData::Array { .. } | NodeData::Nil))
+    {
+        return fold_sequence_ruby(items, input, arena, interner);
+    }
+    if items.len() == 1 {
+        if matches!(arena.get(items[0]), NodeData::Hash { .. }) {
+            return store_array_node(arena, items);
+        }
+        return items[0];
+    }
+
+    let mut key_counts: FastMap<usize, usize> = FastMap::default();
+    for &item in items {
+        count_keys_in_item(arena, item, &mut key_counts);
+    }
+    let has_repetition = key_counts.values().any(|&count| count > 1);
+    if has_repetition {
+        let mut flat_items: Vec<NodeId> = Vec::new();
+        for &item in items {
+            match arena.get(item).clone() {
+                NodeData::Array { items: nested } => flat_items.extend(nested),
+                _ => flat_items.push(item),
+            }
+        }
+        return store_array_node(arena, &flat_items);
+    }
+
+    let mut merged_hash: Vec<(Key, NodeId)> = Vec::new();
+    let mut string_parts: Vec<String> = Vec::new();
+    let mut first_input_offset: Option<usize> = None;
+    let mut next_expected: Option<usize> = None;
+    let mut contiguous = true;
+    let mut hash_count = 0usize;
+    let mut total_items = 0usize;
+
+    for &item in items {
+        match arena.get(item).clone() {
+            NodeData::Hash { pairs } => {
+                for (key, value) in pairs {
+                    if let Some(position) = merged_hash
+                        .iter()
+                        .position(|(existing, _)| existing.id == key.id)
+                    {
+                        merged_hash[position] = (key, value);
+                    } else {
+                        merged_hash.push((key, value));
+                    }
+                }
+                hash_count += 1;
+                total_items += 1;
+            }
+            NodeData::InputRef { offset, length } => {
+                if first_input_offset.is_none() {
+                    first_input_offset = Some(offset);
+                }
+                if next_expected.is_some_and(|expected| expected != offset) {
+                    contiguous = false;
+                }
+                next_expected = Some(offset + length);
+                if let Some(text) = input.get(offset..offset + length) {
+                    string_parts.push(text.to_string());
+                }
+                total_items += 1;
+            }
+            NodeData::Str(text) => {
+                if !text.starts_with(':') {
+                    string_parts.push(text);
+                }
+                total_items += 1;
+            }
+            NodeData::Array { .. } => {}
+            NodeData::Nil => {}
+        }
+    }
+
+    if hash_count == total_items && hash_count > 1 {
+        if let Some(first_key) = get_single_key(arena, items[0]) {
+            let all_same_key = items
+                .iter()
+                .all(|&item| get_single_key(arena, item) == Some(first_key));
+            if all_same_key {
+                return store_array_node(arena, items);
+            }
+        }
+    }
+
+    if !merged_hash.is_empty() {
+        return arena.alloc(NodeData::Hash { pairs: merged_hash });
+    }
+
+    if !string_parts.is_empty() {
+        return join_string_parts(
+            arena,
+            interner,
+            &string_parts,
+            first_input_offset,
+            contiguous,
+        );
+    }
+
+    if total_items == 0 {
+        return store_array_node(arena, &[]);
+    }
+
+    if items.len() == 1 {
+        items[0]
+    } else {
+        store_array_node(arena, items)
+    }
+}
+
+fn fold_sequence_ruby(
+    items: &[NodeId],
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    let mut acc: Option<NodeId> = None;
+    for &item in items {
+        if matches!(arena.get(item), NodeData::Nil) {
+            continue;
+        }
+        if matches!(arena.get(item), NodeData::Array { items } if items.is_empty()) {
+            continue;
+        }
+        acc = Some(match acc {
+            None => item,
+            Some(left) => merge_fold_ruby(left, item, input, arena, interner),
+        });
+    }
+    match acc {
+        Some(node) => node,
+        None => interner.intern_string(arena, ""),
+    }
+}
+
+fn is_stringlike_data(data: &NodeData) -> bool {
+    match data {
+        NodeData::InputRef { .. } => true,
+        NodeData::Str(text) => !text.starts_with(':'),
+        _ => false,
+    }
+}
+
+fn stringlike_data_text(data: &NodeData, input: &str) -> (String, Option<usize>) {
+    match data {
+        NodeData::InputRef { offset, length } => {
+            let text = input
+                .get(*offset..*offset + *length)
+                .unwrap_or("")
+                .to_string();
+            (text, Some(*offset))
+        }
+        NodeData::Str(text) => (text.clone(), None),
+        _ => (String::new(), None),
+    }
+}
+
+fn merge_hash_pairs(left: &[(Key, NodeId)], right: &[(Key, NodeId)]) -> Vec<(Key, NodeId)> {
+    let mut merged: Vec<(Key, NodeId)> = left.to_vec();
+    for (key, value) in right {
+        if let Some(position) = merged
+            .iter()
+            .position(|(existing, _)| existing.id == key.id)
+        {
+            merged[position] = (key.clone(), *value);
+        } else {
+            merged.push((key.clone(), *value));
+        }
+    }
+    merged
+}
+
+fn merge_fold_ruby(
+    left: NodeId,
+    right: NodeId,
+    input: &str,
+    arena: &mut AstArena,
+    interner: &mut Interner,
+) -> NodeId {
+    let left_data = arena.get(left).clone();
+    let right_data = arena.get(right).clone();
+    match (left_data, right_data) {
+        (NodeData::Hash { pairs: left_pairs }, NodeData::Hash { pairs: right_pairs }) => arena
+            .alloc(NodeData::Hash {
+                pairs: merge_hash_pairs(&left_pairs, &right_pairs),
+            }),
+        (
+            NodeData::Array {
+                items: mut left_items,
+            },
+            NodeData::Array { items: right_items },
+        ) => {
+            left_items.extend(right_items);
+            arena.alloc(NodeData::Array { items: left_items })
+        }
+        (NodeData::Hash { pairs: left_pairs }, NodeData::Array { items: right_items }) => {
+            let mut out = Vec::with_capacity(right_items.len() + 1);
+            out.push(arena.alloc(NodeData::Hash { pairs: left_pairs }));
+            out.extend(right_items);
+            arena.alloc(NodeData::Array { items: out })
+        }
+        (NodeData::Array { items: left_items }, NodeData::Hash { pairs: right_pairs }) => {
+            let mut out = left_items;
+            out.push(arena.alloc(NodeData::Hash { pairs: right_pairs }));
+            arena.alloc(NodeData::Array { items: out })
+        }
+        (left_data, right_data) => {
+            let left_is_container =
+                matches!(&left_data, NodeData::Hash { .. } | NodeData::Array { .. });
+            let right_is_container =
+                matches!(&right_data, NodeData::Hash { .. } | NodeData::Array { .. });
+            let left_stringlike = is_stringlike_data(&left_data);
+            let right_stringlike = is_stringlike_data(&right_data);
+            if left_is_container && right_stringlike {
+                return left;
+            }
+            if left_stringlike && right_is_container {
+                return right;
+            }
+            if left_stringlike && right_stringlike {
+                let (left_text, _) = stringlike_data_text(&left_data, input);
+                let (right_text, _) = stringlike_data_text(&right_data, input);
+                let left_ref = match &left_data {
+                    NodeData::InputRef { offset, length } => Some((*offset, *length)),
+                    _ => None,
+                };
+                let right_ref = match &right_data {
+                    NodeData::InputRef { offset, length } => Some((*offset, *length)),
+                    _ => None,
+                };
+                return match (left_ref, right_ref) {
+                    (Some((left_offset, left_length)), Some((right_offset, _))) => {
+                        let joined = format!("{left_text}{right_text}");
+                        if left_offset + left_length == right_offset {
+                            interner.intern_string_with_offset(arena, &joined, left_offset)
+                        } else {
+                            interner.intern_string(arena, &joined)
+                        }
+                    }
+                    (Some(_), None) => left,
+                    (None, Some(_)) => right,
+                    (None, None) => {
+                        let joined = format!("{left_text}{right_text}");
+                        interner.intern_string(arena, &joined)
+                    }
+                };
+            }
+            if left_is_container {
+                return left;
+            }
+            if right_is_container {
+                return right;
+            }
+            right
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Leaf extraction and tokenization
+// ---------------------------------------------------------------------------
+
+#[derive(Debug, Clone)]
+struct Leaf {
+    offset: usize,
+    length: usize,
+    path: String,
+    capture: String,
+}
+
+fn collect_leaves(
+    arena: &AstArena,
+    node: NodeId,
+    input: &str,
+    path: &mut Vec<String>,
+    out: &mut Vec<Leaf>,
+) {
+    match arena.get(node) {
+        NodeData::InputRef { offset, length } => {
+            let value_len = input.get(*offset..*offset + *length).map_or(0, str::len);
+            let capture = path.last().cloned().unwrap_or_default();
+            out.push(Leaf {
+                offset: *offset,
+                length: value_len,
+                path: path.join("."),
+                capture,
+            });
+        }
+        NodeData::Array { items } => {
+            for &item in items {
+                collect_leaves(arena, item, input, path, out);
+            }
+        }
+        NodeData::Hash { pairs } => {
+            let mut map: std::collections::BTreeMap<&str, NodeId> =
+                std::collections::BTreeMap::new();
+            for (key, value) in pairs {
+                map.insert(key.text.as_str(), *value);
+            }
+            for (key, value) in map {
+                path.push(key.to_string());
+                collect_leaves(arena, value, input, path, out);
+                path.pop();
+            }
+        }
+        NodeData::Nil | NodeData::Str(_) => {}
+    }
+}
+
+#[derive(Debug, Clone)]
+struct WorkToken {
+    offset: usize,
+    length: usize,
+    role: String,
+    modifiers: Vec<String>,
+    language: Option<String>,
+}
+
+struct LineIndex {
+    starts: Vec<usize>,
+    len: usize,
+}
+
+impl LineIndex {
+    fn new(text: &str) -> Self {
+        let mut starts = vec![0usize];
+        for (index, byte) in text.bytes().enumerate() {
+            if byte == b'\n' {
+                starts.push(index + 1);
+            }
+        }
+        Self {
+            starts,
+            len: text.len(),
+        }
+    }
+
+    fn position_of(&self, text: &str, offset: usize) -> (usize, usize) {
+        let mut clamped = offset.min(self.len);
+        while clamped > 0 && !text.is_char_boundary(clamped) {
+            clamped -= 1;
+        }
+        let line = match self.starts.binary_search(&clamped) {
+            Ok(index) => index,
+            Err(index) => index.saturating_sub(1),
+        };
+        let start = self.starts[line];
+        let character = text.get(start..clamped).unwrap_or("").chars().count();
+        (line, character)
+    }
+}
+
+fn resolve_overlaps(
+    leaves: &mut [Leaf],
+    input: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+    base_offset: usize,
+) -> Vec<Leaf> {
+    leaves.sort_by(|a, b| {
+        (a.offset, a.length, &a.path, &a.capture).cmp(&(b.offset, b.length, &b.path, &b.capture))
+    });
+    let mut deduped: Vec<Leaf> = Vec::new();
+    for leaf in leaves.iter().cloned() {
+        if leaf.length == 0 {
+            continue;
+        }
+        if leaf.offset + leaf.length > input.len() {
+            diagnostics.push(Diagnostic::new(
+                "invalid-span",
+                "warning",
+                "parser produced a span outside the input".to_string(),
+                Some(leaf.offset + base_offset),
+            ));
+            continue;
+        }
+        let duplicate = deduped
+            .iter()
+            .any(|existing| existing.offset == leaf.offset && existing.length == leaf.length);
+        if !duplicate {
+            deduped.push(leaf);
+        }
+    }
+    let mut by_length = deduped.clone();
+    by_length.sort_by(|a, b| (a.length, a.offset, &a.path).cmp(&(b.length, b.offset, &b.path)));
+    let mut accepted: Vec<Leaf> = Vec::new();
+    let mut intervals: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    for leaf in by_length {
+        let start = leaf.offset;
+        let end = leaf.offset + leaf.length;
+        let overlaps = {
+            let overlaps_prev = intervals
+                .range(..=start)
+                .next_back()
+                .map(|(_, prev_end)| *prev_end > start)
+                .unwrap_or(false);
+            let overlaps_next = intervals
+                .range(start..)
+                .next()
+                .map(|(next_start, _)| *next_start < end)
+                .unwrap_or(false);
+            overlaps_prev || overlaps_next
+        };
+        if overlaps {
+            continue;
+        }
+        intervals.insert(start, end);
+        accepted.push(leaf);
+    }
+    accepted.sort_by_key(|a| (a.offset, a.length));
+    accepted
+}
+
+fn push_gap(
+    out: &mut Vec<WorkToken>,
+    start: usize,
+    end: usize,
+    input: &str,
+    parsed_ok: bool,
+    defaults: &DefaultsSpec,
+    base_offset: usize,
+    diagnostics: &mut Vec<Diagnostic>,
+) {
+    if end <= start {
+        return;
+    }
+    let Some(text) = input.get(start..end) else {
+        return;
+    };
+    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut run_start = 0usize;
+    let mut run_whitespace: Option<bool> = None;
+    for (index, character) in text.char_indices() {
+        let whitespace = character.is_whitespace();
+        match run_whitespace {
+            None => run_whitespace = Some(whitespace),
+            Some(current) if current != whitespace => {
+                runs.push((run_start, index, current));
+                run_start = index;
+                run_whitespace = Some(whitespace);
+            }
+            _ => {}
+        }
+    }
+    runs.push((run_start, text.len(), run_whitespace.unwrap_or(false)));
+
+    let recovered_modifiers: Vec<String> = {
+        let mut modifiers = defaults.modifiers.clone();
+        if !modifiers.iter().any(|value| value == "recovered") {
+            modifiers.push("recovered".to_string());
+            modifiers.sort();
+        }
+        modifiers
+    };
+
+    for (run_start, run_end, whitespace) in runs {
+        if run_end <= run_start {
+            continue;
+        }
+        let (role, modifiers): (&str, Vec<String>) = if whitespace {
+            (
+                defaults.whitespace_role.as_str(),
+                defaults.modifiers.clone(),
+            )
+        } else if parsed_ok {
+            diagnostics.push(Diagnostic {
+                code: "unparsed-region".to_string(),
+                severity: "warning".to_string(),
+                message: "grammar parse left a non-whitespace span uncovered (unparsed); check for duplicate capture names across nested scopes".to_string(),
+                offset: Some(start + run_start + base_offset),
+                end_offset: Some(start + run_end + base_offset),
+                ..Diagnostic::default()
+            });
+            (defaults.unparsed_role.as_str(), defaults.modifiers.clone())
+        } else {
+            (defaults.invalid_role.as_str(), recovered_modifiers.clone())
+        };
+        out.push(WorkToken {
+            offset: start + run_start + base_offset,
+            length: run_end - run_start,
+            role: role.to_string(),
+            modifiers,
+            language: None,
+        });
+    }
+}
+
+fn resolve_and_order(
+    mut work: Vec<WorkToken>,
+    input: &str,
+    diagnostics: &mut Vec<Diagnostic>,
+) -> Vec<WorkToken> {
+    let _ = input;
+    work.sort_by(|a, b| (a.offset, a.length, &a.role).cmp(&(b.offset, b.length, &b.role)));
+    let mut cursor = 0usize;
+    let mut ordered = Vec::with_capacity(work.len());
+    for token in work {
+        if token.offset < cursor {
+            diagnostics.push(Diagnostic::new(
+                "overlapping-token",
+                "warning",
+                "overlapping token dropped".to_string(),
+                Some(token.offset),
+            ));
+            continue;
+        }
+        if token.offset > cursor {
+            continue;
+        }
+        cursor = token.offset + token.length;
+        ordered.push(token);
+    }
+    ordered
+}
+
+fn delegate(
+    plan: &CompiledPlan,
+    embed: &EmbedSpec,
+    token: &WorkToken,
+    region_input: &str,
+    base_offset: usize,
+    depth: usize,
+    stack: &mut Vec<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+    profile: Option<&mut ProfileAccum>,
+) -> Result<Option<Vec<WorkToken>>, Error> {
+    let next_depth = depth + 1;
+    if next_depth > embed.max_depth || stack.iter().any(|value| value == &embed.language) {
+        diagnostics.push(Diagnostic::new(
+            "embedded-depth-limit",
+            "warning",
+            format!(
+                "embedded language {} not entered: depth/cycle limit reached",
+                embed.language
+            ),
+            Some(token.offset),
+        ));
+        return Ok(None);
+    }
+    if plan.language(&embed.language).is_none() {
+        diagnostics.push(Diagnostic::new(
+            "embedded-language-missing",
+            "warning",
+            format!("embedded language {} is not loaded", embed.language),
+            Some(token.offset),
+        ));
+        return Ok(None);
+    }
+    let relative_start = token.offset - base_offset;
+    let relative_end = relative_start + token.length;
+    let Some(slice) = region_input.get(relative_start..relative_end) else {
+        return Ok(None);
+    };
+    stack.push(embed.language.to_string());
+    let nested = tokenize_region_by_id(
+        plan,
+        &embed.language,
+        &embed.entry,
+        slice,
+        token.offset,
+        next_depth,
+        stack,
+        diagnostics,
+        profile,
+    );
+    stack.pop();
+    match nested {
+        Ok(mut tokens) => {
+            for nested_token in &mut tokens {
+                nested_token.language = Some(embed.language.to_string());
+            }
+            Ok(Some(tokens))
+        }
+        Err(error) if error.is_parse_recovery() => Err(error),
+        Err(error) => {
+            diagnostics.push(Diagnostic::new(
+                "embedded-parse-failed",
+                "warning",
+                error.to_string(),
+                Some(token.offset),
+            ));
+            Ok(None)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tokenize_region(
+    plan: &CompiledPlan,
+    spec: &LanguageSpec,
+    entry: &EntrySpec,
+    input: &str,
+    base_offset: usize,
+    depth: usize,
+    stack: &mut Vec<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+    mut profile: Option<&mut ProfileAccum>,
+) -> Result<Vec<WorkToken>, Error> {
+    let mut parser = Parser::new(input, &entry.atoms, &entry.memo_modes, &plan.char_classes);
+    let parse_start = profile.is_some().then(Instant::now);
+    let raw = parser.parse(entry.root)?;
+    if let (Some(accum), Some(start)) = (profile.as_deref_mut(), parse_start) {
+        accum.parse_ns += start.elapsed().as_nanos();
+    }
+    let binding_start = profile.is_some().then(Instant::now);
+    let mut arena = parser.arena;
+    let mut interner = parser.interner;
+    let Some(raw) = raw else {
+        return Err(Error::unsupported(
+            "parse-recovery",
+            format!(
+                "strict parse failed for {}/{}; parser recovery is outside the generated subset",
+                spec.id, entry.name
+            ),
+        ));
+    };
+    let transformed = to_parslet_compatible(raw, input, &mut arena, &mut interner);
+    let mut leaves = Vec::new();
+    let mut path = Vec::new();
+    collect_leaves(&arena, transformed, input, &mut path, &mut leaves);
+    let accepted = resolve_overlaps(&mut leaves, input, diagnostics, base_offset);
+
+    let mut work: Vec<WorkToken> = Vec::new();
+    let mut covered_until = 0usize;
+    let defaults = &spec.defaults;
+    for leaf in accepted {
+        if leaf.offset > covered_until {
+            push_gap(
+                &mut work,
+                covered_until,
+                leaf.offset,
+                input,
+                true,
+                defaults,
+                base_offset,
+                diagnostics,
+            );
+        }
+        let (role, binding_modifiers) = spec.resolve_binding(&leaf.path, &leaf.capture);
+        let token = WorkToken {
+            offset: leaf.offset + base_offset,
+            length: leaf.length,
+            role: role.to_string(),
+            modifiers: binding_modifiers.to_vec(),
+            language: None,
+        };
+        if let Some(embed) = spec.resolve_embed(&leaf.path, &leaf.capture) {
+            if let Some(replacement) = delegate(
+                plan,
+                embed,
+                &token,
+                input,
+                base_offset,
+                depth,
+                stack,
+                diagnostics,
+                profile.as_deref_mut(),
+            )? {
+                work.extend(replacement);
+                covered_until = leaf.offset + leaf.length;
+                continue;
+            }
+        }
+        work.push(token);
+        covered_until = leaf.offset + leaf.length;
+    }
+    if covered_until < input.len() {
+        push_gap(
+            &mut work,
+            covered_until,
+            input.len(),
+            input,
+            true,
+            defaults,
+            base_offset,
+            diagnostics,
+        );
+    }
+    if let (Some(accum), Some(start)) = (profile.as_deref_mut(), binding_start) {
+        accum.binding_ns += start.elapsed().as_nanos();
+    }
+    Ok(work)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn tokenize_region_by_id(
+    plan: &CompiledPlan,
+    language_id: &str,
+    entry: &str,
+    input: &str,
+    base_offset: usize,
+    depth: usize,
+    stack: &mut Vec<String>,
+    diagnostics: &mut Vec<Diagnostic>,
+    profile: Option<&mut ProfileAccum>,
+) -> Result<Vec<WorkToken>, Error> {
+    let spec = plan.language(language_id).ok_or_else(|| {
+        Error::unsupported(
+            "unknown-language",
+            format!("unknown language: {language_id}"),
+        )
+    })?;
+    let entry_spec = spec
+        .entries
+        .iter()
+        .find(|candidate| candidate.name == entry)
+        .ok_or_else(|| Error::unsupported("unknown-entry", format!("unknown entry: {entry}")))?;
+    tokenize_region(
+        plan,
+        spec,
+        entry_spec,
+        input,
+        base_offset,
+        depth,
+        stack,
+        diagnostics,
+        profile,
+    )
+}
+
+const PLAN_KIND: &str = "semalume.compiled-plan";
+const PLAN_SCHEMA_MAJOR: &str = "1.";
+const PLAN_FORMAT_VERSION: u64 = 1;
+
+fn is_sha256_prefixed(value: &str) -> bool {
+    match value.strip_prefix("sha256:") {
+        Some(hex) => hex.len() == 64 && hex.bytes().all(|byte| byte.is_ascii_hexdigit()),
+        None => false,
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct CompiledPlan {
+    pub kind: String,
+    pub schema_version: String,
+    pub plan_format_version: u32,
+    pub codegen_version: String,
+    pub main_language: String,
+    pub main_entry: String,
+    #[serde(default)]
+    pub sources: Vec<PlanSource>,
+    #[serde(default)]
+    pub char_classes: Vec<Vec<(u32, u32)>>,
+    #[serde(default)]
+    pub languages: Vec<LanguageSpec>,
+    pub checksum: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PlanSource {
+    pub language: String,
+    pub grammar_checksum: String,
+    pub semantics_checksum: String,
+    pub source_hash: String,
+}
+
+impl CompiledPlan {
+    pub fn from_json(text: &str) -> Result<Self, String> {
+        let value: Value = serde_json::from_str(text).map_err(|error| error.to_string())?;
+        let kind = value
+            .get("kind")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiled plan is missing `kind`".to_string())?;
+        if kind != PLAN_KIND {
+            return Err(format!("compiled plan kind {kind:?} is not {PLAN_KIND:?}"));
+        }
+        let schema = value
+            .get("schema_version")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiled plan is missing `schema_version`".to_string())?;
+        if !schema.starts_with(PLAN_SCHEMA_MAJOR) {
+            return Err(format!(
+                "unsupported compiled plan schema_version {schema:?} (supported: {PLAN_SCHEMA_MAJOR}x)"
+            ));
+        }
+        let format = value
+            .get("plan_format_version")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| "compiled plan is missing `plan_format_version`".to_string())?;
+        if format != PLAN_FORMAT_VERSION {
+            return Err(format!(
+                "unsupported compiled plan format version {format} (supported: {PLAN_FORMAT_VERSION})"
+            ));
+        }
+        let stored = value
+            .get("checksum")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "compiled plan is missing `checksum`".to_string())?;
+        let computed = crate::canonical::checksum(&value, &["checksum"]);
+        if stored != computed {
+            return Err(format!(
+                "compiled plan checksum mismatch: stored {stored}, computed {computed}"
+            ));
+        }
+        let mut plan: CompiledPlan =
+            serde_json::from_value(value).map_err(|error| error.to_string())?;
+        plan.finalize()?;
+        Ok(plan)
+    }
+
+    fn finalize(&mut self) -> Result<(), String> {
+        if self.main_language.is_empty() {
+            return Err("compiled plan main_language is empty".to_string());
+        }
+        if self.sources.is_empty() {
+            return Err("compiled plan sources must not be empty".to_string());
+        }
+        for source in &self.sources {
+            if source.language.is_empty() {
+                return Err("compiled plan source has an empty language id".to_string());
+            }
+            for (field, value) in [
+                ("grammar_checksum", &source.grammar_checksum),
+                ("semantics_checksum", &source.semantics_checksum),
+                ("source_hash", &source.source_hash),
+            ] {
+                if !is_sha256_prefixed(value) {
+                    return Err(format!(
+                        "compiled plan source `{}` has invalid {field} `{value}`",
+                        source.language
+                    ));
+                }
+            }
+        }
+        let mut language_ids = std::collections::BTreeSet::new();
+        for language in &mut self.languages {
+            if language.id.is_empty() || !language_ids.insert(language.id.clone()) {
+                return Err(format!(
+                    "compiled plan has empty or duplicate language id `{}`",
+                    language.id
+                ));
+            }
+            language.default_binding_modifiers = {
+                let mut modifiers = language.defaults.modifiers.clone();
+                modifiers.sort();
+                modifiers.dedup();
+                modifiers
+            };
+            let mut entry_names = std::collections::BTreeSet::new();
+            for entry in &mut language.entries {
+                if entry.name.is_empty() || !entry_names.insert(entry.name.clone()) {
+                    return Err(format!(
+                        "language `{}` has empty or duplicate entry `{}`",
+                        language.id, entry.name
+                    ));
+                }
+                if entry.root >= entry.atoms.len() {
+                    return Err(format!(
+                        "language `{}` entry `{}` root {} is out of range",
+                        language.id, entry.name, entry.root
+                    ));
+                }
+                if !entry.memo_modes.is_empty() && entry.memo_modes.len() != entry.atoms.len() {
+                    return Err(format!(
+                        "language `{}` entry `{}` memo_modes length does not match atoms",
+                        language.id, entry.name
+                    ));
+                }
+                validate_atoms(
+                    &format!("{}/{}", language.id, entry.name),
+                    &entry.atoms,
+                    self.char_classes.len(),
+                )?;
+            }
+            if !entry_names.contains(&language.default_entry) {
+                return Err(format!(
+                    "language `{}` default_entry `{}` is not declared",
+                    language.id, language.default_entry
+                ));
+            }
+            for binding in &language.bindings {
+                if binding.kind != "path" && binding.kind != "rule" {
+                    return Err(format!(
+                        "language `{}` has unsupported binding kind `{}`",
+                        language.id, binding.kind
+                    ));
+                }
+            }
+        }
+        let main = self.language(&self.main_language).ok_or_else(|| {
+            format!(
+                "compiled plan main language `{}` is missing",
+                self.main_language
+            )
+        })?;
+        if !main
+            .entries
+            .iter()
+            .any(|entry| entry.name == self.main_entry)
+        {
+            return Err(format!(
+                "compiled plan main entry `{}` is missing from language `{}`",
+                self.main_entry, self.main_language
+            ));
+        }
+        Ok(())
+    }
+
+    pub fn language(&self, id: &str) -> Option<&LanguageSpec> {
+        self.languages.iter().find(|language| language.id == id)
+    }
+
+    /// Validates that the plan covers `language_id` and that its provenance
+    /// matches the sealed language artifact.
+    pub fn validate_for_language(
+        &self,
+        language_id: &str,
+        grammar_checksum: Option<&str>,
+        semantics_checksum: &str,
+        source_hash: Option<&str>,
+    ) -> Result<(), String> {
+        if self.language(language_id).is_none() {
+            return Err(format!(
+                "compiled plan for `{language_id}` does not contain language `{language_id}`"
+            ));
+        }
+        let source = self
+            .sources
+            .iter()
+            .find(|source| source.language == language_id)
+            .ok_or_else(|| {
+                format!("compiled plan sources do not include language `{language_id}`")
+            })?;
+        if source.semantics_checksum != semantics_checksum {
+            return Err(format!(
+                "compiled plan semantics_checksum `{}` does not match language artifact `{semantics_checksum}`",
+                source.semantics_checksum
+            ));
+        }
+        if let Some(expected) = grammar_checksum {
+            if source.grammar_checksum != expected {
+                return Err(format!(
+                    "compiled plan grammar_checksum `{}` does not match language artifact `{expected}`",
+                    source.grammar_checksum
+                ));
+            }
+        }
+        if let Some(expected) = source_hash {
+            if source.source_hash != expected {
+                return Err(format!(
+                    "compiled plan source_hash `{}` does not match language artifact `{expected}`",
+                    source.source_hash
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    pub fn main_language(&self) -> &str {
+        &self.main_language
+    }
+
+    pub fn main_entry(&self) -> &str {
+        &self.main_entry
+    }
+
+    pub fn tokenize(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+    ) -> Result<TokenStream, Error> {
+        self.tokenize_internal(language_id, entry, input, None)
+    }
+
+    /// Tokenizes and reports parse vs shape/binding phase timings.
+    pub fn profile_tokenize(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+    ) -> Result<(TokenStream, TokenizeProfile), Error> {
+        let mut accum = ProfileAccum::default();
+        let stream = self.tokenize_internal(language_id, entry, input, Some(&mut accum))?;
+        Ok((
+            stream,
+            TokenizeProfile {
+                parse_ms: accum.parse_ns as f64 / 1_000_000.0,
+                binding_ms: accum.binding_ns as f64 / 1_000_000.0,
+            },
+        ))
+    }
+
+    fn tokenize_internal(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+        profile: Option<&mut ProfileAccum>,
+    ) -> Result<TokenStream, Error> {
+        let spec = self.language(language_id).ok_or_else(|| {
+            Error::unsupported(
+                "unknown-language",
+                format!("unknown language: {language_id}"),
+            )
+        })?;
+        let entry_name = entry.unwrap_or(spec.default_entry.as_str());
+        let entry_spec = spec
+            .entries
+            .iter()
+            .find(|candidate| candidate.name == entry_name)
+            .ok_or_else(|| {
+                Error::unsupported("unknown-entry", format!("unknown entry: {entry_name}"))
+            })?;
+        let mut diagnostics = Vec::new();
+        let mut stack = vec![language_id.to_string()];
+        let work = tokenize_region(
+            self,
+            spec,
+            entry_spec,
+            input,
+            0,
+            0,
+            &mut stack,
+            &mut diagnostics,
+            profile,
+        )?;
+        let ordered = resolve_and_order(work, input, &mut diagnostics);
+        let index = LineIndex::new(input);
+        let mut tokens = Vec::with_capacity(ordered.len());
+        for raw in ordered {
+            let position = index.position_of(input, raw.offset);
+            tokens.push(Token {
+                offset: raw.offset,
+                length: raw.length,
+                line: position.0 + 1,
+                column: position.1 + 1,
+                role: raw.role,
+                modifiers: raw.modifiers,
+                language: raw.language,
+            });
+        }
+        for diagnostic in &mut diagnostics {
+            if let Some(offset) = diagnostic.offset {
+                let position = index.position_of(input, offset);
+                diagnostic.line = Some(position.0 + 1);
+                diagnostic.column = Some(position.1 + 1);
+            }
+        }
+        Ok(TokenStream {
+            language: language_id.to_string(),
+            entry: entry_name.to_string(),
+            tokens,
+            diagnostics,
+        })
+    }
+}
+
+fn validate_atoms(context: &str, atoms: &[Atom], class_count: usize) -> Result<(), String> {
+    let index_ok = |value: usize| value < atoms.len();
+    let class_ok = |value: usize| value < class_count;
+    for (index, atom) in atoms.iter().enumerate() {
+        let fail = |detail: String| -> Result<(), String> {
+            Err(format!("{context} atom {index}: {detail}"))
+        };
+        match atom {
+            Atom::Str(_) | Atom::Cut => {}
+            Atom::CharClass(class) => {
+                if !class_ok(*class) {
+                    return fail(format!("char class {class} is out of range"));
+                }
+            }
+            Atom::CharSeq(classes) => {
+                for &child in classes {
+                    if !class_ok(child) {
+                        return fail(format!("char class {child} is out of range"));
+                    }
+                }
+            }
+            Atom::Sequence(classes) | Atom::Alternative(classes) => {
+                for &child in classes {
+                    if !index_ok(child) {
+                        return fail(format!("atom reference {child} is out of range"));
+                    }
+                }
+            }
+            Atom::Repetition { atom: child, .. } | Atom::LazyRepetition { atom: child, .. } => {
+                if !index_ok(*child) {
+                    return fail(format!("atom reference {child} is out of range"));
+                }
+            }
+            Atom::Named { atom: child, .. }
+            | Atom::Entity { atom: child }
+            | Atom::Lookahead { atom: child, .. }
+            | Atom::Capture { atom: child, .. }
+            | Atom::Scope { atom: child }
+            | Atom::Ignore { atom: child }
+            | Atom::Trivia { atom: child } => {
+                if !index_ok(*child) {
+                    return fail(format!("atom reference {child} is out of range"));
+                }
+            }
+            Atom::LookbehindLiteral { .. } | Atom::WordBoundary { .. } => {
+                if let Atom::WordBoundary { class, .. } = atom {
+                    if !class_ok(*class) {
+                        return fail(format!("char class {class} is out of range"));
+                    }
+                }
+            }
+            Atom::LookbehindRegex { classes, .. } => {
+                for &class in classes {
+                    if !class_ok(class) {
+                        return fail(format!("char class {class} is out of range"));
+                    }
+                }
+            }
+            Atom::StateSet { expr, .. } | Atom::StatePush { expr, .. } => {
+                if let Some(child) = expr {
+                    if !index_ok(*child) {
+                        return fail(format!("atom reference {child} is out of range"));
+                    }
+                }
+            }
+            Atom::StatePop { .. }
+            | Atom::StatePeek { .. }
+            | Atom::StateShift { .. }
+            | Atom::StateInc { .. }
+            | Atom::StateDec { .. }
+            | Atom::StateCount { .. }
+            | Atom::StateCopy { .. }
+            | Atom::StateEq { .. }
+            | Atom::StateMatch { .. } => {}
+            Atom::StateSwitch { arms, default, .. } => {
+                for (_, child) in arms {
+                    if !index_ok(*child) {
+                        return fail(format!("atom reference {child} is out of range"));
+                    }
+                }
+                if let Some(child) = default {
+                    if !index_ok(*child) {
+                        return fail(format!("atom reference {child} is out of range"));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbedSpec {
+    pub selector: String,
+    #[serde(default)]
+    pub path_selector: bool,
+    pub language: String,
+    pub entry: String,
+    #[serde(default = "default_embed_depth")]
+    pub max_depth: usize,
+}
+
+fn default_embed_depth() -> usize {
+    4
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct BindingSpec {
+    pub kind: String,
+    pub selector: String,
+    pub role: String,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct EntrySpec {
+    pub name: String,
+    pub root: usize,
+    pub atoms: Vec<Atom>,
+    #[serde(default)]
+    pub memo_modes: Vec<u8>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct DefaultsSpec {
+    pub role: String,
+    pub whitespace_role: String,
+    pub unparsed_role: String,
+    #[serde(default = "default_invalid_role")]
+    pub invalid_role: String,
+    #[serde(default)]
+    pub modifiers: Vec<String>,
+}
+
+fn default_invalid_role() -> String {
+    "invalid".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct LanguageSpec {
+    pub id: String,
+    pub entries: Vec<EntrySpec>,
+    pub default_entry: String,
+    pub defaults: DefaultsSpec,
+    #[serde(default)]
+    pub bindings: Vec<BindingSpec>,
+    #[serde(default)]
+    pub embeds: Vec<EmbedSpec>,
+    #[serde(skip)]
+    default_binding_modifiers: Vec<String>,
+}
+
+impl LanguageSpec {
+    fn resolve_binding(&self, path: &str, capture: &str) -> (&str, &[String]) {
+        for binding in &self.bindings {
+            if binding.kind == "path" && binding.selector == path {
+                return (binding.role.as_str(), &binding.modifiers);
+            }
+        }
+        for binding in &self.bindings {
+            if binding.kind == "rule" && binding.selector == capture {
+                return (binding.role.as_str(), &binding.modifiers);
+            }
+        }
+        (self.defaults.role.as_str(), &self.default_binding_modifiers)
+    }
+
+    fn resolve_embed(&self, path: &str, capture: &str) -> Option<&EmbedSpec> {
+        for embed in &self.embeds {
+            let actual = if embed.path_selector { path } else { capture };
+            if embed.selector == actual {
+                return Some(embed);
+            }
+        }
+        None
+    }
+}

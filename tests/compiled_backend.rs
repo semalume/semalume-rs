@@ -1,4 +1,4 @@
-#![cfg(feature = "compiled-json")]
+#![cfg(feature = "compiled")]
 
 use std::path::PathBuf;
 
@@ -69,5 +69,8 @@ fn compiled_json_matches_interpreter_with_fallback() {
         }
     }
     assert!(compiled_ok > 0, "compiled backend never engaged");
-    assert!(fallback > 0, "expected at least one malformed fallback vector");
+    assert!(
+        fallback > 0,
+        "expected at least one malformed fallback vector"
+    );
 }

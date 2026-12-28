@@ -7,7 +7,6 @@ pub mod artifact;
 pub mod bundle;
 pub mod cache;
 pub mod canonical;
-#[cfg(feature = "compiled-json")]
 pub mod compiled;
 pub mod cst;
 pub mod error;
@@ -43,8 +42,7 @@ pub use error::{Result, SemalumeError, ERROR_SCHEMA_VERSION};
 pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChange};
 pub use position::{LineIndex, Position, PositionEncoding, Range};
 pub use semantic_index::{
-    IndexStats, Location, ScopePair, SemanticIndex, SemanticOverlay, TextEdit,
-    LSIF_SCHEMA_VERSION,
+    IndexStats, Location, ScopePair, SemanticIndex, SemanticOverlay, TextEdit, LSIF_SCHEMA_VERSION,
 };
 pub use semantic_lint::{LintDiagnostic, SemanticLintArtifact};
 pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream, TokenizeBackend};

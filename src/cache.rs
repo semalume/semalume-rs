@@ -87,6 +87,7 @@ pub struct ResolvedArtifact {
     pub package: Option<PathBuf>,
     pub grammar: Option<PathBuf>,
     pub semantics: Option<PathBuf>,
+    pub compiled: Option<PathBuf>,
     pub theme: Option<PathBuf>,
     pub formatting: Option<PathBuf>,
 }
@@ -510,6 +511,40 @@ impl Cache {
             }
         }
 
+        let compiled = if let Some(file_ref) = entry.files.get("compiled") {
+            if file_ref.sha256.is_none() {
+                return Err(SemalumeError::InvalidManifest {
+                    kind: "semalume.cache-index".to_string(),
+                    detail: format!(
+                        "language `{}` compiled plan is missing `files.compiled.sha256`",
+                        entry.id
+                    ),
+                });
+            }
+            let (path, bytes) = self.resolve_blob(entry, "compiled", None)?;
+            let text = String::from_utf8(bytes)
+                .map_err(|error| SemalumeError::Io(format!("compiled plan: {error}")))?;
+            let plan = crate::compiled::CompiledPlan::from_json(&text).map_err(|detail| {
+                SemalumeError::InvalidManifest {
+                    kind: "semalume.compiled-plan".to_string(),
+                    detail,
+                }
+            })?;
+            plan.validate_for_language(
+                &entry.id,
+                entry.grammar_checksum.as_deref(),
+                &entry.checksum,
+                entry.source_hash.as_deref(),
+            )
+            .map_err(|detail| SemalumeError::InvalidManifest {
+                kind: "semalume.compiled-plan".to_string(),
+                detail,
+            })?;
+            Some(path)
+        } else {
+            None
+        };
+
         let directory = self.root.join(if entry.path.is_empty() {
             format!("languages/{}", entry.id)
         } else {
@@ -527,6 +562,7 @@ impl Cache {
             package: Some(package_path),
             grammar: Some(grammar_path),
             semantics: Some(semantics_path),
+            compiled,
             theme: None,
             formatting: None,
         })
@@ -572,6 +608,7 @@ impl Cache {
             package: None,
             grammar: None,
             semantics: None,
+            compiled: None,
             theme: Some(path),
             formatting: None,
         })
@@ -621,6 +658,7 @@ impl Cache {
             package: None,
             grammar: None,
             semantics: None,
+            compiled: None,
             theme: None,
             formatting: Some(path),
         })

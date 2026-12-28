@@ -160,6 +160,7 @@ pub struct LoadedLanguage {
 #[derive(Default)]
 pub struct Lexicon {
     languages: HashMap<String, LoadedLanguage>,
+    compiled_plans: Vec<std::sync::Arc<crate::compiled::CompiledPlan>>,
 }
 
 impl Lexicon {
@@ -205,10 +206,8 @@ impl Lexicon {
     ) -> Result<()> {
         self.load_language(language_id, grammar_path, classification_path)?;
         let mut visited = std::collections::HashSet::new();
-        let mut queue: Vec<(String, std::path::PathBuf)> = vec![(
-            language_id.to_string(),
-            classification_path.to_path_buf(),
-        )];
+        let mut queue: Vec<(String, std::path::PathBuf)> =
+            vec![(language_id.to_string(), classification_path.to_path_buf())];
         while let Some((id, cp)) = queue.pop() {
             if !visited.insert(id.clone()) {
                 continue;
@@ -266,8 +265,7 @@ impl Lexicon {
         classification_json: &str,
     ) -> Result<()> {
         let classification = ClassificationArtifact::from_json(classification_json)?;
-        let grammar =
-            LoadedGrammar::from_text(grammar_json, std::path::PathBuf::from("<inline>"))?;
+        let grammar = LoadedGrammar::from_text(grammar_json, std::path::PathBuf::from("<inline>"))?;
         verify_pairing(&classification, &grammar)?;
         if classification.language != language_id {
             return Err(SemalumeError::UnknownLanguage {
@@ -289,11 +287,7 @@ impl Lexicon {
     /// Attaches a declarative semantic-lint profile (`*.smll.json`) to an
     /// already-loaded language. Rules are evaluated from the artifact data
     /// only; the profile language must match the loaded language id.
-    pub fn load_semantic_lint(
-        &mut self,
-        language_id: &str,
-        path: &std::path::Path,
-    ) -> Result<()> {
+    pub fn load_semantic_lint(&mut self, language_id: &str, path: &std::path::Path) -> Result<()> {
         let artifact = SemanticLintArtifact::load(path)?;
         self.attach_semantic_lint(language_id, artifact)
     }
@@ -316,12 +310,12 @@ impl Lexicon {
                 ),
             });
         }
-        let language = self
-            .languages
-            .get_mut(language_id)
-            .ok_or_else(|| SemalumeError::UnknownLanguage {
-                language: language_id.to_string(),
-            })?;
+        let language =
+            self.languages
+                .get_mut(language_id)
+                .ok_or_else(|| SemalumeError::UnknownLanguage {
+                    language: language_id.to_string(),
+                })?;
         language.semantic_lint = Some(artifact);
         Ok(())
     }
@@ -330,6 +324,35 @@ impl Lexicon {
         self.languages
             .get(language_id)
             .and_then(|language| language.semantic_lint.as_ref())
+    }
+
+    /// Registers a verified compiled plan for this lexicon. Plans loaded here
+    /// take precedence over embedded plans for the languages they cover.
+    pub fn register_compiled_plan(&mut self, plan: crate::compiled::CompiledPlan) {
+        self.compiled_plans.push(std::sync::Arc::new(plan));
+    }
+
+    /// Loads and validates a compiled plan file into this lexicon.
+    pub fn load_compiled_plan(&mut self, path: &std::path::Path) -> Result<()> {
+        let plan = crate::compiled::load_plan_file(path).map_err(|detail| {
+            SemalumeError::InvalidManifest {
+                kind: "semalume.compiled-plan".to_string(),
+                detail,
+            }
+        })?;
+        self.register_compiled_plan(plan);
+        Ok(())
+    }
+
+    fn registered_compiled_plan(
+        &self,
+        language_id: &str,
+    ) -> Option<&crate::compiled::CompiledPlan> {
+        self.compiled_plans
+            .iter()
+            .rev()
+            .find(|plan| plan.language(language_id).is_some())
+            .map(|plan| plan.as_ref())
     }
 
     pub fn language(&self, language_id: &str) -> Option<&LoadedLanguage> {
@@ -348,7 +371,12 @@ impl Lexicon {
         ids
     }
 
-    pub fn tokenize(&self, language_id: &str, entry: Option<&str>, input: &str) -> Result<TokenStream> {
+    pub fn tokenize(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+    ) -> Result<TokenStream> {
         self.tokenize_with_backend(language_id, entry, input, TokenizeBackend::Auto)
     }
 
@@ -365,7 +393,14 @@ impl Lexicon {
     ) -> Result<TokenStream> {
         match backend {
             TokenizeBackend::Auto => {
-                #[cfg(feature = "compiled-json")]
+                if let Some(plan) = self.registered_compiled_plan(language_id) {
+                    if let Some(stream) =
+                        crate::compiled::tokenize_plan(plan, language_id, entry, input)
+                    {
+                        return Ok(stream);
+                    }
+                }
+                #[cfg(feature = "compiled")]
                 if let Some(stream) = crate::compiled::try_tokenize(language_id, entry, input) {
                     return Ok(stream);
                 }
@@ -373,7 +408,14 @@ impl Lexicon {
             }
             TokenizeBackend::Interpreter => self.tokenize_composed(language_id, entry, input, 0),
             TokenizeBackend::Compiled => {
-                #[cfg(feature = "compiled-json")]
+                if let Some(plan) = self.registered_compiled_plan(language_id) {
+                    if let Some(stream) =
+                        crate::compiled::tokenize_plan(plan, language_id, entry, input)
+                    {
+                        return Ok(stream);
+                    }
+                }
+                #[cfg(feature = "compiled")]
                 if let Some(stream) = crate::compiled::try_tokenize(language_id, entry, input) {
                     return Ok(stream);
                 }
@@ -419,9 +461,7 @@ impl Lexicon {
                     scope.spawn(move || {
                         chunk
                             .iter()
-                            .map(|(language, entry, input)| {
-                                self.tokenize(language, *entry, input)
-                            })
+                            .map(|(language, entry, input)| self.tokenize(language, *entry, input))
                             .collect::<Vec<_>>()
                     })
                 })
@@ -445,12 +485,12 @@ impl Lexicon {
         input: &str,
         offset: usize,
     ) -> Result<Value> {
-        let language = self
-            .languages
-            .get(language_id)
-            .ok_or_else(|| SemalumeError::UnknownLanguage {
-                language: language_id.to_string(),
-            })?;
+        let language =
+            self.languages
+                .get(language_id)
+                .ok_or_else(|| SemalumeError::UnknownLanguage {
+                    language: language_id.to_string(),
+                })?;
         let entry = language.classification.grammar_entry_for(entry)?;
         let mut diagnostics = Vec::new();
         let mut stack = vec![language_id.to_string()];
@@ -509,12 +549,12 @@ impl Lexicon {
         input: &str,
         depth: usize,
     ) -> Result<TokenStream> {
-        let language = self
-            .languages
-            .get(language_id)
-            .ok_or_else(|| SemalumeError::UnknownLanguage {
-                language: language_id.to_string(),
-            })?;
+        let language =
+            self.languages
+                .get(language_id)
+                .ok_or_else(|| SemalumeError::UnknownLanguage {
+                    language: language_id.to_string(),
+                })?;
         let entry = language.classification.grammar_entry_for(entry)?;
         if let Some(delegate) = &language.classification.delegate {
             if depth >= MAX_DELEGATE_DEPTH {
@@ -541,7 +581,15 @@ impl Lexicon {
         }
         let mut diagnostics = Vec::new();
         let mut stack = vec![language_id.to_string()];
-        let work = self.tokenize_region(language_id, &entry, input, 0, 0, &mut stack, &mut diagnostics)?;
+        let work = self.tokenize_region(
+            language_id,
+            &entry,
+            input,
+            0,
+            0,
+            &mut stack,
+            &mut diagnostics,
+        )?;
         let ordered = resolve_and_order(work, input, &mut diagnostics);
         let index = crate::position::LineIndex::new(input);
         let mut tokens = Vec::with_capacity(ordered.len());
@@ -616,11 +664,10 @@ impl Lexicon {
             })
             .collect();
         let (insertions, buffered) = delegating_buffers(input, &language_tokens, needle)?;
-        let buffered_text = std::str::from_utf8(&buffered).map_err(|error| {
-            SemalumeError::InvalidDelegate {
+        let buffered_text =
+            std::str::from_utf8(&buffered).map_err(|error| SemalumeError::InvalidDelegate {
                 detail: format!("delegate buffer is not valid UTF-8: {error}"),
-            }
-        })?;
+            })?;
         let root_stream =
             self.tokenize_composed(&root.language, Some(&root.entry), buffered_text, depth + 1)?;
         let root_tokens: Vec<RoleToken> = root_stream
@@ -672,9 +719,10 @@ impl Lexicon {
             diagnostics.extend(tex_diagnostics);
             result
         };
-        let code_text = std::str::from_utf8(&code).map_err(|error| SemalumeError::InvalidDelegate {
-            detail: format!("literate code buffer is not valid UTF-8: {error}"),
-        })?;
+        let code_text =
+            std::str::from_utf8(&code).map_err(|error| SemalumeError::InvalidDelegate {
+                detail: format!("literate code buffer is not valid UTF-8: {error}"),
+            })?;
         let base_stream =
             self.tokenize_composed(&base.language, Some(&base.entry), code_text, depth + 1)?;
         let base_tokens: Vec<RoleToken> = base_stream
@@ -705,11 +753,8 @@ impl Lexicon {
             if role_token.length == 0 {
                 continue;
             }
-            let position = index.position_of(
-                input,
-                offset,
-                crate::position::PositionEncoding::Utf32,
-            );
+            let position =
+                index.position_of(input, offset, crate::position::PositionEncoding::Utf32);
             tokens.push(Token {
                 offset,
                 length: role_token.length,
@@ -740,12 +785,12 @@ impl Lexicon {
         stack: &mut Vec<String>,
         diagnostics: &mut Vec<Diagnostic>,
     ) -> Result<Vec<WorkToken>> {
-        let language = self
-            .languages
-            .get(language_id)
-            .ok_or_else(|| SemalumeError::UnknownLanguage {
-                language: language_id.to_string(),
-            })?;
+        let language =
+            self.languages
+                .get(language_id)
+                .ok_or_else(|| SemalumeError::UnknownLanguage {
+                    language: language_id.to_string(),
+                })?;
         if !language.grammar.entries.iter().any(|value| value == entry) {
             return Err(SemalumeError::UnknownEntry {
                 entry: entry.to_string(),
@@ -770,58 +815,62 @@ impl Lexicon {
         }
         if !fast_path {
             parsed_ok = match language.grammar.artifact.parse_shape(entry, input) {
-            Ok(shape) => {
-                collect_leaves(&shape, &mut Vec::new(), &mut leaves);
-                true
-            }
-            Err(_) => {
-                match language.grammar.artifact.parse_shape_recovering(entry, input) {
-                    Ok(envelope) => {
-                        if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
-                            if let Some(shape) = envelope.get("shape") {
-                                collect_leaves(shape, &mut Vec::new(), &mut leaves);
-                            }
-                            true
-                        } else {
-                            for key in ["captures", "partial", "shape"] {
-                                if let Some(subtree) = envelope.get(key) {
-                                    collect_leaves(subtree, &mut Vec::new(), &mut leaves);
+                Ok(shape) => {
+                    collect_leaves(&shape, &mut Vec::new(), &mut leaves);
+                    true
+                }
+                Err(_) => {
+                    match language
+                        .grammar
+                        .artifact
+                        .parse_shape_recovering(entry, input)
+                    {
+                        Ok(envelope) => {
+                            if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+                                if let Some(shape) = envelope.get("shape") {
+                                    collect_leaves(shape, &mut Vec::new(), &mut leaves);
                                 }
+                                true
+                            } else {
+                                for key in ["captures", "partial", "shape"] {
+                                    if let Some(subtree) = envelope.get(key) {
+                                        collect_leaves(subtree, &mut Vec::new(), &mut leaves);
+                                    }
+                                }
+                                if let Some(error) = envelope.get("error") {
+                                    let offset = error
+                                        .get("offset")
+                                        .and_then(Value::as_u64)
+                                        .map(|value| value as usize);
+                                    let message = error
+                                        .get("message")
+                                        .and_then(Value::as_str)
+                                        .unwrap_or("parse failed")
+                                        .to_string();
+                                    diagnostics.push(Diagnostic {
+                                        code: "parse-recovery".to_string(),
+                                        severity: "warning".to_string(),
+                                        message,
+                                        offset: offset.map(|value| value + base_offset),
+                                        ..Diagnostic::default()
+                                    });
+                                }
+                                false
                             }
-                            if let Some(error) = envelope.get("error") {
-                                let offset = error
-                                    .get("offset")
-                                    .and_then(Value::as_u64)
-                                    .map(|value| value as usize);
-                                let message = error
-                                    .get("message")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("parse failed")
-                                    .to_string();
-                                diagnostics.push(Diagnostic {
-                                    code: "parse-recovery".to_string(),
-                                    severity: "warning".to_string(),
-                                    message,
-                                    offset: offset.map(|value| value + base_offset),
-                                    ..Diagnostic::default()
-                                });
-                            }
+                        }
+                        Err(error) => {
+                            diagnostics.push(Diagnostic {
+                                code: "parse-failed".to_string(),
+                                severity: "error".to_string(),
+                                message: error.to_string(),
+                                offset: None,
+                                ..Diagnostic::default()
+                            });
                             false
                         }
                     }
-                    Err(error) => {
-                        diagnostics.push(Diagnostic {
-                            code: "parse-failed".to_string(),
-                            severity: "error".to_string(),
-                            message: error.to_string(),
-                            offset: None,
-                            ..Diagnostic::default()
-                        });
-                        false
-                    }
                 }
-            }
-        };
+            };
         }
 
         let accepted = resolve_overlaps(&mut leaves, input, diagnostics, base_offset);
@@ -852,16 +901,13 @@ impl Lexicon {
                 path: Some(leaf.path.clone()),
                 capture: Some(leaf.capture.clone()),
             };
-            if let Some(embed) = language.classification.embedded_language_for(&leaf.path, &leaf.capture) {
-                if let Some(replacement) = self.delegate(
-                    embed,
-                    &token,
-                    input,
-                    base_offset,
-                    depth,
-                    stack,
-                    diagnostics,
-                ) {
+            if let Some(embed) = language
+                .classification
+                .embedded_language_for(&leaf.path, &leaf.capture)
+            {
+                if let Some(replacement) =
+                    self.delegate(embed, &token, input, base_offset, depth, stack, diagnostics)
+                {
                     work.extend(replacement);
                     covered_until = leaf.offset + leaf.length;
                     continue;
@@ -1055,11 +1101,7 @@ fn push_gap(
 
 /// The binding that `bind_role` would pick for `(path, capture)`, as the
 /// explanation payload entry (None when the language defaults apply).
-fn explain_binding(
-    artifact: &ClassificationArtifact,
-    path: &str,
-    capture: &str,
-) -> Option<Value> {
+fn explain_binding(artifact: &ClassificationArtifact, path: &str, capture: &str) -> Option<Value> {
     let mut chosen: Option<(&crate::artifact::Binding, u8)> = None;
     for binding in &artifact.bindings {
         let score = if binding.kind == "path" && binding.selector == path {
@@ -1088,7 +1130,11 @@ fn explain_binding(
     })
 }
 
-pub(crate) fn bind_role(artifact: &ClassificationArtifact, path: &str, capture: &str) -> (String, Vec<String>) {
+pub(crate) fn bind_role(
+    artifact: &ClassificationArtifact,
+    path: &str,
+    capture: &str,
+) -> (String, Vec<String>) {
     artifact.bind_role(path, capture)
 }
 
@@ -1137,8 +1183,12 @@ fn resolve_overlaps(
 ) -> Vec<Leaf> {
     let mut deduped: Vec<Leaf> = Vec::new();
     leaves.sort_by(|a, b| {
-        (a.offset, a.length, a.path.clone(), a.capture.clone())
-            .cmp(&(b.offset, b.length, b.path.clone(), b.capture.clone()))
+        (a.offset, a.length, a.path.clone(), a.capture.clone()).cmp(&(
+            b.offset,
+            b.length,
+            b.path.clone(),
+            b.capture.clone(),
+        ))
     });
     for leaf in leaves.drain(..) {
         if leaf.length == 0 {
@@ -1163,7 +1213,9 @@ fn resolve_overlaps(
     }
     // Innermost (shortest) spans win when a grammar nests captures.
     let mut by_length = deduped.clone();
-    by_length.sort_by(|a, b| (a.length, a.offset, a.path.clone()).cmp(&(b.length, b.offset, b.path.clone())));
+    by_length.sort_by(|a, b| {
+        (a.length, a.offset, a.path.clone()).cmp(&(b.length, b.offset, b.path.clone()))
+    });
     let mut accepted: Vec<Leaf> = Vec::new();
     let mut intervals: BTreeMap<usize, usize> = BTreeMap::new();
     for leaf in by_length {
@@ -1172,7 +1224,7 @@ fn resolve_overlaps(
         let overlaps_prev = intervals
             .range(..=start)
             .next_back()
-            .map(|(prev_start, prev_end)| *prev_end > start)
+            .map(|(_prev_start, prev_end)| *prev_end > start)
             .unwrap_or(false);
         let overlaps_next = intervals
             .range(start..)
@@ -1194,7 +1246,9 @@ fn resolve_and_order(
     input: &str,
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<WorkToken> {
-    work.sort_by(|a, b| (a.offset, a.length, a.role.clone()).cmp(&(b.offset, b.length, b.role.clone())));
+    work.sort_by(|a, b| {
+        (a.offset, a.length, a.role.clone()).cmp(&(b.offset, b.length, b.role.clone()))
+    });
     let mut cursor = 0usize;
     let mut ordered = Vec::with_capacity(work.len());
     for token in work {
@@ -1315,9 +1369,12 @@ fn delegating_buffers(
         if token.length == 0 {
             continue;
         }
-        let end = offset.checked_add(token.length).ok_or_else(|| SemalumeError::InvalidDelegate {
-            detail: "delegate token stream overflows the input".to_string(),
-        })?;
+        let end =
+            offset
+                .checked_add(token.length)
+                .ok_or_else(|| SemalumeError::InvalidDelegate {
+                    detail: "delegate token stream overflows the input".to_string(),
+                })?;
         let bytes = input
             .as_bytes()
             .get(offset..end)
@@ -1569,8 +1626,14 @@ mod tests {
 
     #[test]
     fn resolve_literate_style_auto_detection() {
-        assert_eq!(resolve_literate_style("% latex\n", "auto").unwrap(), "latex");
-        assert_eq!(resolve_literate_style("  \\begin{code}\n", "auto").unwrap(), "latex");
+        assert_eq!(
+            resolve_literate_style("% latex\n", "auto").unwrap(),
+            "latex"
+        );
+        assert_eq!(
+            resolve_literate_style("  \\begin{code}\n", "auto").unwrap(),
+            "latex"
+        );
         assert_eq!(resolve_literate_style("> code\n", "auto").unwrap(), "bird");
         assert_eq!(resolve_literate_style("", "auto").unwrap(), "bird");
         assert_eq!(resolve_literate_style("whatever", "bird").unwrap(), "bird");
@@ -1636,12 +1699,20 @@ mod tests {
         assert_eq!(insertions.len(), 2);
         assert_eq!(insertions[0].0, 0);
         assert_eq!(
-            insertions[0].1.iter().map(|token| token.length).sum::<usize>(),
+            insertions[0]
+                .1
+                .iter()
+                .map(|token| token.length)
+                .sum::<usize>(),
             chunks[0].len()
         );
         assert_eq!(insertions[1].0, 9);
         assert_eq!(
-            insertions[1].1.iter().map(|token| token.length).sum::<usize>(),
+            insertions[1]
+                .1
+                .iter()
+                .map(|token| token.length)
+                .sum::<usize>(),
             chunks[1].len()
         );
     }
@@ -1661,7 +1732,16 @@ mod tests {
         let defaults = gap_defaults();
         let mut tokens = Vec::new();
         let mut diagnostics = Vec::new();
-        push_gap(&mut tokens, 0, 3, "a: ", true, &defaults, 10, &mut diagnostics);
+        push_gap(
+            &mut tokens,
+            0,
+            3,
+            "a: ",
+            true,
+            &defaults,
+            10,
+            &mut diagnostics,
+        );
         assert_eq!(tokens.len(), 2);
         assert_eq!(tokens[0].role, "unparsed");
         assert_eq!(tokens[0].offset, 10);
