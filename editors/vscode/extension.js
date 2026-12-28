@@ -62,6 +62,12 @@ async function activate() {
   }
 
   const clientOptions = new LanguageClientOptions({ documentSelector })
+  if (manifestPath) {
+    const pattern = documentSelector[0] && documentSelector[0].pattern
+    clientOptions.synchronize = {
+      fileEvents: workspace.createFileSystemWatcher(pattern || '**/*'),
+    }
+  }
   client = new LanguageClient('semalume', 'Semalume', serverOptions, clientOptions)
   await client.start()
 }

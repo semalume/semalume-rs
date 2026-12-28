@@ -494,6 +494,46 @@ impl LspState {
         }
     }
 
+    fn write_index_cache(&self) {
+        let Some(path) = &self.index_cache else { return };
+        let Some(snapshot) = self.index_snapshot.borrow().clone() else {
+            return;
+        };
+        if let Some(parent) = path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let _ = std::fs::create_dir_all(parent);
+            }
+        }
+        let text = serde_json::to_string_pretty(&snapshot).unwrap_or_else(|_| "{}".to_string());
+        let _ = std::fs::write(path, format!("{text}\n"));
+    }
+
+    fn index_workspace_file(&self, uri: &str, text: &str) -> bool {
+        let restored = self.index_snapshot.borrow_mut().take();
+        let mut index = restored
+            .and_then(|value| crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok())
+            .unwrap_or_else(|| crate::SemanticIndex::new(self.engine.lexicon()));
+        let indexed = index.update_document(uri, &self.language, text).is_ok();
+        *self.index_snapshot.borrow_mut() = Some(index.snapshot());
+        if indexed {
+            self.write_index_cache();
+        }
+        indexed
+    }
+
+    fn remove_workspace_file(&self, uri: &str) -> bool {
+        let restored = self.index_snapshot.borrow_mut().take();
+        let mut index = restored
+            .and_then(|value| crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok())
+            .unwrap_or_else(|| crate::SemanticIndex::new(self.engine.lexicon()));
+        let removed = index.remove_document(uri);
+        *self.index_snapshot.borrow_mut() = Some(index.snapshot());
+        if removed {
+            self.write_index_cache();
+        }
+        removed
+    }
+
     fn token_at(&self, uri: &str, offset: usize) -> Option<(crate::Token, String, usize, usize)> {
         let document = self.engine.document(uri)?;
         let token = document
@@ -1917,10 +1957,117 @@ pub fn serve_with_index_cache(
     Ok(())
 }
 
+const MAX_WORKSPACE_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WORKSPACE_FILES: usize = 5000;
+const SKIPPED_WORKSPACE_DIRS: &[&str] = &[
+    ".git",
+    ".hg",
+    ".svn",
+    "node_modules",
+    "target",
+    "dist",
+    "build",
+    ".cache",
+    ".venv",
+    "__pycache__",
+];
+
+fn percent_decode(value: &str) -> String {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&value[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn uri_to_path(uri: &str) -> Option<PathBuf> {
+    uri.strip_prefix("file://")
+        .map(percent_decode)
+        .map(PathBuf::from)
+}
+
+fn path_to_uri(path: &std::path::Path) -> String {
+    format!("file://{}", path.to_string_lossy())
+}
+
+fn workspace_roots(params: &Value) -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Some(folders) = params
+        .pointer("/workspaceFolders")
+        .and_then(Value::as_array)
+    {
+        for folder in folders {
+            if let Some(uri) = folder.get("uri").and_then(Value::as_str) {
+                if let Some(path) = uri_to_path(uri) {
+                    roots.push(path);
+                }
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Some(uri) = params.get("rootUri").and_then(Value::as_str) {
+            if let Some(path) = uri_to_path(uri) {
+                roots.push(path);
+            }
+        }
+    }
+    if roots.is_empty() {
+        if let Some(path) = params.get("rootPath").and_then(Value::as_str) {
+            roots.push(PathBuf::from(path));
+        }
+    }
+    roots.sort();
+    roots.dedup();
+    roots
+}
+
+fn collect_workspace_files(root: &std::path::Path, out: &mut Vec<PathBuf>, count: &mut usize) {
+    if *count >= MAX_WORKSPACE_FILES {
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(root) else {
+        return;
+    };
+    let mut directories = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if metadata.is_dir() {
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if !SKIPPED_WORKSPACE_DIRS.contains(&name.as_ref()) {
+                directories.push(path);
+            }
+        } else if metadata.is_file() && metadata.len() <= MAX_WORKSPACE_FILE_BYTES {
+            out.push(path);
+            *count += 1;
+            if *count >= MAX_WORKSPACE_FILES {
+                return;
+            }
+        }
+    }
+    for directory in directories {
+        collect_workspace_files(&directory, out, count);
+    }
+}
+
 struct WorkspaceState {
     manifest: WorkspaceManifest,
     states: Vec<LspState>,
     uri_languages: HashMap<String, String>,
+    roots: Vec<PathBuf>,
 }
 
 impl WorkspaceState {
@@ -1954,7 +2101,95 @@ impl WorkspaceState {
             manifest,
             states,
             uri_languages: HashMap::new(),
+            roots: Vec::new(),
         })
+    }
+
+    fn scan_root(&mut self, root: &std::path::Path) {
+        if !root.is_dir() {
+            return;
+        }
+        if !self.roots.iter().any(|existing| existing == root) {
+            self.roots.push(root.to_path_buf());
+        }
+        let mut files = Vec::new();
+        let mut count = 0;
+        collect_workspace_files(root, &mut files, &mut count);
+        files.sort();
+        for path in files {
+            let uri = path_to_uri(&path);
+            let Some(language) = self.manifest.language_for(None, &uri).map(|entry| entry.id.clone()) else {
+                continue;
+            };
+            let Some(index) = self.state_index_for_language(&language) else {
+                continue;
+            };
+            let Ok(text) = std::fs::read_to_string(&path) else {
+                continue;
+            };
+            let _ = self.states[index].index_workspace_file(&uri, &text);
+        }
+    }
+
+    fn remove_root(&mut self, root: &std::path::Path) {
+        self.roots.retain(|existing| existing != root);
+        let mut files = Vec::new();
+        let mut count = 0;
+        collect_workspace_files(root, &mut files, &mut count);
+        for path in files {
+            let uri = path_to_uri(&path);
+            if let Some(language) = self
+                .manifest
+                .language_for(None, &uri)
+                .map(|entry| entry.id.clone())
+            {
+                if let Some(index) = self.state_index_for_language(&language) {
+                    let _ = self.states[index].remove_workspace_file(&uri);
+                }
+            }
+        }
+    }
+
+    fn watched_file_change(&mut self, uri: &str, change_type: u64) {
+        match change_type {
+            1 | 2 => {
+                let Some(path) = uri_to_path(uri) else { return };
+                let Ok(text) = std::fs::read_to_string(&path) else {
+                    return;
+                };
+                let Some(language) = self
+                    .manifest
+                    .language_for(None, uri)
+                    .map(|entry| entry.id.clone())
+                else {
+                    return;
+                };
+                if let Some(index) = self.state_index_for_language(&language) {
+                    let _ = self.states[index].index_workspace_file(uri, &text);
+                }
+            }
+            3 => {
+                let language = self
+                    .uri_languages
+                    .get(uri)
+                    .cloned()
+                    .or_else(|| {
+                        self.manifest
+                            .language_for(None, uri)
+                            .map(|entry| entry.id.clone())
+                    });
+                if let Some(language) = language {
+                    if let Some(index) = self.state_index_for_language(&language) {
+                        let _ = self.states[index].remove_workspace_file(uri);
+                    }
+                } else {
+                    for state in &self.states {
+                        let _ = state.remove_workspace_file(uri);
+                    }
+                }
+            }
+            _ => {}
+        }
     }
 
     fn state_index_for_language(&self, language: &str) -> Option<usize> {
@@ -1990,7 +2225,22 @@ impl WorkspaceState {
         };
 
         match method {
-            "initialize" | "shutdown" => {
+            "initialize" => {
+                let roots = workspace_roots(&params);
+                let mut first = None;
+                for state in &mut self.states {
+                    for response in state.handle(message) {
+                        if first.is_none() {
+                            first = Some(response);
+                        }
+                    }
+                }
+                for root in roots {
+                    self.scan_root(&root);
+                }
+                first.into_iter().collect()
+            }
+            "shutdown" => {
                 let mut first = None;
                 for state in &mut self.states {
                     for response in state.handle(message) {
@@ -2001,12 +2251,45 @@ impl WorkspaceState {
                 }
                 first.into_iter().collect()
             }
+            "workspace/didChangeWorkspaceFolders" => {
+                if let Some(added) = params.pointer("/event/added").and_then(Value::as_array) {
+                    for folder in added {
+                        if let Some(path) = folder
+                            .get("uri")
+                            .and_then(Value::as_str)
+                            .and_then(uri_to_path)
+                        {
+                            self.scan_root(&path);
+                        }
+                    }
+                }
+                if let Some(removed) = params.pointer("/event/removed").and_then(Value::as_array) {
+                    for folder in removed {
+                        if let Some(path) = folder
+                            .get("uri")
+                            .and_then(Value::as_str)
+                            .and_then(uri_to_path)
+                        {
+                            self.remove_root(&path);
+                        }
+                    }
+                }
+                Vec::new()
+            }
+            "workspace/didChangeWatchedFiles" => {
+                if let Some(changes) = params.get("changes").and_then(Value::as_array) {
+                    for change in changes {
+                        let uri = change.get("uri").and_then(Value::as_str).unwrap_or("");
+                        let change_type = change.get("type").and_then(Value::as_u64).unwrap_or(0);
+                        self.watched_file_change(uri, change_type);
+                    }
+                }
+                Vec::new()
+            }
             "initialized"
             | "$/cancelRequest"
             | "$/setTrace"
-            | "workspace/didChangeConfiguration"
-            | "workspace/didChangeWatchedFiles"
-            | "workspace/didChangeWorkspaceFolders" => {
+            | "workspace/didChangeConfiguration" => {
                 for state in &mut self.states {
                     let _ = state.handle(message);
                 }
@@ -2555,5 +2838,118 @@ mod tests {
             .iter()
             .any(|symbol| symbol["name"] == json!("alpha")));
         let _ = std::fs::remove_file(&cache_path);
+    }
+
+    #[test]
+    fn multi_root_workspace_indexes_unopened_and_watched_files() {
+        let Some((grammar, classification)) = artifact_paths("json") else {
+            return;
+        };
+        let unique = format!(
+            "{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        );
+        let root = std::env::temp_dir().join(format!("semalume-lsp-roots-{unique}"));
+        let first_root = root.join("first");
+        let second_root = root.join("second");
+        std::fs::create_dir_all(&first_root).unwrap();
+        std::fs::create_dir_all(&second_root).unwrap();
+        let first_file = first_root.join("one.json");
+        let second_file = second_root.join("two.json");
+        std::fs::write(&first_file, "{\"scratch\": 1}\n").unwrap();
+        std::fs::write(&second_file, "{\"second\": 2}\n").unwrap();
+        let first_uri = path_to_uri(&first_file);
+        let second_uri = path_to_uri(&second_file);
+
+        let manifest = WorkspaceManifest {
+            root: root.clone(),
+            index_cache: None,
+            languages: vec![crate::workspace::WorkspaceLanguage {
+                id: "json".to_string(),
+                grammar,
+                classification,
+                entry: None,
+                lint: None,
+                extensions: vec![".json".to_string()],
+                filenames: Vec::new(),
+            }],
+        };
+        let mut state = WorkspaceState::new(manifest, None, None).expect("workspace state");
+        let initialized = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "initialize",
+            "params": {
+                "capabilities": {},
+                "workspaceFolders": [
+                    {"uri": format!("file://{}", first_root.to_string_lossy()), "name": "first"},
+                    {"uri": format!("file://{}", second_root.to_string_lossy()), "name": "second"}
+                ]
+            }
+        }));
+        assert_eq!(initialized.len(), 1);
+        let symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "workspace/symbol",
+            "params": {"query": "scratch"}
+        }));
+        assert!(symbols[0]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| symbol["name"] == json!("scratch")));
+        let symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 3,
+            "method": "workspace/symbol",
+            "params": {"query": "second"}
+        }));
+        assert!(symbols[0]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| symbol["name"] == json!("second")));
+
+        std::fs::write(&first_file, "{\"changed\": 3}\n").unwrap();
+        state.handle(&json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": {"changes": [{"uri": first_uri, "type": 2}]}
+        }));
+        let symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 4,
+            "method": "workspace/symbol",
+            "params": {"query": "changed"}
+        }));
+        assert!(symbols[0]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|symbol| symbol["name"] == json!("changed")));
+
+        std::fs::remove_file(&first_file).unwrap();
+        state.handle(&json!({
+            "jsonrpc": "2.0",
+            "method": "workspace/didChangeWatchedFiles",
+            "params": {"changes": [{"uri": first_uri, "type": 3}, {"uri": second_uri, "type": 3}]}
+        }));
+        let symbols = state.handle(&json!({
+            "jsonrpc": "2.0",
+            "id": 5,
+            "method": "workspace/symbol",
+            "params": {"query": "changed"}
+        }));
+        assert!(symbols[0]["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|symbol| symbol["name"] != json!("changed")));
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

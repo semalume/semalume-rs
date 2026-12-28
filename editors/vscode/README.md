@@ -14,7 +14,7 @@ Minimal Language Server client for the Semalume LSP adapter.
    - `semalume.classificationPath` — language `.smls.json`
    - `semalume.languageId` — VS Code language id (default `semalume`)
 
-With a workspace manifest the client starts `semalume-rs lsp --workspace <manifest>` and derives its document selector from the manifest's extensions/filenames. The single-language `grammarPath`/`classificationPath` mode remains available when no manifest is set.
+With a workspace manifest the client starts `semalume-rs lsp --workspace <manifest>` and derives its document selector from the manifest's extensions/filenames. It also watches matching workspace files and forwards file events, so the server indexes unopened files and applies created/changed/deleted updates. The single-language `grammarPath`/`classificationPath` mode remains available when no manifest is set.
 
 The server provides semantic tokens, diagnostics, completion, references,
 rename, call hierarchy, formatting, and the rest of the checked LSP surface.
