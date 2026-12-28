@@ -92,6 +92,17 @@ pub struct TokenStream {
     pub diagnostics: Vec<Diagnostic>,
 }
 
+/// Tokenization backend selection for [`Lexicon::tokenize_with_backend`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TokenizeBackend {
+    /// Use a compiled fast path when available, otherwise the interpreter.
+    Auto,
+    /// Always use the PARG interpreter.
+    Interpreter,
+    /// Require a compiled fast path and fail when none covers the request.
+    Compiled,
+}
+
 impl TokenStream {
     pub fn to_value(&self) -> Value {
         let tokens = self
@@ -338,7 +349,39 @@ impl Lexicon {
     }
 
     pub fn tokenize(&self, language_id: &str, entry: Option<&str>, input: &str) -> Result<TokenStream> {
-        self.tokenize_composed(language_id, entry, input, 0)
+        self.tokenize_with_backend(language_id, entry, input, TokenizeBackend::Auto)
+    }
+
+    /// Tokenizes with an explicit backend. `Auto` uses a compiled fast path
+    /// when one is available and falls back to the interpreter on unsupported
+    /// generated constructs; `Interpreter` always uses the PARG interpreter;
+    /// `Compiled` requires the compiled path and returns an error otherwise.
+    pub fn tokenize_with_backend(
+        &self,
+        language_id: &str,
+        entry: Option<&str>,
+        input: &str,
+        backend: TokenizeBackend,
+    ) -> Result<TokenStream> {
+        match backend {
+            TokenizeBackend::Auto => {
+                #[cfg(feature = "compiled-json")]
+                if let Some(stream) = crate::compiled::try_tokenize(language_id, entry, input) {
+                    return Ok(stream);
+                }
+                self.tokenize_composed(language_id, entry, input, 0)
+            }
+            TokenizeBackend::Interpreter => self.tokenize_composed(language_id, entry, input, 0),
+            TokenizeBackend::Compiled => {
+                #[cfg(feature = "compiled-json")]
+                if let Some(stream) = crate::compiled::try_tokenize(language_id, entry, input) {
+                    return Ok(stream);
+                }
+                Err(SemalumeError::UnknownLanguage {
+                    language: format!("{language_id} (compiled backend unavailable)"),
+                })
+            }
+        }
     }
 
     /// Eagerly prepares compiled fast-parse plans for every loaded language
