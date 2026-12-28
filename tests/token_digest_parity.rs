@@ -54,8 +54,11 @@ fn run() {
 
     let mut checked = 0;
     let mut skipped = 0;
+    let artifacts = std::env::var_os("SEMALUME_ARTIFACTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("build/artifacts"));
     for (language, vectors) in by_language {
-        let dir = root().join("build/artifacts/languages").join(language);
+        let dir = artifacts.join("languages").join(language);
         let grammar = dir.join(format!("{language}.parg.json"));
         let classification = dir.join(format!("{language}.smls.json"));
         if !grammar.is_file() || !classification.is_file() {
