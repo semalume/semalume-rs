@@ -112,7 +112,10 @@ to resolve and verify artifacts from a shared bundle/cache instead of explicit p
 `classification`, optional `entry`, `lint`, `extensions`, and `filenames`.
 Requests are routed by document URI/language across per-language engines, with
 workspace symbol aggregation and optional per-language semantic-index cache
-snapshots via the manifest's `index_cache` path. `--index-cache FILE` enables
+snapshots via the manifest's `index_cache` path. The workspace server scans
+configured `workspaceFolders`/`rootUri` roots for matching files, indexes
+unopened files into those snapshots, and applies `workspace/didChangeWatchedFiles`
+and `workspace/didChangeWorkspaceFolders` updates. `--index-cache FILE` enables
 the same persistence for the single-language mode.
 
 `--lint L` loads a compiled `semalume.semantic-lint` profile (`*.smll.json`) and wires its rule
