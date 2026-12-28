@@ -205,6 +205,7 @@ impl Lexicon {
         classification_path: &std::path::Path,
     ) -> Result<()> {
         self.load_language(language_id, grammar_path, classification_path)?;
+        self.load_sibling_compiled_plan(language_id, classification_path)?;
         let mut visited = std::collections::HashSet::new();
         let mut queue: Vec<(String, std::path::PathBuf)> =
             vec![(language_id.to_string(), classification_path.to_path_buf())];
@@ -249,6 +250,7 @@ impl Lexicon {
                         .load_language(&dependency, &grammar_candidate, &class_candidate)
                         .is_ok()
                     {
+                        self.load_sibling_compiled_plan(&dependency, &class_candidate)?;
                         queue.push((dependency.clone(), class_candidate));
                         break;
                     }
@@ -341,6 +343,33 @@ impl Lexicon {
             }
         })?;
         self.register_compiled_plan(plan);
+        Ok(())
+    }
+
+    /// Loads and validates compiled plan JSON into this lexicon.
+    pub fn load_compiled_plan_json(&mut self, text: &str) -> Result<()> {
+        let plan = crate::compiled::CompiledPlan::from_json(text).map_err(|detail| {
+            SemalumeError::InvalidManifest {
+                kind: "semalume.compiled-plan".to_string(),
+                detail,
+            }
+        })?;
+        self.register_compiled_plan(plan);
+        Ok(())
+    }
+
+    fn load_sibling_compiled_plan(
+        &mut self,
+        language_id: &str,
+        classification_path: &std::path::Path,
+    ) -> Result<()> {
+        let Some(parent) = classification_path.parent() else {
+            return Ok(());
+        };
+        let plan_path = parent.join(format!("{language_id}.compiled.json"));
+        if plan_path.is_file() {
+            self.load_compiled_plan(&plan_path)?;
+        }
         Ok(())
     }
 

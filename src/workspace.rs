@@ -18,6 +18,8 @@ struct RawWorkspaceLanguage {
     grammar: PathBuf,
     classification: PathBuf,
     #[serde(default)]
+    compiled: Option<PathBuf>,
+    #[serde(default)]
     entry: Option<String>,
     #[serde(default)]
     lint: Option<PathBuf>,
@@ -41,6 +43,7 @@ pub struct WorkspaceLanguage {
     pub id: String,
     pub grammar: PathBuf,
     pub classification: PathBuf,
+    pub compiled: Option<PathBuf>,
     pub entry: Option<String>,
     pub lint: Option<PathBuf>,
     pub extensions: Vec<String>,
@@ -107,6 +110,7 @@ impl WorkspaceManifest {
                 id: language.id,
                 grammar: resolve_from(&root, &language.grammar),
                 classification: resolve_from(&root, &language.classification),
+                compiled: language.compiled.map(|path| resolve_from(&root, &path)),
                 entry: language.entry,
                 lint: language.lint.map(|path| resolve_from(&root, &path)),
                 extensions: language

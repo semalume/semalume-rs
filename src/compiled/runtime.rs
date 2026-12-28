@@ -5,6 +5,7 @@
 //! data produced by `semalume-codegen`. One runtime implementation serves all
 //! compiled plans (embedded or loaded from verified cache/bundle data).
 
+use std::rc::Rc;
 use std::time::Instant;
 
 use serde::Deserialize;
@@ -397,7 +398,7 @@ type FastMap<K, V> = std::collections::HashMap<K, V, FastBuild>;
 #[derive(Clone, Debug)]
 struct Key {
     id: usize,
-    text: String,
+    text: Rc<str>,
 }
 
 type NodeId = usize;
@@ -469,7 +470,7 @@ impl Interner {
         };
         Key {
             id,
-            text: text.to_string(),
+            text: Rc::from(text),
         }
     }
 
@@ -643,11 +644,46 @@ struct LazySpine {
     names: Vec<String>,
 }
 
+fn lazy_spine_for(atoms: &[Atom], atom_id: usize) -> Option<LazySpine> {
+    let mut id = atom_id;
+    let mut names: Vec<String> = Vec::new();
+    for _ in 0..64 {
+        match atoms.get(id)? {
+            Atom::Entity { atom } => id = *atom,
+            Atom::Named { name, atom } => {
+                names.push(name.clone());
+                id = *atom;
+            }
+            Atom::LazyRepetition {
+                atom,
+                min,
+                max,
+                maybe,
+            } => {
+                return Some(LazySpine {
+                    body: *atom,
+                    min: *min,
+                    max: *max,
+                    tag: if *maybe {
+                        RepetitionTag::Maybe
+                    } else {
+                        RepetitionTag::Repetition
+                    },
+                    names,
+                });
+            }
+            _ => return None,
+        }
+    }
+    None
+}
+
 struct Parser<'a> {
     input: &'a str,
     atoms: &'a [Atom],
     memo_modes: &'a [u8],
     char_classes: &'a [Vec<(u32, u32)>],
+    lazy_spines: Vec<Option<LazySpine>>,
     memo: FastMap<MemoKey, MemoResult>,
     dyn_memo: FastMap<DynMemoKey, MemoResult>,
     depth: usize,
@@ -667,11 +703,17 @@ impl<'a> Parser<'a> {
         memo_modes: &'a [u8],
         char_classes: &'a [Vec<(u32, u32)>],
     ) -> Self {
+        let lazy_spines = atoms
+            .iter()
+            .enumerate()
+            .map(|(id, _)| lazy_spine_for(atoms, id))
+            .collect();
         Self {
             input,
             atoms,
             memo_modes,
             char_classes,
+            lazy_spines,
             memo: FastMap::default(),
             dyn_memo: FastMap::default(),
             depth: 0,
@@ -1344,39 +1386,8 @@ impl<'a> Parser<'a> {
         Ok(Some((current, node)))
     }
 
-    fn lazy_spine(&self, atom_id: usize) -> Option<LazySpine> {
-        let mut id = atom_id;
-        let mut names: Vec<String> = Vec::new();
-        let atoms = self.atoms;
-        for _ in 0..64 {
-            match atoms.get(id)? {
-                Atom::Entity { atom } => id = *atom,
-                Atom::Named { name, atom } => {
-                    names.push(name.clone());
-                    id = *atom;
-                }
-                Atom::LazyRepetition {
-                    atom,
-                    min,
-                    max,
-                    maybe,
-                } => {
-                    return Some(LazySpine {
-                        body: *atom,
-                        min: *min,
-                        max: *max,
-                        tag: if *maybe {
-                            RepetitionTag::Maybe
-                        } else {
-                            RepetitionTag::Repetition
-                        },
-                        names,
-                    });
-                }
-                _ => return None,
-            }
-        }
-        None
+    fn lazy_spine(&self, atom_id: usize) -> Option<&LazySpine> {
+        self.lazy_spines.get(atom_id).and_then(Option::as_ref)
     }
 
     fn build_lazy_rep_value(&mut self, tag: RepetitionTag, items: &[NodeId]) -> NodeId {
@@ -1448,7 +1459,7 @@ impl<'a> Parser<'a> {
             }
             return Ok(Some((Vec::new(), pos)));
         }
-        if let Some(spine) = self.lazy_spine(atoms[idx]) {
+        if let Some(spine) = self.lazy_spine(atoms[idx]).cloned() {
             return self.match_lazy_element(atoms, idx, &spine, pos, consume_all);
         }
         let last = idx + 1 == atoms.len();
@@ -1638,7 +1649,7 @@ fn array_items_of(arena: &AstArena, node: NodeId) -> Option<&[NodeId]> {
 
 fn is_hash_with_key(arena: &AstArena, node: NodeId, key: &str) -> bool {
     match arena.get(node) {
-        NodeData::Hash { pairs } => pairs.len() == 1 && pairs[0].0.text == key,
+        NodeData::Hash { pairs } => pairs.len() == 1 && pairs[0].0.text.as_ref() == key,
         _ => false,
     }
 }
@@ -2267,7 +2278,8 @@ fn collect_leaves(
             let mut map: std::collections::BTreeMap<&str, NodeId> =
                 std::collections::BTreeMap::new();
             for (key, value) in pairs {
-                map.insert(key.text.as_str(), *value);
+                let text: &str = &key.text;
+                map.insert(text, *value);
             }
             for (key, value) in map {
                 path.push(key.to_string());

@@ -2082,6 +2082,11 @@ impl WorkspaceState {
             lexicon
                 .load_language_with_embedded(&language.id, &language.grammar, &language.classification)
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            if let Some(compiled) = &language.compiled {
+                lexicon
+                    .load_compiled_plan(compiled)
+                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+            }
             if let Some(lint) = &language.lint {
                 lexicon
                     .load_semantic_lint(&language.id, lint)
@@ -2699,6 +2704,7 @@ mod tests {
                     id: "json".to_string(),
                     grammar: json_grammar,
                     classification: json_classification,
+                    compiled: None,
                     entry: None,
                     lint: None,
                     extensions: vec![".json".to_string()],
@@ -2708,6 +2714,7 @@ mod tests {
                     id: "ruby".to_string(),
                     grammar: ruby_grammar,
                     classification: ruby_classification,
+                    compiled: None,
                     entry: None,
                     lint: None,
                     extensions: vec![".rb".to_string()],
@@ -2872,6 +2879,7 @@ mod tests {
                 id: "json".to_string(),
                 grammar,
                 classification,
+                compiled: None,
                 entry: None,
                 lint: None,
                 extensions: vec![".json".to_string()],

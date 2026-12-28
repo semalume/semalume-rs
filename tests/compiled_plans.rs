@@ -98,6 +98,80 @@ fn malformed_compiled_plans_fail_validation() {
 }
 
 #[test]
+fn sibling_compiled_plan_is_auto_discovered_and_rejects_malformed() {
+    let artifacts = std::env::var_os("SEMALUME_ARTIFACTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("build/artifacts"));
+    let source = artifacts.join("languages/json");
+    if !source.join("json.parg.json").is_file() {
+        eprintln!("skipping sibling plan auto-discovery: json artifacts missing");
+        return;
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "semalume-sibling-plan-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let grammar = temp.join("json.parg.json");
+    let classification = temp.join("json.smls.json");
+    let plan = temp.join("json.compiled.json");
+    std::fs::copy(source.join("json.parg.json"), &grammar).unwrap();
+    std::fs::copy(source.join("json.smls.json"), &classification).unwrap();
+    std::fs::write(
+        &plan,
+        include_str!("../src/compiled/plans/json.json"),
+    )
+    .unwrap();
+
+    let mut lexicon = Lexicon::new();
+    lexicon
+        .load_language_with_embedded("json", &grammar, &classification)
+        .unwrap();
+    let input = "{\"a\": [1, true, null]}";
+    let compiled = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Compiled)
+        .expect("sibling compiled plan must be discovered");
+    let interpreter = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Interpreter)
+        .unwrap();
+    assert_eq!(compiled.canonical_json(), interpreter.canonical_json());
+
+    std::fs::write(&plan, "{not json").unwrap();
+    let mut malformed = Lexicon::new();
+    let error = malformed
+        .load_language_with_embedded("json", &grammar, &classification)
+        .unwrap_err();
+    assert!(
+        matches!(error, semalume::SemalumeError::InvalidManifest { .. }),
+        "unexpected error: {error}"
+    );
+
+    let mut direct = Lexicon::new();
+    direct
+        .load_language_from_json(
+            "json",
+            &std::fs::read_to_string(&grammar).unwrap(),
+            &std::fs::read_to_string(&classification).unwrap(),
+        )
+        .unwrap();
+    direct
+        .load_compiled_plan_json(include_str!("../src/compiled/plans/json.json"))
+        .unwrap();
+    assert_eq!(
+        direct
+            .tokenize_with_backend("json", None, input, TokenizeBackend::Compiled)
+            .unwrap()
+            .canonical_json(),
+        interpreter.canonical_json()
+    );
+    let _ = std::fs::remove_dir_all(&temp);
+}
+
+#[test]
 fn compiled_plans_match_interpreter_for_top_languages() {
     std::thread::Builder::new()
         .stack_size(256 * 1024 * 1024)

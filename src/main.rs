@@ -178,6 +178,15 @@ fn load_profile(args: &Args) -> Result<Option<AppearanceProfile>, String> {
     }
 }
 
+fn apply_compiled_plan(args: &Args, lexicon: &mut Lexicon) -> Result<(), String> {
+    if let Some(plan_path) = args.get("compiled-plan") {
+        lexicon
+            .load_compiled_plan(&PathBuf::from(plan_path))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
 fn load_language(args: &Args) -> Result<Lexicon, String> {
     if args.get("grammar").is_some() || args.get("classification").is_some() {
         let grammar_path = PathBuf::from(args.require("grammar"));
@@ -187,11 +196,13 @@ fn load_language(args: &Args) -> Result<Lexicon, String> {
         lexicon
             .load_language_with_embedded(&language_id, &grammar_path, &classification_path)
             .map_err(|error| error.to_string())?;
+        apply_compiled_plan(args, &mut lexicon)?;
         apply_semantic_lint(args, &mut lexicon, &language_id)?;
         return Ok(lexicon);
     }
     if args.get("bundle").is_some() {
         let mut lexicon = load_language_from_bundle(args)?;
+        apply_compiled_plan(args, &mut lexicon)?;
         apply_semantic_lint(args, &mut lexicon, &required_language(args))?;
         return Ok(lexicon);
     }
@@ -200,6 +211,7 @@ fn load_language(args: &Args) -> Result<Lexicon, String> {
         || args.get("lockfile").is_some()
     {
         let mut lexicon = load_language_from_cache(args)?;
+        apply_compiled_plan(args, &mut lexicon)?;
         apply_semantic_lint(args, &mut lexicon, &required_language(args))?;
         return Ok(lexicon);
     }
