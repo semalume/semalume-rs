@@ -7,6 +7,8 @@ pub mod artifact;
 pub mod bundle;
 pub mod cache;
 pub mod canonical;
+#[cfg(feature = "compiled-json")]
+pub mod compiled;
 pub mod cst;
 pub mod error;
 pub mod fastparse;
@@ -44,5 +46,5 @@ pub use semantic_index::{
     LSIF_SCHEMA_VERSION,
 };
 pub use semantic_lint::{LintDiagnostic, SemanticLintArtifact};
-pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream};
+pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream, TokenizeBackend};
 pub use vocabulary::Vocabulary;

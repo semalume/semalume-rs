@@ -16,6 +16,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   actionable missing-artifact errors suggesting `semalume data install <id>`.
 - `tokenize` — total-coverage semantic token streams over PARG parse trees, embedded-language
   delegation (`.smls` `embed ... with grammar ...`), recovery gap policy, line/column service.
+  `TokenizeBackend::Auto` uses the default `compiled-json` feature's generated JSON fast path
+  (from `semalume-codegen`) and falls back to the interpreter on unsupported constructs;
+  `TokenizeBackend::Interpreter` and `TokenizeBackend::Compiled` are explicit for testing and
+  benchmarking. Receipt: `benchmarks/receipts/2026-12-28-compiled-json.md`.
 - `fastparse` — direct parsanol portable-parse path + in-arena AST walk (avoids quadratic shape
   JSON materialization); byte-identical to the shape path (verified on all corpora).
 - `cst` — lossless concrete syntax tree (grammar node kinds/paths, roles/modifiers, trivia,
