@@ -21,8 +21,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   delegation (`.smls` `embed ... with grammar ...`), recovery gap policy, line/column service.
   `TokenizeBackend::Auto` uses the default `compiled` feature's generic compiled-plan runtime
   (from `semalume-codegen`): registered plans loaded from verified cache/bundle data take
-  precedence, embedded plans cover `json`, `markdown`, `adoc`, `ruby`, `python`, `html`, `css`,
-  and `javascript`, and unsupported constructs or parse recovery fall back to the interpreter.
+  precedence, `<id>.compiled.json` siblings next to `--classification`/workspace artifacts are
+  auto-discovered (an explicit `--compiled-plan PATH` overrides), embedded plans cover `json`,
+  `markdown`, `adoc`, `ruby`, `python`, `html`, `css`, and `javascript`, and unsupported
+  constructs or parse recovery fall back to the interpreter.
   `TokenizeBackend::Interpreter` and `TokenizeBackend::Compiled` are explicit for testing and
   benchmarking. Receipt: `benchmarks/receipts/2026-12-28-compiled-plan.md`.
 - `fastparse` — direct parsanol portable-parse path + in-arena AST walk (avoids quadratic shape

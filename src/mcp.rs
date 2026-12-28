@@ -328,6 +328,11 @@ impl McpServer {
                     Path::new(classification),
                 )
                 .map_err(|error| (-32000, error.to_string()))?;
+            if let Some(compiled_plan) = params_str(args, "compiled_plan") {
+                lexicon
+                    .load_compiled_plan(Path::new(compiled_plan))
+                    .map_err(|error| (-32602, error.to_string()))?;
+            }
             if let Some(lint) = params_str(args, "lint") {
                 lexicon
                     .load_semantic_lint(&language, Path::new(lint))
