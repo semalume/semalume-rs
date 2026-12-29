@@ -8,6 +8,61 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+#[cfg(unix)]
+mod thread_clock {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+
+    extern "C" {
+        fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+    }
+
+    pub fn now_seconds() -> Option<f64> {
+        let mut value = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut value) };
+        (status == 0).then(|| value.tv_sec as f64 + value.tv_nsec as f64 / 1_000_000_000.0)
+    }
+}
+
+#[cfg(not(unix))]
+mod thread_clock {
+    pub fn now_seconds() -> Option<f64> {
+        None
+    }
+}
+
+struct PhaseTimer {
+    cpu_start: Option<f64>,
+    wall_start: Instant,
+}
+
+impl PhaseTimer {
+    fn start() -> Self {
+        Self {
+            cpu_start: thread_clock::now_seconds(),
+            wall_start: Instant::now(),
+        }
+    }
+
+    fn elapsed_ns(&self) -> u128 {
+        if let (Some(start), Some(end)) = (self.cpu_start, thread_clock::now_seconds()) {
+            return ((end - start).max(0.0) * 1_000_000_000.0) as u128;
+        }
+        self.wall_start.elapsed().as_nanos()
+    }
+}
+
 use serde::Deserialize;
 use serde_json::Value;
 
@@ -233,7 +288,7 @@ fn write_diagnostic_json(diagnostic: &Diagnostic, out: &mut String) {
 // PARG parser (strict PEG semantics of parsanol's portable parser)
 // ---------------------------------------------------------------------------
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum RepetitionTag {
     Repetition,
     Maybe,
@@ -443,6 +498,7 @@ struct Interner {
     next_id: usize,
     input_offsets: Vec<usize>,
     interned: FastMap<String, usize>,
+    hash_texts: FastMap<String, Rc<str>>,
 }
 
 impl Interner {
@@ -468,10 +524,15 @@ impl Interner {
             Some(id) => id,
             None => self.allocate(0),
         };
-        Key {
-            id,
-            text: Rc::from(text),
-        }
+        let text = match self.hash_texts.get(text) {
+            Some(cached) => cached.clone(),
+            None => {
+                let cached: Rc<str> = Rc::from(text);
+                self.hash_texts.insert(text.to_string(), cached.clone());
+                cached
+            }
+        };
+        Key { id, text }
     }
 
     fn intern_string_index(&mut self, text: &str) -> usize {
@@ -635,7 +696,7 @@ type MemoResult = Option<(usize, NodeId)>;
 type MemoKey = (usize, usize, bool);
 type DynMemoKey = (usize, usize, bool, u64);
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct LazySpine {
     body: usize,
     min: usize,
@@ -683,7 +744,7 @@ struct Parser<'a> {
     atoms: &'a [Atom],
     memo_modes: &'a [u8],
     char_classes: &'a [Vec<(u32, u32)>],
-    lazy_spines: Vec<Option<LazySpine>>,
+    lazy_spines: &'a [Option<LazySpine>],
     memo: FastMap<MemoKey, MemoResult>,
     dyn_memo: FastMap<DynMemoKey, MemoResult>,
     depth: usize,
@@ -702,12 +763,8 @@ impl<'a> Parser<'a> {
         atoms: &'a [Atom],
         memo_modes: &'a [u8],
         char_classes: &'a [Vec<(u32, u32)>],
+        lazy_spines: &'a [Option<LazySpine>],
     ) -> Self {
-        let lazy_spines = atoms
-            .iter()
-            .enumerate()
-            .map(|(id, _)| lazy_spine_for(atoms, id))
-            .collect();
         Self {
             input,
             atoms,
@@ -777,7 +834,17 @@ impl<'a> Parser<'a> {
         pos: usize,
         consume_all: bool,
     ) -> Result<Option<(usize, NodeId)>, Error> {
-        match self.memo_mode(atom_id) {
+        let mode = self.memo_mode(atom_id);
+        let trivial = mode == 0
+            && matches!(
+                self.atoms.get(atom_id),
+                Some(Atom::Str(_) | Atom::CharClass(_) | Atom::CharSeq(_) | Atom::Cut)
+            );
+        if trivial {
+            let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+            return Ok(self.apply_consume_all(raw, consume_all));
+        }
+        match mode {
             2 => self.match_atom_uncached(atom_id, pos, consume_all),
             1 => {
                 let signature = self.state.signature();
@@ -2275,6 +2342,12 @@ fn collect_leaves(
             }
         }
         NodeData::Hash { pairs } => {
+            if pairs.len() == 1 {
+                path.push(pairs[0].0.text.to_string());
+                collect_leaves(arena, pairs[0].1, input, path, out);
+                path.pop();
+                return;
+            }
             let mut map: std::collections::BTreeMap<&str, NodeId> =
                 std::collections::BTreeMap::new();
             for (key, value) in pairs {
@@ -2579,13 +2652,19 @@ fn tokenize_region(
     diagnostics: &mut Vec<Diagnostic>,
     mut profile: Option<&mut ProfileAccum>,
 ) -> Result<Vec<WorkToken>, Error> {
-    let mut parser = Parser::new(input, &entry.atoms, &entry.memo_modes, &plan.char_classes);
-    let parse_start = profile.is_some().then(Instant::now);
+    let mut parser = Parser::new(
+        input,
+        &entry.atoms,
+        &entry.memo_modes,
+        &plan.char_classes,
+        &entry.lazy_spines,
+    );
+    let parse_timer = profile.is_some().then(PhaseTimer::start);
     let raw = parser.parse(entry.root)?;
-    if let (Some(accum), Some(start)) = (profile.as_deref_mut(), parse_start) {
-        accum.parse_ns += start.elapsed().as_nanos();
+    if let (Some(accum), Some(timer)) = (profile.as_deref_mut(), parse_timer) {
+        accum.parse_ns += timer.elapsed_ns();
     }
-    let binding_start = profile.is_some().then(Instant::now);
+    let binding_timer = profile.is_some().then(PhaseTimer::start);
     let mut arena = parser.arena;
     let mut interner = parser.interner;
     let Some(raw) = raw else {
@@ -2659,8 +2738,8 @@ fn tokenize_region(
             diagnostics,
         );
     }
-    if let (Some(accum), Some(start)) = (profile.as_deref_mut(), binding_start) {
-        accum.binding_ns += start.elapsed().as_nanos();
+    if let (Some(accum), Some(timer)) = (profile.as_deref_mut(), binding_timer) {
+        accum.binding_ns += timer.elapsed_ns();
     }
     Ok(work)
 }
@@ -2726,6 +2805,8 @@ pub struct CompiledPlan {
     pub char_classes: Vec<Vec<(u32, u32)>>,
     #[serde(default)]
     pub languages: Vec<LanguageSpec>,
+    #[serde(skip)]
+    language_index: FastMap<String, usize>,
     pub checksum: String,
 }
 
@@ -2844,6 +2925,12 @@ impl CompiledPlan {
                     &entry.atoms,
                     self.char_classes.len(),
                 )?;
+                entry.lazy_spines = entry
+                    .atoms
+                    .iter()
+                    .enumerate()
+                    .map(|(id, _)| lazy_spine_for(&entry.atoms, id))
+                    .collect();
             }
             if !entry_names.contains(&language.default_entry) {
                 return Err(format!(
@@ -2859,7 +2946,43 @@ impl CompiledPlan {
                     ));
                 }
             }
+            language.path_bindings.clear();
+            language.rule_bindings.clear();
+            let binding_selectors: Vec<(bool, String)> = language
+                .bindings
+                .iter()
+                .map(|binding| (binding.kind == "path", binding.selector.clone()))
+                .collect();
+            for (index, (is_path, selector)) in binding_selectors.into_iter().enumerate() {
+                let map = if is_path {
+                    &mut language.path_bindings
+                } else {
+                    &mut language.rule_bindings
+                };
+                map.entry(selector).or_insert(index);
+            }
+            language.path_embeds.clear();
+            language.rule_embeds.clear();
+            let embed_selectors: Vec<(bool, String)> = language
+                .embeds
+                .iter()
+                .map(|embed| (embed.path_selector, embed.selector.clone()))
+                .collect();
+            for (index, (is_path, selector)) in embed_selectors.into_iter().enumerate() {
+                let map = if is_path {
+                    &mut language.path_embeds
+                } else {
+                    &mut language.rule_embeds
+                };
+                map.entry(selector).or_insert(index);
+            }
         }
+        self.language_index = self
+            .languages
+            .iter()
+            .enumerate()
+            .map(|(index, language)| (language.id.clone(), index))
+            .collect();
         let main = self.language(&self.main_language).ok_or_else(|| {
             format!(
                 "compiled plan main language `{}` is missing",
@@ -2880,7 +3003,9 @@ impl CompiledPlan {
     }
 
     pub fn language(&self, id: &str) -> Option<&LanguageSpec> {
-        self.languages.iter().find(|language| language.id == id)
+        self.language_index
+            .get(id)
+            .and_then(|&index| self.languages.get(index))
     }
 
     /// Validates that the plan covers `language_id` and that its provenance
@@ -3151,6 +3276,8 @@ pub struct EntrySpec {
     pub atoms: Vec<Atom>,
     #[serde(default)]
     pub memo_modes: Vec<u8>,
+    #[serde(skip)]
+    lazy_spines: Vec<Option<LazySpine>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -3180,30 +3307,116 @@ pub struct LanguageSpec {
     pub embeds: Vec<EmbedSpec>,
     #[serde(skip)]
     default_binding_modifiers: Vec<String>,
+    #[serde(skip)]
+    path_bindings: FastMap<String, usize>,
+    #[serde(skip)]
+    rule_bindings: FastMap<String, usize>,
+    #[serde(skip)]
+    path_embeds: FastMap<String, usize>,
+    #[serde(skip)]
+    rule_embeds: FastMap<String, usize>,
 }
 
 impl LanguageSpec {
     fn resolve_binding(&self, path: &str, capture: &str) -> (&str, &[String]) {
-        for binding in &self.bindings {
-            if binding.kind == "path" && binding.selector == path {
-                return (binding.role.as_str(), &binding.modifiers);
-            }
+        if let Some(&index) = self.path_bindings.get(path) {
+            let binding = &self.bindings[index];
+            return (binding.role.as_str(), &binding.modifiers);
         }
-        for binding in &self.bindings {
-            if binding.kind == "rule" && binding.selector == capture {
-                return (binding.role.as_str(), &binding.modifiers);
-            }
+        if let Some(&index) = self.rule_bindings.get(capture) {
+            let binding = &self.bindings[index];
+            return (binding.role.as_str(), &binding.modifiers);
         }
         (self.defaults.role.as_str(), &self.default_binding_modifiers)
     }
 
     fn resolve_embed(&self, path: &str, capture: &str) -> Option<&EmbedSpec> {
-        for embed in &self.embeds {
-            let actual = if embed.path_selector { path } else { capture };
-            if embed.selector == actual {
-                return Some(embed);
-            }
+        match (
+            self.path_embeds.get(path).copied(),
+            self.rule_embeds.get(capture).copied(),
+        ) {
+            (None, None) => None,
+            (Some(index), None) | (None, Some(index)) => self.embeds.get(index),
+            (Some(path_index), Some(rule_index)) => self.embeds.get(path_index.min(rule_index)),
         }
-        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn plan_with(bindings: Value, embeds: Value) -> CompiledPlan {
+        let mut value = json!({
+            "kind": "semalume.compiled-plan",
+            "schema_version": "1.0.0",
+            "plan_format_version": 1,
+            "codegen_version": "test",
+            "main_language": "x",
+            "main_entry": "main",
+            "sources": [{
+                "language": "x",
+                "grammar_checksum": format!("sha256:{}", "0".repeat(64)),
+                "semantics_checksum": format!("sha256:{}", "0".repeat(64)),
+                "source_hash": format!("sha256:{}", "0".repeat(64)),
+            }],
+            "char_classes": [],
+            "languages": [{
+                "id": "x",
+                "entries": [{
+                    "name": "main",
+                    "root": 0,
+                    "atoms": [{"Str": "x"}],
+                    "memo_modes": [],
+                }],
+                "default_entry": "main",
+                "defaults": {
+                    "role": "text",
+                    "whitespace_role": "whitespace",
+                    "unparsed_role": "unparsed",
+                    "invalid_role": "invalid",
+                    "modifiers": ["m"],
+                },
+                "bindings": bindings,
+                "embeds": embeds,
+            }],
+        });
+        let checksum = crate::canonical::checksum(&value, &["checksum"]);
+        value
+            .as_object_mut()
+            .unwrap()
+            .insert("checksum".to_string(), Value::String(checksum));
+        CompiledPlan::from_json(&value.to_string()).expect("valid plan")
+    }
+
+    #[test]
+    fn precomputed_lookup_indexes_preserve_first_match_order() {
+        let plan = plan_with(
+            json!([
+                {"kind": "rule", "selector": "shared", "role": "rule.first", "modifiers": []},
+                {"kind": "path", "selector": "shared", "role": "path.first", "modifiers": ["b"]},
+                {"kind": "path", "selector": "shared", "role": "path.second", "modifiers": ["a"]}
+            ]),
+            json!([
+                {"selector": "shared", "path_selector": false, "language": "rule-lang", "entry": "main", "max_depth": 1},
+                {"selector": "shared", "path_selector": true, "language": "path-lang", "entry": "main", "max_depth": 2}
+            ]),
+        );
+        let language = plan.language("x").expect("language");
+        let (role, modifiers) = language.resolve_binding("shared", "shared");
+        assert_eq!(role, "path.first");
+        assert_eq!(modifiers, &vec!["b".to_string()]);
+        assert_eq!(language.resolve_binding("other", "shared").0, "rule.first");
+        assert_eq!(language.resolve_binding("other", "other").0, "text");
+        assert_eq!(
+            language.resolve_embed("shared", "shared").unwrap().language,
+            "rule-lang"
+        );
+        assert_eq!(
+            language.resolve_embed("shared", "other").unwrap().language,
+            "path-lang"
+        );
+        assert!(language.resolve_embed("other", "other").is_none());
     }
 }

@@ -20,6 +20,44 @@ use semalume::compiled::CompiledPlan;
 use semalume::{Lexicon, TokenizeBackend};
 use serde_json::json;
 
+#[cfg(unix)]
+mod cpu_clock {
+    #[repr(C)]
+    struct Timespec {
+        tv_sec: i64,
+        tv_nsec: i64,
+    }
+
+    #[cfg(target_os = "macos")]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 16;
+    #[cfg(not(target_os = "macos"))]
+    const CLOCK_THREAD_CPUTIME_ID: i32 = 3;
+
+    extern "C" {
+        fn clock_gettime(clock_id: i32, tp: *mut Timespec) -> i32;
+    }
+
+    pub fn now_seconds() -> Option<f64> {
+        let mut value = Timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        let status = unsafe { clock_gettime(CLOCK_THREAD_CPUTIME_ID, &mut value) };
+        (status == 0).then(|| value.tv_sec as f64 + value.tv_nsec as f64 / 1_000_000_000.0)
+    }
+}
+
+#[cfg(not(unix))]
+mod cpu_clock {
+    pub fn now_seconds() -> Option<f64> {
+        None
+    }
+}
+
+fn cpu_elapsed_ms(start: Option<f64>) -> Option<f64> {
+    Some((cpu_clock::now_seconds()? - start?) * 1000.0)
+}
+
 const TOP_LANGUAGES: &[&str] = &[
     "json",
     "markdown",
@@ -130,27 +168,42 @@ fn benchmark_language(
     let mut plan_load_samples = Vec::with_capacity(iterations);
     let mut compiled_samples = Vec::with_capacity(iterations);
     let mut interpreter_samples = Vec::with_capacity(iterations);
+    let mut plan_load_cpu = Vec::with_capacity(iterations);
+    let mut compiled_cpu = Vec::with_capacity(iterations);
+    let mut interpreter_cpu = Vec::with_capacity(iterations);
     let mut parse_samples = Vec::with_capacity(iterations);
     let mut binding_samples = Vec::with_capacity(iterations);
     for _ in 0..iterations {
         let start = Instant::now();
+        let cpu = cpu_clock::now_seconds();
         let loaded = CompiledPlan::from_json(&plan_text).expect("plan load");
         std::hint::black_box(loaded.language(language).is_some());
         plan_load_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        if let Some(value) = cpu_elapsed_ms(cpu) {
+            plan_load_cpu.push(value);
+        }
 
         let start = Instant::now();
+        let cpu = cpu_clock::now_seconds();
         let stream = lexicon
             .tokenize_with_backend(language, None, &input, TokenizeBackend::Compiled)
             .expect("compiled tokenize");
         std::hint::black_box(stream.tokens.len());
         compiled_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        if let Some(value) = cpu_elapsed_ms(cpu) {
+            compiled_cpu.push(value);
+        }
 
         let start = Instant::now();
+        let cpu = cpu_clock::now_seconds();
         let stream = lexicon
             .tokenize_with_backend(language, None, &input, TokenizeBackend::Interpreter)
             .expect("interpreter tokenize");
         std::hint::black_box(stream.tokens.len());
         interpreter_samples.push(start.elapsed().as_secs_f64() * 1000.0);
+        if let Some(value) = cpu_elapsed_ms(cpu) {
+            interpreter_cpu.push(value);
+        }
 
         let (_, profile) = plan
             .profile_tokenize(language, None, &input)
@@ -161,7 +214,7 @@ fn benchmark_language(
 
     let compiled_p50 = percentile(&compiled_samples, 0.50);
     let interpreter_p50 = percentile(&interpreter_samples, 0.50);
-    json!({
+    let mut output = json!({
         "language": language,
         "input_bytes": input.len(),
         "tokens": compiled.tokens.len(),
@@ -178,7 +231,16 @@ fn benchmark_language(
         "classification": classification.display().to_string(),
         "plan": plan_path.display().to_string(),
         "input": input_path.display().to_string(),
-    })
+    });
+    if !compiled_cpu.is_empty() && !interpreter_cpu.is_empty() {
+        output["plan_load_cpu"] = summarize(&plan_load_cpu);
+        output["compiled_tokenize_cpu"] = summarize(&compiled_cpu);
+        output["interpreter_tokenize_cpu"] = summarize(&interpreter_cpu);
+        output["speedup_cpu_p50"] = json!(round4(
+            percentile(&interpreter_cpu, 0.50) / percentile(&compiled_cpu, 0.50)
+        ));
+    }
+    output
 }
 
 fn main() {
