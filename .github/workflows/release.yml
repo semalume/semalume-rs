@@ -21,8 +21,10 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # Precompiled binaries for every supported platform (one native runner per
-  # target so each artifact is executed and version-checked on its own host).
+  # Precompiled binaries for every supported platform. Native runners execute
+  # and version-check each artifact on its own host; the macOS arm64 binary is
+  # cross-compiled on the Intel runner while hosted macOS arm64 capacity is
+  # constrained, with its Mach-O architecture verified before packaging.
   build:
     name: Build (${{ matrix.target }})
     runs-on: ${{ matrix.os }}
@@ -32,7 +34,7 @@ jobs:
         include:
           - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
           - { os: ubuntu-22.04-arm, target: aarch64-unknown-linux-gnu, archive: tar.gz }
-          - { os: macos-14, target: aarch64-apple-darwin, archive: tar.gz }
+          - { os: macos-15-intel, target: aarch64-apple-darwin, archive: tar.gz, cross: true }
           - { os: macos-15-intel, target: x86_64-apple-darwin, archive: tar.gz }
           - { os: windows-2022, target: x86_64-pc-windows-msvc, archive: zip }
           - { os: windows-11-arm, target: aarch64-pc-windows-msvc, archive: zip }
@@ -55,6 +57,7 @@ jobs:
         run: cargo build --release --target ${{ matrix.target }}
 
       - name: Smoke the binary
+        if: ${{ !matrix.cross }}
         shell: bash
         env:
           VERSION: ${{ inputs.version }}
@@ -66,6 +69,17 @@ jobs:
           OUT="$("$BIN" version)"
           echo "$OUT"
           [ "$OUT" = "semalume-rs ${VERSION}" ] || { echo "unexpected version output: $OUT" >&2; exit 1; }
+
+      - name: Smoke the cross-compiled binary
+        if: ${{ matrix.cross }}
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: |
+          set -euo pipefail
+          BIN="target/${TARGET}/release/semalume-rs"
+          file "$BIN"
+          lipo -archs "$BIN" | grep -qw arm64
 
       - name: Package
         shell: bash
