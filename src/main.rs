@@ -47,7 +47,9 @@ fn usage() -> ! {
            version\n\
          artifact resolution (instead of explicit --grammar/--classification):\n\
            --bundle <semalume.bundle.json> --language <id>\n\
-           --cache <cache-dir> --language <id> [--collection <file> [--lockfile <file>]]"
+           --cache <cache-dir> --language <id> [--collection <file> [--lockfile <file>]]\n\
+         compiled plan override (any artifact-resolution mode):\n\
+           --compiled-plan FILE"
     );
     std::process::exit(64);
 }
@@ -66,6 +68,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "changes",
     "classification",
     "collection",
+    "compiled-plan",
     "deep-grammar",
     "dir",
     "edits",
