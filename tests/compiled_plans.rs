@@ -1,6 +1,6 @@
 #![cfg(feature = "compiled")]
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use semalume::{Lexicon, TokenizeBackend};
@@ -121,11 +121,7 @@ fn sibling_compiled_plan_is_auto_discovered_and_rejects_malformed() {
     let plan = temp.join("json.compiled.json");
     std::fs::copy(source.join("json.parg.json"), &grammar).unwrap();
     std::fs::copy(source.join("json.smls.json"), &classification).unwrap();
-    std::fs::write(
-        &plan,
-        include_str!("../src/compiled/plans/json.json"),
-    )
-    .unwrap();
+    std::fs::write(&plan, include_str!("../src/compiled/plans/json.json")).unwrap();
 
     let mut lexicon = Lexicon::new();
     lexicon
@@ -189,25 +185,52 @@ fn run() {
     }
     let fixture: Value =
         serde_json::from_str(&std::fs::read_to_string(&fixture_path).unwrap()).unwrap();
-    let mut by_language: BTreeMap<&str, Vec<&Value>> = BTreeMap::new();
-    for vector in fixture["vectors"].as_array().unwrap() {
-        let language = vector["language"].as_str().unwrap();
-        if TOP_LANGUAGES.contains(&language) {
-            by_language.entry(language).or_default().push(vector);
-        }
-    }
     let artifacts = std::env::var_os("SEMALUME_ARTIFACTS_DIR")
         .map(PathBuf::from)
         .unwrap_or_else(|| root().join("build/artifacts"));
     let language_filter = std::env::var("SEMALUME_COMPILED_PLANS_FILTER").ok();
-    let mut total_checked = 0usize;
-    let mut total_compiled = 0usize;
-    for language in TOP_LANGUAGES {
-        if let Some(filter) = &language_filter {
-            if filter != language {
+    // The embedded top-language plans are always checked. Every other digest
+    // fixture language is included when the artifact tree carries a sibling
+    // `<id>.compiled.json` plan (e.g. the canonical semalume-data artifact
+    // ships plans for the full registry), so the same test is a top-language
+    // smoke in CI and a full-registry parity sweep wherever the plans exist.
+    let mut languages: Vec<String> = Vec::new();
+    if let Some(filter) = &language_filter {
+        languages.push(filter.clone());
+    } else {
+        languages.extend(TOP_LANGUAGES.iter().map(|language| (*language).to_string()));
+        for language in fixture["languages"].as_array().unwrap() {
+            let Some(language) = language.as_str() else {
+                continue;
+            };
+            if TOP_LANGUAGES.contains(&language) {
                 continue;
             }
+            let dir = artifacts.join("languages").join(language);
+            if dir.join(format!("{language}.compiled.json")).is_file()
+                && dir.join(format!("{language}.parg.json")).is_file()
+                && dir.join(format!("{language}.smls.json")).is_file()
+            {
+                languages.push(language.to_string());
+            }
         }
+        languages.sort();
+    }
+    let selected: BTreeSet<&str> = languages.iter().map(String::as_str).collect();
+    let mut by_language: BTreeMap<String, Vec<&Value>> = BTreeMap::new();
+    for vector in fixture["vectors"].as_array().unwrap() {
+        let language = vector["language"].as_str().unwrap();
+        if selected.contains(language) {
+            by_language
+                .entry(language.to_string())
+                .or_default()
+                .push(vector);
+        }
+    }
+    let mut total_checked = 0usize;
+    let mut total_compiled = 0usize;
+    let mut languages_checked = 0usize;
+    for language in &languages {
         let dir = artifacts.join("languages").join(language);
         let grammar = dir.join(format!("{language}.parg.json"));
         let classification = dir.join(format!("{language}.smls.json"));
@@ -262,28 +285,33 @@ fn run() {
                     );
                     compiled_ok += 1;
                 }
-                Err(_) => {
+                Err(error) => {
+                    let debug = std::env::var_os("SEMALUME_DEBUG_COMPILED").is_some();
+                    let detail = if debug {
+                        let plan_path = dir.join(format!("{language}.compiled.json"));
+                        std::fs::read_to_string(&plan_path)
+                            .ok()
+                            .and_then(|text| {
+                                semalume::compiled::CompiledPlan::from_json(&text).ok()
+                            })
+                            .and_then(|plan| {
+                                semalume::compiled::tokenize_plan_checked(
+                                    &plan, language, None, input,
+                                )
+                                .err()
+                            })
+                            .unwrap_or_else(|| error.to_string())
+                    } else {
+                        error.to_string()
+                    };
                     if !needs_recovery {
                         panic!(
-                            "compiled plan unexpectedly fell back for strict-parsable {}",
+                            "compiled plan unexpectedly fell back for strict-parsable {}: {detail}",
                             vector["name"]
                         );
                     }
-                    if std::env::var_os("SEMALUME_DEBUG_COMPILED").is_some() {
-                        let plan_path = root()
-                            .join("semalume-rs/src/compiled/plans")
-                            .join(format!("{language}.json"));
-                        let plan = semalume::compiled::CompiledPlan::from_json(
-                            &std::fs::read_to_string(&plan_path).unwrap(),
-                        )
-                        .unwrap();
-                        eprintln!(
-                            "compiled failure for {}: {}",
-                            vector["name"],
-                            semalume::compiled::tokenize_plan_checked(&plan, language, None, input)
-                                .err()
-                                .unwrap_or_else(|| "unknown".to_string())
-                        );
+                    if debug {
+                        eprintln!("compiled failure for {}: {detail}", vector["name"]);
                     }
                     fallback += 1;
                 }
@@ -297,8 +325,18 @@ fn run() {
             );
         }
         total_compiled += compiled_ok;
-        eprintln!("compiled plan parity {language}: {compiled_ok} compiled, {fallback} fallback");
+        languages_checked += 1;
+        if language_filter.is_some() || TOP_LANGUAGES.contains(&language.as_str()) {
+            eprintln!(
+                "compiled plan parity {language}: {compiled_ok} compiled, {fallback} fallback"
+            );
+        }
     }
-    assert!(total_checked > 0, "no top-language vectors checked");
-    assert!(total_compiled > 0, "compiled plans never engaged");
+    assert!(total_checked > 0, "no compiled-plan vectors checked");
+    if language_filter.is_none() {
+        assert!(total_compiled > 0, "compiled plans never engaged");
+    }
+    eprintln!(
+        "compiled plan parity summary: {languages_checked} languages, {total_checked} vectors, {total_compiled} compiled"
+    );
 }
