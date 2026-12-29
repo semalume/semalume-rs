@@ -26,7 +26,8 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   `markdown`, `adoc`, `ruby`, `python`, `html`, `css`, and `javascript`, and unsupported
   constructs or parse recovery fall back to the interpreter.
   `TokenizeBackend::Interpreter` and `TokenizeBackend::Compiled` are explicit for testing and
-  benchmarking. Receipt: `benchmarks/receipts/2026-12-28-compiled-plan.md`.
+  benchmarking. Receipts: `benchmarks/receipts/2026-12-28-compiled-plan.md`
+  and `benchmarks/receipts/2026-12-29-compiled-plan-specialization.md`.
 - `fastparse` — direct parsanol portable-parse path + in-arena AST walk (avoids quadratic shape
   JSON materialization); byte-identical to the shape path (verified on all corpora).
 - `cst` — lossless concrete syntax tree (grammar node kinds/paths, roles/modifiers, trivia,
