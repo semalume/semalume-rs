@@ -197,3 +197,55 @@ fn validate_emits_machine_readable_json_and_sarif() {
     assert!(!ok, "unsupported format must fail");
     assert!(stderr.contains("unsupported validate format"), "{stderr}");
 }
+
+#[test]
+fn compiled_plan_option_loads_plan_and_rejects_invalid_plan() {
+    let Some((grammar, classification)) = json_artifacts() else {
+        return;
+    };
+    let temp = std::env::temp_dir().join(format!("semalume-cli-plan-{}", std::process::id()));
+    std::fs::create_dir_all(&temp).expect("create temp dir");
+    let input = temp.join("input.json");
+    std::fs::write(&input, "{\"a\": 1}\n").expect("write input");
+    let plan = temp.join("json.compiled.json");
+    std::fs::write(&plan, include_str!("../src/compiled/plans/json.json"))
+        .expect("write compiled plan");
+
+    let (ok, stdout, stderr) = run(&[
+        "tokenize",
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--classification",
+        classification.to_str().unwrap(),
+        "--input",
+        input.to_str().unwrap(),
+        "--compiled-plan",
+        plan.to_str().unwrap(),
+    ]);
+    assert!(ok, "tokenize with --compiled-plan failed: {stderr}");
+    let stream: serde_json::Value = serde_json::from_str(&stdout).expect("token stream JSON");
+    assert_eq!(stream["language"], "json");
+    assert!(
+        stream["tokens"].as_array().is_some_and(|tokens| !tokens.is_empty()),
+        "expected tokens from compiled plan: {stdout}"
+    );
+
+    std::fs::write(&plan, "{\"kind\":\"not-a-plan\"}").expect("write bad plan");
+    let (ok, _stdout, stderr) = run(&[
+        "tokenize",
+        "--grammar",
+        grammar.to_str().unwrap(),
+        "--classification",
+        classification.to_str().unwrap(),
+        "--input",
+        input.to_str().unwrap(),
+        "--compiled-plan",
+        plan.to_str().unwrap(),
+    ]);
+    assert!(!ok, "invalid compiled plan must fail");
+    assert!(
+        stderr.contains("semalume.compiled-plan"),
+        "unexpected error: {stderr}"
+    );
+    let _ = std::fs::remove_dir_all(&temp);
+}
