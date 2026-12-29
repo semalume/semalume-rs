@@ -12,7 +12,7 @@ use crate::error::{Result, SemalumeError};
 use crate::semantic_lint::SemanticLintArtifact;
 
 /// Maximum nesting depth for delegate composition (guards against cycles).
-const MAX_DELEGATE_DEPTH: usize = 8;
+pub(crate) const MAX_DELEGATE_DEPTH: usize = 8;
 
 /// Byte length + role of a composed token (before final offsets/positions
 /// are assigned). Used by the `do_insertions` merge and the delegation
@@ -1385,7 +1385,7 @@ pub(crate) fn do_insertions(
 /// Pygments `DelegatingLexer` buffering pass: language tokens whose role is
 /// `needle` accumulate into the root lexer's input buffer; all other tokens
 /// are queued as insertions at their buffered byte position.
-fn delegating_buffers(
+pub(crate) fn delegating_buffers(
     input: &str,
     language_tokens: &[RoleToken],
     needle: &str,
@@ -1440,7 +1440,7 @@ fn delegating_buffers(
 /// Resolves a literate style (`auto`, `bird`, `latex`). `auto` inspects the
 /// first non-whitespace character: `%` or `\` means latex, anything else
 /// (including empty input) means bird.
-fn resolve_literate_style(input: &str, style: &str) -> Result<&'static str> {
+pub(crate) fn resolve_literate_style(input: &str, style: &str) -> Result<&'static str> {
     match style {
         "auto" => match input.trim_start().chars().next() {
             Some('%') | Some('\\') => Ok("latex"),
@@ -1491,7 +1491,7 @@ fn match_bird_line(line: &str) -> Option<(usize, usize)> {
 /// Pygments `LiterateLexer` bird-style pass: `>` lines contribute their
 /// remainder (group2) to the base-code buffer and their marker (group1) as a
 /// `comment.special` insertion; all other lines are `text` insertions.
-fn literate_bird_buffers(text: &str) -> (Vec<u8>, Vec<(usize, Vec<RoleToken>)>) {
+pub(crate) fn literate_bird_buffers(text: &str) -> (Vec<u8>, Vec<(usize, Vec<RoleToken>)>) {
     let mut code: Vec<u8> = Vec::new();
     let mut insertions: Vec<(usize, Vec<RoleToken>)> = Vec::new();
     for line in pygments_lines(text) {
@@ -1523,12 +1523,12 @@ fn literate_bird_buffers(text: &str) -> (Vec<u8>, Vec<(usize, Vec<RoleToken>)>) 
 /// Pygments `LiterateLexer` latex-style pass: `\begin{code}` ... `\end{code}`
 /// blocks are buffered as latex and tokenized by `tokenize_tex` into
 /// insertions; the lines in between accumulate into the base-code buffer.
-fn literate_latex_buffers<F>(
+pub(crate) fn literate_latex_buffers<F, E>(
     text: &str,
     tokenize_tex: &mut F,
-) -> Result<(Vec<u8>, Vec<(usize, Vec<RoleToken>)>)>
+) -> std::result::Result<(Vec<u8>, Vec<(usize, Vec<RoleToken>)>), E>
 where
-    F: FnMut(&str) -> Result<Vec<RoleToken>>,
+    F: FnMut(&str) -> std::result::Result<Vec<RoleToken>, E>,
 {
     let mut code: Vec<u8> = Vec::new();
     let mut insertions: Vec<(usize, Vec<RoleToken>)> = Vec::new();
@@ -1706,17 +1706,18 @@ mod tests {
     fn literate_latex_buffers_matches_pygments() {
         let text = "\\documentclass{article}\n\\begin{code}\nmain = 1\n\\end{code}\nmore tex\n";
         let mut chunks: Vec<String> = Vec::new();
-        let (code, insertions) = literate_latex_buffers(text, &mut |chunk: &str| {
-            chunks.push(chunk.to_string());
-            Ok(chunk
-                .bytes()
-                .map(|byte| RoleToken {
-                    length: 1,
-                    role: format!("tex.{}", byte as char),
-                })
-                .collect())
-        })
-        .unwrap();
+        let (code, insertions) =
+            literate_latex_buffers(text, &mut |chunk: &str| -> Result<Vec<RoleToken>> {
+                chunks.push(chunk.to_string());
+                Ok(chunk
+                    .bytes()
+                    .map(|byte| RoleToken {
+                        length: 1,
+                        role: format!("tex.{}", byte as char),
+                    })
+                    .collect())
+            })
+            .unwrap();
         assert_eq!(String::from_utf8(code).unwrap(), "main = 1\n");
         assert_eq!(
             chunks,

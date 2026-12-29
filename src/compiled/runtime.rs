@@ -1220,14 +1220,14 @@ impl<'a> Parser<'a> {
                 arms,
                 default,
             } => {
-                let Some(current) = self.state.state_text(slot, self.input) else {
-                    return Ok(None);
-                };
+                let current = self.state.state_text(slot, self.input);
                 let mut target = None;
-                for (value, atom) in arms {
-                    if value == current.as_str() {
-                        target = Some(*atom);
-                        break;
+                if let Some(current) = current.as_deref() {
+                    for (value, atom) in arms {
+                        if value == current {
+                            target = Some(*atom);
+                            break;
+                        }
                     }
                 }
                 let target = target.or(*default);
@@ -2318,6 +2318,38 @@ struct Leaf {
     capture: String,
 }
 
+/// Walks the raw derivation the same way the interpreter's fast path does:
+/// captures sharing a name in one flattened sequence all survive, while each
+/// capture value is shaped in isolation before the parslet-compatible walk.
+fn collect_captures(
+    arena: &mut AstArena,
+    interner: &mut Interner,
+    node: NodeId,
+    input: &str,
+    path: &mut Vec<String>,
+    out: &mut Vec<Leaf>,
+) {
+    match arena.get(node).clone() {
+        NodeData::Hash { pairs } => {
+            for (key, value) in pairs {
+                let shaped = to_parslet_compatible(value, input, arena, interner);
+                path.push(key.text.to_string());
+                collect_leaves(arena, shaped, input, path, out);
+                path.pop();
+            }
+        }
+        NodeData::Array { items } => {
+            for item in items {
+                if is_tag_node(arena, item, input) {
+                    continue;
+                }
+                collect_captures(arena, interner, item, input, path, out);
+            }
+        }
+        _ => {}
+    }
+}
+
 fn collect_leaves(
     arena: &AstArena,
     node: NodeId,
@@ -2676,10 +2708,16 @@ fn tokenize_region(
             ),
         ));
     };
-    let transformed = to_parslet_compatible(raw, input, &mut arena, &mut interner);
     let mut leaves = Vec::new();
     let mut path = Vec::new();
-    collect_leaves(&arena, transformed, input, &mut path, &mut leaves);
+    collect_captures(
+        &mut arena,
+        &mut interner,
+        raw,
+        input,
+        &mut path,
+        &mut leaves,
+    );
     let accepted = resolve_overlaps(&mut leaves, input, diagnostics, base_offset);
 
     let mut work: Vec<WorkToken> = Vec::new();
@@ -2983,6 +3021,25 @@ impl CompiledPlan {
             .enumerate()
             .map(|(index, language)| (language.id.clone(), index))
             .collect();
+        for language in &self.languages {
+            let Some(delegate) = &language.delegate else {
+                continue;
+            };
+            match delegate {
+                DelegateSpec::Delegating {
+                    root,
+                    language: inner,
+                    ..
+                } => {
+                    validate_delegate_target(self, &language.id, root)?;
+                    validate_delegate_target(self, &language.id, inner)?;
+                }
+                DelegateSpec::Literate { base, tex, .. } => {
+                    validate_delegate_target(self, &language.id, base)?;
+                    validate_delegate_target(self, &language.id, tex)?;
+                }
+            }
+        }
         let main = self.language(&self.main_language).ok_or_else(|| {
             format!(
                 "compiled plan main language `{}` is missing",
@@ -3068,7 +3125,7 @@ impl CompiledPlan {
         entry: Option<&str>,
         input: &str,
     ) -> Result<TokenStream, Error> {
-        self.tokenize_internal(language_id, entry, input, None)
+        self.tokenize_internal(language_id, entry, input, None, 0)
     }
 
     /// Tokenizes and reports parse vs shape/binding phase timings.
@@ -3079,7 +3136,7 @@ impl CompiledPlan {
         input: &str,
     ) -> Result<(TokenStream, TokenizeProfile), Error> {
         let mut accum = ProfileAccum::default();
-        let stream = self.tokenize_internal(language_id, entry, input, Some(&mut accum))?;
+        let stream = self.tokenize_internal(language_id, entry, input, Some(&mut accum), 0)?;
         Ok((
             stream,
             TokenizeProfile {
@@ -3095,6 +3152,7 @@ impl CompiledPlan {
         entry: Option<&str>,
         input: &str,
         profile: Option<&mut ProfileAccum>,
+        depth: usize,
     ) -> Result<TokenStream, Error> {
         let spec = self.language(language_id).ok_or_else(|| {
             Error::unsupported(
@@ -3110,6 +3168,9 @@ impl CompiledPlan {
             .ok_or_else(|| {
                 Error::unsupported("unknown-entry", format!("unknown entry: {entry_name}"))
             })?;
+        if let Some(delegate) = &spec.delegate {
+            return self.tokenize_delegate(language_id, entry_name, input, delegate, depth);
+        }
         let mut diagnostics = Vec::new();
         let mut stack = vec![language_id.to_string()];
         let work = tokenize_region(
@@ -3152,6 +3213,181 @@ impl CompiledPlan {
             diagnostics,
         })
     }
+
+    fn tokenize_delegate(
+        &self,
+        language_id: &str,
+        entry: &str,
+        input: &str,
+        delegate: &DelegateSpec,
+        depth: usize,
+    ) -> Result<TokenStream, Error> {
+        if depth >= crate::tokenize::MAX_DELEGATE_DEPTH {
+            return Err(Error::unsupported(
+                "delegate",
+                format!(
+                    "delegate composition for language {language_id} exceeded the depth limit ({})",
+                    crate::tokenize::MAX_DELEGATE_DEPTH
+                ),
+            ));
+        }
+        let (composed, diagnostics) = match delegate {
+            DelegateSpec::Delegating {
+                root,
+                language,
+                needle,
+            } => {
+                let language_stream = self.tokenize_internal(
+                    &language.language,
+                    Some(&language.entry),
+                    input,
+                    None,
+                    depth + 1,
+                )?;
+                let language_tokens: Vec<crate::tokenize::RoleToken> = language_stream
+                    .tokens
+                    .iter()
+                    .map(|token| crate::tokenize::RoleToken {
+                        length: token.length,
+                        role: token.role.clone(),
+                    })
+                    .collect();
+                let (insertions, buffered) =
+                    crate::tokenize::delegating_buffers(input, &language_tokens, needle)
+                        .map_err(|error| Error::unsupported("delegate", error.to_string()))?;
+                let buffered_text = std::str::from_utf8(&buffered).map_err(|error| {
+                    Error::unsupported(
+                        "delegate",
+                        format!("delegate buffer is not valid UTF-8: {error}"),
+                    )
+                })?;
+                let root_stream = self.tokenize_internal(
+                    &root.language,
+                    Some(&root.entry),
+                    buffered_text,
+                    None,
+                    depth + 1,
+                )?;
+                let root_tokens: Vec<crate::tokenize::RoleToken> = root_stream
+                    .tokens
+                    .iter()
+                    .map(|token| crate::tokenize::RoleToken {
+                        length: token.length,
+                        role: token.role.clone(),
+                    })
+                    .collect();
+                let merged = crate::tokenize::do_insertions(&insertions, &root_tokens);
+                let mut diagnostics = language_stream.diagnostics;
+                diagnostics.extend(root_stream.diagnostics);
+                (merged, diagnostics)
+            }
+            DelegateSpec::Literate { base, tex, style } => {
+                let style = crate::tokenize::resolve_literate_style(input, style)
+                    .map_err(|error| Error::unsupported("delegate", error.to_string()))?;
+                let mut diagnostics = Vec::new();
+                let (code, insertions) = if style == "bird" {
+                    crate::tokenize::literate_bird_buffers(input)
+                } else {
+                    let mut tex_diagnostics = Vec::new();
+                    let mut tokenize_tex =
+                        |chunk: &str| -> Result<Vec<crate::tokenize::RoleToken>, Error> {
+                            let stream = self.tokenize_internal(
+                                &tex.language,
+                                Some(&tex.entry),
+                                chunk,
+                                None,
+                                depth + 1,
+                            )?;
+                            tex_diagnostics.extend(stream.diagnostics);
+                            Ok(stream
+                                .tokens
+                                .iter()
+                                .map(|token| crate::tokenize::RoleToken {
+                                    length: token.length,
+                                    role: token.role.clone(),
+                                })
+                                .collect())
+                        };
+                    let result = crate::tokenize::literate_latex_buffers(input, &mut tokenize_tex)?;
+                    diagnostics.extend(tex_diagnostics);
+                    result
+                };
+                let code_text = std::str::from_utf8(&code).map_err(|error| {
+                    Error::unsupported(
+                        "delegate",
+                        format!("literate code buffer is not valid UTF-8: {error}"),
+                    )
+                })?;
+                let base_stream = self.tokenize_internal(
+                    &base.language,
+                    Some(&base.entry),
+                    code_text,
+                    None,
+                    depth + 1,
+                )?;
+                let base_tokens: Vec<crate::tokenize::RoleToken> = base_stream
+                    .tokens
+                    .iter()
+                    .map(|token| crate::tokenize::RoleToken {
+                        length: token.length,
+                        role: token.role.clone(),
+                    })
+                    .collect();
+                let merged = crate::tokenize::do_insertions(&insertions, &base_tokens);
+                diagnostics.extend(base_stream.diagnostics);
+                (merged, diagnostics)
+            }
+        };
+        let index = LineIndex::new(input);
+        let mut tokens = Vec::with_capacity(composed.len());
+        let mut offset = 0usize;
+        for role_token in composed {
+            if role_token.length == 0 {
+                continue;
+            }
+            let position = index.position_of(input, offset);
+            tokens.push(Token {
+                offset,
+                length: role_token.length,
+                line: position.0 + 1,
+                column: position.1 + 1,
+                role: role_token.role,
+                modifiers: Vec::new(),
+                language: None,
+            });
+            offset += role_token.length;
+        }
+        Ok(TokenStream {
+            language: language_id.to_string(),
+            entry: entry.to_string(),
+            tokens,
+            diagnostics,
+        })
+    }
+}
+
+fn validate_delegate_target(
+    plan: &CompiledPlan,
+    language_id: &str,
+    reference: &LanguageRefSpec,
+) -> Result<(), String> {
+    let Some(target) = plan.language(&reference.language) else {
+        return Err(format!(
+            "language `{language_id}` delegate references missing language `{}`",
+            reference.language
+        ));
+    };
+    if !target
+        .entries
+        .iter()
+        .any(|entry| entry.name == reference.entry)
+    {
+        return Err(format!(
+            "language `{language_id}` delegate references missing entry `{}.{}`",
+            reference.language, reference.entry
+        ));
+    }
+    Ok(())
 }
 
 fn validate_atoms(context: &str, atoms: &[Atom], class_count: usize) -> Result<(), String> {
@@ -3296,6 +3532,37 @@ fn default_invalid_role() -> String {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct LanguageRefSpec {
+    pub language: String,
+    pub entry: String,
+}
+
+fn default_delegate_needle() -> String {
+    "other".to_string()
+}
+
+fn default_delegate_style() -> String {
+    "auto".to_string()
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum DelegateSpec {
+    Delegating {
+        root: LanguageRefSpec,
+        language: LanguageRefSpec,
+        #[serde(default = "default_delegate_needle")]
+        needle: String,
+    },
+    Literate {
+        base: LanguageRefSpec,
+        tex: LanguageRefSpec,
+        #[serde(default = "default_delegate_style")]
+        style: String,
+    },
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct LanguageSpec {
     pub id: String,
     pub entries: Vec<EntrySpec>,
@@ -3305,6 +3572,8 @@ pub struct LanguageSpec {
     pub bindings: Vec<BindingSpec>,
     #[serde(default)]
     pub embeds: Vec<EmbedSpec>,
+    #[serde(default)]
+    pub delegate: Option<DelegateSpec>,
     #[serde(skip)]
     default_binding_modifiers: Vec<String>,
     #[serde(skip)]
@@ -3348,7 +3617,7 @@ mod tests {
     use serde_json::json;
 
     fn plan_with(bindings: Value, embeds: Value) -> CompiledPlan {
-        let mut value = json!({
+        let value = json!({
             "kind": "semalume.compiled-plan",
             "schema_version": "1.0.0",
             "plan_format_version": 1,
@@ -3382,12 +3651,65 @@ mod tests {
                 "embeds": embeds,
             }],
         });
+        finalize_plan(value).expect("valid plan")
+    }
+
+    fn finalize_plan(mut value: Value) -> Result<CompiledPlan, String> {
         let checksum = crate::canonical::checksum(&value, &["checksum"]);
         value
             .as_object_mut()
             .unwrap()
             .insert("checksum".to_string(), Value::String(checksum));
-        CompiledPlan::from_json(&value.to_string()).expect("valid plan")
+        CompiledPlan::from_json(&value.to_string())
+    }
+
+    fn plan_with_languages(languages: Value) -> Result<CompiledPlan, String> {
+        let sources: Vec<Value> = languages
+            .as_array()
+            .expect("languages array")
+            .iter()
+            .map(|language| {
+                json!({
+                    "language": language.get("id").cloned().expect("language id"),
+                    "grammar_checksum": format!("sha256:{}", "0".repeat(64)),
+                    "semantics_checksum": format!("sha256:{}", "0".repeat(64)),
+                    "source_hash": format!("sha256:{}", "0".repeat(64)),
+                })
+            })
+            .collect();
+        finalize_plan(json!({
+            "kind": "semalume.compiled-plan",
+            "schema_version": "1.0.0",
+            "plan_format_version": 1,
+            "codegen_version": "test",
+            "main_language": "x",
+            "main_entry": "main",
+            "sources": sources,
+            "char_classes": [],
+            "languages": languages,
+        }))
+    }
+
+    fn language_spec(id: &str, atoms: Value, bindings: Value) -> Value {
+        json!({
+            "id": id,
+            "entries": [{
+                "name": "main",
+                "root": 0,
+                "atoms": atoms,
+                "memo_modes": [],
+            }],
+            "default_entry": "main",
+            "defaults": {
+                "role": "text",
+                "whitespace_role": "whitespace",
+                "unparsed_role": "unparsed",
+                "invalid_role": "invalid",
+                "modifiers": [],
+            },
+            "bindings": bindings,
+            "embeds": [],
+        })
     }
 
     #[test]
@@ -3418,5 +3740,101 @@ mod tests {
             "path-lang"
         );
         assert!(language.resolve_embed("other", "other").is_none());
+    }
+
+    #[test]
+    fn state_switch_falls_back_to_default_when_slot_is_unset() {
+        let plan = plan_with_languages(json!([language_spec(
+            "x",
+            json!([
+                {"Named": {"name": "tok", "atom": 1}},
+                {"StateSwitch": {"slot": "sp", "arms": [["1", 2]], "default": 3}},
+                {"Str": "wrong"},
+                {"Str": "a"}
+            ]),
+            json!([])
+        )]))
+        .expect("valid plan");
+        let stream = plan.tokenize("x", None, "a").expect("default arm matches");
+        let tokens: Vec<(&str, usize)> = stream
+            .tokens
+            .iter()
+            .map(|token| (token.role.as_str(), token.length))
+            .collect();
+        assert_eq!(tokens, vec![("text", 1)]);
+    }
+
+    #[test]
+    fn duplicate_capture_names_in_one_sequence_all_survive() {
+        let plan = plan_with_languages(json!([language_spec(
+            "x",
+            json!([
+                {"Sequence": [1, 3]},
+                {"Named": {"name": "w", "atom": 2}},
+                {"Str": "a"},
+                {"Named": {"name": "w", "atom": 4}},
+                {"Str": "b"}
+            ]),
+            json!([{"kind": "rule", "selector": "w", "role": "entity.name", "modifiers": []}])
+        )]))
+        .expect("valid plan");
+        let stream = plan.tokenize("x", None, "ab").expect("parse");
+        let tokens: Vec<(&str, usize, usize)> = stream
+            .tokens
+            .iter()
+            .map(|token| (token.role.as_str(), token.offset, token.length))
+            .collect();
+        assert_eq!(tokens, vec![("entity.name", 0, 1), ("entity.name", 1, 1)]);
+    }
+
+    #[test]
+    fn delegate_referencing_missing_language_is_rejected() {
+        let mut main = language_spec("x", json!([{"Str": "a"}]), json!([]));
+        main["delegate"] = json!({
+            "kind": "delegating",
+            "root": {"language": "root", "entry": "main"},
+            "language": {"language": "x", "entry": "main"},
+            "needle": "other"
+        });
+        let error = plan_with_languages(json!([main])).expect_err("missing delegate target");
+        assert!(
+            error.contains("delegate references missing language `root`"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn delegating_plan_composes_inner_and_root_languages() {
+        let mut main = language_spec("x", json!([{"Str": "a"}]), json!([]));
+        main["delegate"] = json!({
+            "kind": "delegating",
+            "root": {"language": "root", "entry": "main"},
+            "language": {"language": "inner", "entry": "main"},
+            "needle": "other"
+        });
+        let inner = language_spec(
+            "inner",
+            json!([
+                {"Named": {"name": "w", "atom": 1}},
+                {"Str": "a"}
+            ]),
+            json!([{"kind": "rule", "selector": "w", "role": "other", "modifiers": []}]),
+        );
+        let root = language_spec(
+            "root",
+            json!([
+                {"Named": {"name": "w", "atom": 1}},
+                {"Str": "a"}
+            ]),
+            json!([{"kind": "rule", "selector": "w", "role": "keyword", "modifiers": []}]),
+        );
+        let plan = plan_with_languages(json!([main, inner, root])).expect("valid plan");
+        let stream = plan.tokenize("x", None, "a").expect("delegate tokenizes");
+        let tokens: Vec<(&str, usize, usize)> = stream
+            .tokens
+            .iter()
+            .map(|token| (token.role.as_str(), token.offset, token.length))
+            .collect();
+        assert_eq!(tokens, vec![("keyword", 0, 1)]);
     }
 }
