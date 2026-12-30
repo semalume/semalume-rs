@@ -1426,6 +1426,26 @@ impl AstArena {
         &self.nodes[id]
     }
 
+    #[inline]
+    fn mark(&self) -> (usize, usize, usize, usize) {
+        (
+            self.nodes.len(),
+            self.array_items.len(),
+            self.hash_pairs.len(),
+            self.intern_ops.len(),
+        )
+    }
+
+    /// Discards transform-only nodes created while shaping one capture value.
+    /// Raw parse-tree nodes precede every mark; interner state is retained.
+    #[inline]
+    fn rollback(&mut self, mark: (usize, usize, usize, usize)) {
+        self.nodes.truncate(mark.0);
+        self.array_items.truncate(mark.1);
+        self.hash_pairs.truncate(mark.2);
+        self.intern_ops.truncate(mark.3);
+    }
+
     fn array(&self, start: u32, len: u32) -> &[NodeId] {
         let start = start as usize;
         &self.array_items[start..start + len as usize]
@@ -4458,6 +4478,7 @@ fn collect_captures(
             let start = *start as usize;
             let len = *len as usize;
             for index in 0..len {
+                let mark = arena.mark();
                 let key = arena.hash_pairs[start + index].0.clone();
                 let value = arena.hash_pairs[start + index].1;
                 let shaped = to_parslet_compatible(value, input, arena, interner);
@@ -4469,6 +4490,7 @@ fn collect_captures(
                     _ => collect_leaves(arena, shaped, input, path, out),
                 }
                 path.pop();
+                arena.rollback(mark);
             }
         }
         NodeData::Array { start, len } => {
@@ -4782,7 +4804,9 @@ fn resolve_overlaps(
     // (nothing can be dropped), skipping the length ordering and coverage
     // bitset. Any zero-length, out-of-bounds, or overlapping leaf falls
     // through to the full algorithm.
-    leaves.sort_unstable_by_key(|leaf| leaf.offset);
+    if !leaves.0.windows(2).all(|pair| pair[0].offset <= pair[1].offset) {
+        leaves.sort_unstable_by_key(|leaf| leaf.offset);
+    }
     {
         let mut disjoint = true;
         let mut max_end = 0usize;

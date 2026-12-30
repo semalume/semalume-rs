@@ -139,26 +139,17 @@ impl TokenStream {
     pub fn canonical_json(&self) -> String {
         let mut out =
             String::with_capacity(64 + self.tokens.len() * 96 + self.diagnostics.len() * 96);
-        out.push_str("{\"diagnostics\":[");
-        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            write_diagnostic_json(diagnostic, &mut out);
-        }
-        out.push_str("],\"entry\":");
-        write_json_string(&self.entry, &mut out);
-        out.push_str(",\"language\":");
-        write_json_string(&self.language, &mut out);
-        out.push_str(",\"tokens\":[");
-        for (index, token) in self.tokens.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            write_token_json(token, &mut out);
-        }
-        out.push_str("]}");
+        write_token_stream_json(self, &mut out);
         out
+    }
+
+    /// Writes the same canonical JSON encoding to an I/O sink in bounded
+    /// buffered chunks, avoiding a full-document temporary string for large
+    /// token streams.
+    pub fn write_canonical_json<W: std::io::Write>(&self, writer: &mut W) -> std::io::Result<()> {
+        let mut sink = BufferedJsonSink::new(writer);
+        write_token_stream_json(self, &mut sink);
+        sink.finish()
     }
 
     pub fn reconstructs(&self, input: &str) -> bool {
@@ -173,104 +164,249 @@ impl TokenStream {
     }
 }
 
-fn write_json_string(text: &str, out: &mut String) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other if (other as u32) < 0x20 => {
-                use std::fmt::Write;
-                let _ = write!(out, "\\u{:04x}", other as u32);
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
+trait JsonSink {
+    fn push_str(&mut self, text: &str);
+    fn push_byte(&mut self, byte: u8);
+    fn push_bytes(&mut self, bytes: &[u8]);
 }
 
-fn write_string_array(items: &[String], out: &mut String) {
-    out.push('[');
+impl JsonSink for String {
+    fn push_str(&mut self, text: &str) {
+        String::push_str(self, text);
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        debug_assert!(byte.is_ascii());
+        self.push(byte as char);
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        debug_assert!(bytes.is_ascii());
+        for &byte in bytes {
+            self.push(byte as char);
+        }
+    }
+}
+
+const JSON_SINK_CHUNK: usize = 64 * 1024;
+
+struct BufferedJsonSink<'a, W: std::io::Write> {
+    writer: &'a mut W,
+    buffer: Vec<u8>,
+    error: Option<std::io::Error>,
+}
+
+impl<'a, W: std::io::Write> BufferedJsonSink<'a, W> {
+    fn new(writer: &'a mut W) -> Self {
+        Self {
+            writer,
+            buffer: Vec::with_capacity(JSON_SINK_CHUNK),
+            error: None,
+        }
+    }
+
+    fn maybe_flush(&mut self) {
+        if self.error.is_none() && self.buffer.len() >= JSON_SINK_CHUNK {
+            if let Err(error) = self.writer.write_all(&self.buffer) {
+                self.error = Some(error);
+            }
+            self.buffer.clear();
+        }
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        if self.error.is_none() && !self.buffer.is_empty() {
+            if let Err(error) = self.writer.write_all(&self.buffer) {
+                self.error = Some(error);
+            }
+        }
+        match self.error {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
+    }
+}
+
+impl<W: std::io::Write> JsonSink for BufferedJsonSink<'_, W> {
+    fn push_str(&mut self, text: &str) {
+        if self.error.is_some() {
+            return;
+        }
+        self.buffer.extend_from_slice(text.as_bytes());
+        self.maybe_flush();
+    }
+
+    fn push_byte(&mut self, byte: u8) {
+        if self.error.is_some() {
+            return;
+        }
+        self.buffer.push(byte);
+        self.maybe_flush();
+    }
+
+    fn push_bytes(&mut self, bytes: &[u8]) {
+        if self.error.is_some() {
+            return;
+        }
+        self.buffer.extend_from_slice(bytes);
+        self.maybe_flush();
+    }
+}
+
+fn push_usize<S: JsonSink + ?Sized>(value: usize, sink: &mut S) {
+    let mut digits = [0u8; 20];
+    let mut cursor = digits.len();
+    let mut remaining = value;
+    loop {
+        cursor -= 1;
+        digits[cursor] = b'0' + (remaining % 10) as u8;
+        remaining /= 10;
+        if remaining == 0 {
+            break;
+        }
+    }
+    sink.push_bytes(&digits[cursor..]);
+}
+
+fn write_json_string<S: JsonSink + ?Sized>(text: &str, sink: &mut S) {
+    sink.push_byte(b'"');
+    let bytes = text.as_bytes();
+    let mut segment_start = 0usize;
+    for (index, &byte) in bytes.iter().enumerate() {
+        let escape = match byte {
+            b'"' => Some("\\\""),
+            b'\\' => Some("\\\\"),
+            0x08 => Some("\\b"),
+            0x0c => Some("\\f"),
+            b'\n' => Some("\\n"),
+            b'\r' => Some("\\r"),
+            b'\t' => Some("\\t"),
+            other if other < 0x20 => None,
+            _ => continue,
+        };
+        if segment_start < index {
+            sink.push_str(&text[segment_start..index]);
+        }
+        match escape {
+            Some(escaped) => sink.push_str(escaped),
+            None => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                let escaped = [
+                    b'\\',
+                    b'u',
+                    b'0',
+                    b'0',
+                    HEX[(byte >> 4) as usize],
+                    HEX[(byte & 0x0f) as usize],
+                ];
+                sink.push_bytes(&escaped);
+            }
+        }
+        segment_start = index + 1;
+    }
+    if segment_start < bytes.len() {
+        sink.push_str(&text[segment_start..]);
+    }
+    sink.push_byte(b'"');
+}
+
+fn write_string_array<S: JsonSink + ?Sized>(items: &[String], sink: &mut S) {
+    sink.push_byte(b'[');
     for (index, item) in items.iter().enumerate() {
         if index > 0 {
-            out.push(',');
+            sink.push_byte(b',');
         }
-        write_json_string(item, out);
+        write_json_string(item, sink);
     }
-    out.push(']');
+    sink.push_byte(b']');
 }
 
-fn write_token_json(token: &Token, out: &mut String) {
-    use std::fmt::Write;
-    out.push_str("{\"column\":");
-    let _ = write!(out, "{}", token.column);
+fn write_token_json<S: JsonSink + ?Sized>(token: &Token, sink: &mut S) {
+    sink.push_str("{\"column\":");
+    push_usize(token.column, sink);
     if let Some(language) = &token.language {
-        out.push_str(",\"language\":");
-        write_json_string(language, out);
+        sink.push_str(",\"language\":");
+        write_json_string(language, sink);
     }
-    out.push_str(",\"length\":");
-    let _ = write!(out, "{}", token.length);
-    out.push_str(",\"line\":");
-    let _ = write!(out, "{}", token.line);
-    out.push_str(",\"modifiers\":");
-    write_string_array(&token.modifiers, out);
-    out.push_str(",\"offset\":");
-    let _ = write!(out, "{}", token.offset);
-    out.push_str(",\"role\":");
-    write_json_string(&token.role, out);
-    out.push('}');
+    sink.push_str(",\"length\":");
+    push_usize(token.length, sink);
+    sink.push_str(",\"line\":");
+    push_usize(token.line, sink);
+    sink.push_str(",\"modifiers\":");
+    write_string_array(&token.modifiers, sink);
+    sink.push_str(",\"offset\":");
+    push_usize(token.offset, sink);
+    sink.push_str(",\"role\":");
+    write_json_string(&token.role, sink);
+    sink.push_byte(b'}');
 }
 
-fn write_diagnostic_json(diagnostic: &Diagnostic, out: &mut String) {
-    use std::fmt::Write;
-    out.push_str("{\"code\":");
-    write_json_string(&diagnostic.code, out);
+fn write_diagnostic_json<S: JsonSink + ?Sized>(diagnostic: &Diagnostic, sink: &mut S) {
+    sink.push_str("{\"code\":");
+    write_json_string(&diagnostic.code, sink);
     if let Some(value) = diagnostic.column {
-        out.push_str(",\"column\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"column\":");
+        push_usize(value, sink);
     }
     if let Some(value) = diagnostic.end_offset {
-        out.push_str(",\"end\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"end\":");
+        push_usize(value, sink);
     }
     if let Some(value) = diagnostic.end_column {
-        out.push_str(",\"endColumn\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"endColumn\":");
+        push_usize(value, sink);
     }
     if let Some(value) = diagnostic.end_line {
-        out.push_str(",\"endLine\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"endLine\":");
+        push_usize(value, sink);
     }
     if let Some(value) = diagnostic.end_offset {
-        out.push_str(",\"endOffset\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"endOffset\":");
+        push_usize(value, sink);
     }
     if let Some(value) = diagnostic.line {
-        out.push_str(",\"line\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"line\":");
+        push_usize(value, sink);
     }
-    out.push_str(",\"message\":");
-    write_json_string(&diagnostic.message, out);
+    sink.push_str(",\"message\":");
+    write_json_string(&diagnostic.message, sink);
     if let Some(value) = diagnostic.offset {
-        out.push_str(",\"offset\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"offset\":");
+        push_usize(value, sink);
     }
     if let Some(rule) = &diagnostic.rule {
-        out.push_str(",\"rule\":");
-        write_json_string(rule, out);
+        sink.push_str(",\"rule\":");
+        write_json_string(rule, sink);
     }
-    out.push_str(",\"severity\":");
-    write_json_string(&diagnostic.severity, out);
+    sink.push_str(",\"severity\":");
+    write_json_string(&diagnostic.severity, sink);
     if let Some(value) = diagnostic.offset {
-        out.push_str(",\"start\":");
-        let _ = write!(out, "{}", value);
+        sink.push_str(",\"start\":");
+        push_usize(value, sink);
     }
-    out.push('}');
+    sink.push_byte(b'}');
+}
+
+fn write_token_stream_json<S: JsonSink + ?Sized>(stream: &TokenStream, sink: &mut S) {
+    sink.push_str("{\"diagnostics\":[");
+    for (index, diagnostic) in stream.diagnostics.iter().enumerate() {
+        if index > 0 {
+            sink.push_byte(b',');
+        }
+        write_diagnostic_json(diagnostic, sink);
+    }
+    sink.push_str("],\"entry\":");
+    write_json_string(&stream.entry, sink);
+    sink.push_str(",\"language\":");
+    write_json_string(&stream.language, sink);
+    sink.push_str(",\"tokens\":[");
+    for (index, token) in stream.tokens.iter().enumerate() {
+        if index > 0 {
+            sink.push_byte(b',');
+        }
+        write_token_json(token, sink);
+    }
+    sink.push_str("]}");
 }
 
 pub struct LoadedLanguage {
