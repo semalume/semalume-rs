@@ -534,7 +534,7 @@ impl SmpServer {
                     })),
                     _ => {
                         let mut kinds: Vec<String> =
-                            cst.nodes.iter().map(|node| node.kind.clone()).collect();
+                            cst.nodes.iter().map(|node| node.kind.to_string()).collect();
                         kinds.sort();
                         kinds.dedup();
                         Ok(json!({

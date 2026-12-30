@@ -41,14 +41,14 @@ fn cst_is_lossless_and_structured() {
     );
     assert!(tree.reconstructs(DOC));
     let root = &tree.nodes[tree.root];
-    assert_eq!(root.kind, "document");
+    assert_eq!(root.kind.as_ref(), "document");
     assert_eq!(root.start, 0);
     assert_eq!(root.end, DOC.len());
     assert!(tree
         .nodes
         .iter()
-        .any(|node| node.kind == "key_string" && node.role.as_deref() == Some("entity.name.label")));
-    assert!(tree.nodes.iter().any(|node| node.kind == "number_integer" && node.role.is_some()));
+        .any(|node| node.kind.as_ref() == "key_string" && node.role.as_deref() == Some("entity.name.label")));
+    assert!(tree.nodes.iter().any(|node| node.kind.as_ref() == "number_integer" && node.role.is_some()));
     assert!(tree.nodes.iter().any(|node| node.trivia));
     // Node at a key offset resolves to a leaf spanning that offset.
     let offset = DOC.find("semalume").unwrap();

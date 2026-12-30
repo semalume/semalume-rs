@@ -3,6 +3,7 @@
 //! with semantic roles, lossless trivia, recovery nodes, and stable node ids.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::Serialize;
 use serde_json::Value;
@@ -16,19 +17,19 @@ pub struct CstNode {
     pub id: u64,
     /// `document`, `token`, `trivia`, `recovery`, `unparsed`, `embedded`, or a
     /// grammar capture/node key.
-    pub kind: String,
+    pub kind: Arc<str>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub field: Option<String>,
+    pub field: Option<Arc<str>>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub path: Option<String>,
+    pub path: Option<Arc<str>>,
     pub start: usize,
     pub end: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub role: Option<String>,
+    pub role: Option<Arc<str>>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub modifiers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub language: Option<String>,
+    pub language: Option<Arc<str>>,
     pub recovery: bool,
     pub trivia: bool,
     pub children: Vec<usize>,
@@ -71,7 +72,7 @@ fn slice_of(map: &serde_json::Map<String, Value>) -> Option<(usize, usize)> {
 fn push_node(nodes: &mut Vec<CstNode>, kind: &str, start: usize, end: usize) -> usize {
     nodes.push(CstNode {
         id: 0,
-        kind: kind.to_string(),
+        kind: Arc::from(kind),
         field: None,
         path: None,
         start,
@@ -95,8 +96,8 @@ fn leaf_node(
     path: &str,
 ) -> usize {
     let index = push_node(nodes, kind, start, end);
-    nodes[index].field = Some(kind.to_string());
-    nodes[index].path = Some(path.to_string());
+    nodes[index].field = Some(Arc::from(kind));
+    nodes[index].path = Some(Arc::from(path));
     leaves.push(LeafRef {
         node: index,
         start,
@@ -158,8 +159,8 @@ fn build_shape(
                                 .max()
                                 .unwrap_or(0);
                             let index = push_node(nodes, key, start, end);
-                            nodes[index].field = Some(key.clone());
-                            nodes[index].path = Some(path.join("."));
+                            nodes[index].field = Some(Arc::from(key.as_str()));
+                            nodes[index].path = Some(Arc::from(path.join(".")));
                             nodes[index].children = children;
                             out.push(index);
                         }
@@ -272,10 +273,10 @@ pub fn build(
         }
         let parent = container.unwrap_or(root);
         let leaf = create_token_node(&mut nodes, token, input);
-        if nodes[parent].children.is_empty() && nodes[parent].role.is_some() && nodes[parent].kind != "document" {
+        if nodes[parent].children.is_empty() && nodes[parent].role.is_some() && nodes[parent].kind.as_ref() != "document" {
             // A delegated leaf (role assigned from the outer binding) holds
             // inner tokens: keep them as children and mark the container.
-            nodes[parent].kind = "embedded".to_string();
+            nodes[parent].kind = Arc::from("embedded");
         }
         nodes[parent].children.push(leaf);
         if nodes[parent].children.len() == 1 && nodes[parent].path.is_some() {
@@ -299,7 +300,7 @@ pub fn build(
         let text = input.get(node.start..node.end).unwrap_or("");
         let material = format!(
             "{}|{}|{}|{}|{}",
-            node.kind,
+            node.kind.as_ref(),
             node.field.as_deref().unwrap_or(""),
             node.path.as_deref().unwrap_or(""),
             node.role.as_deref().unwrap_or(""),
@@ -331,9 +332,9 @@ fn apply_token(
     path: &str,
     capture: &str,
 ) {
-    node.role = Some(token.role.clone());
+    node.role = Some(Arc::from(token.role.as_str()));
     node.modifiers = token.modifiers.clone();
-    node.language = token.language.clone();
+    node.language = token.language.as_deref().map(Arc::from);
     node.recovery = token.modifiers.iter().any(|value| value == "recovered")
         || matches!(token.role.as_str(), "invalid" | "unparsed");
     let whitespace_role = classification
@@ -343,7 +344,7 @@ fn apply_token(
     if node.role.is_none() {
         if let Some(artifact) = classification {
             let (role, modifiers) = bind_role(artifact, path, capture);
-            node.role = Some(role);
+            node.role = Some(Arc::from(role));
             node.modifiers = modifiers;
         }
     }
@@ -362,14 +363,22 @@ fn create_token_node(nodes: &mut Vec<CstNode>, token: &Token, _input: &str) -> u
         "token"
     };
     let index = push_node(nodes, kind, token.offset, token.offset + token.length);
-    nodes[index].role = Some(token.role.clone());
+    nodes[index].role = Some(Arc::from(token.role.as_str()));
     nodes[index].modifiers = token.modifiers.clone();
-    nodes[index].language = token.language.clone();
+    nodes[index].language = token.language.as_deref().map(Arc::from);
     nodes[index].trivia = token.role == "whitespace";
     nodes[index].recovery = kind == "recovery";
     index
 }
 
+
+fn fnv1a_bytes(mut hash: u64, bytes: &[u8]) -> u64 {
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
+}
 
 /// Incrementally splices a previous CST across an edit window: nodes wholly
 /// before `window_start` or at/after `window_old_end` are retained with their
@@ -391,96 +400,129 @@ pub fn splice(
     }
     let window_new_end = (window_old_end as isize + delta).clamp(0, input.len() as isize) as usize;
     let prev_root = previous.root;
-    let mut parent_of = vec![usize::MAX; previous.nodes.len()];
+    let mut parent_of = vec![u32::MAX; previous.nodes.len()];
     for (index, node) in previous.nodes.iter().enumerate() {
         for &child in &node.children {
             if child < parent_of.len() {
-                parent_of[child] = index;
+                parent_of[child] = index as u32;
             }
         }
     }
-    let keep: Vec<bool> = previous
-        .nodes
-        .iter()
-        .enumerate()
-        .map(|(index, node)| index != prev_root && (node.end <= window_start || node.start >= window_old_end))
-        .collect();
+    let is_kept = |index: usize| {
+        let node = &previous.nodes[index];
+        index != prev_root && (node.end <= window_start || node.start >= window_old_end)
+    };
 
-    let mut nodes: Vec<CstNode> = Vec::with_capacity(previous.nodes.len());
-    let mut old_to_new: Vec<Option<usize>> = vec![None; previous.nodes.len()];
-    let mut used_ids: HashMap<u64, u32> = HashMap::new();
+    let mut nodes: Vec<CstNode> = Vec::with_capacity(previous.nodes.len() + 32);
+    let mut old_to_new = vec![u32::MAX; previous.nodes.len()];
+    let mut used_ids: Vec<u64> = Vec::with_capacity(previous.nodes.len() + 32);
     for (index, node) in previous.nodes.iter().enumerate() {
-        if !keep[index] {
+        if !is_kept(index) {
             continue;
         }
-        let mut cloned = node.clone();
-        if cloned.start >= window_old_end {
-            cloned.start = (cloned.start as isize + delta) as usize;
-            cloned.end = (cloned.end as isize + delta) as usize;
-        }
-        cloned.children = Vec::new();
-        let new_index = nodes.len();
-        old_to_new[index] = Some(new_index);
-        *used_ids.entry(cloned.id).or_insert(0) += 1;
-        nodes.push(cloned);
-    }
-    for (old_index, node) in previous.nodes.iter().enumerate() {
-        let Some(new_index) = old_to_new[old_index] else {
-            continue;
+        let (start, end) = if node.start >= window_old_end {
+            (
+                (node.start as isize + delta) as usize,
+                (node.end as isize + delta) as usize,
+            )
+        } else {
+            (node.start, node.end)
         };
+        old_to_new[index] = nodes.len() as u32;
+        used_ids.push(node.id);
+        nodes.push(CstNode {
+            id: node.id,
+            kind: Arc::clone(&node.kind),
+            field: node.field.as_ref().map(Arc::clone),
+            path: node.path.as_ref().map(Arc::clone),
+            start,
+            end,
+            role: node.role.as_ref().map(Arc::clone),
+            modifiers: node.modifiers.clone(),
+            language: node.language.as_ref().map(Arc::clone),
+            recovery: node.recovery,
+            trivia: node.trivia,
+            children: Vec::new(),
+        });
+    }
+    used_ids.sort_unstable();
+    for (old_index, node) in previous.nodes.iter().enumerate() {
+        let mapped = old_to_new[old_index];
+        if mapped == u32::MAX || node.children.is_empty() {
+            continue;
+        }
         let mut children: Vec<usize> = node
             .children
             .iter()
-            .filter_map(|&child| old_to_new.get(child).copied().flatten())
+            .filter_map(|&child| {
+                let mapped_child = old_to_new.get(child).copied().unwrap_or(u32::MAX);
+                (mapped_child != u32::MAX).then_some(mapped_child as usize)
+            })
             .collect();
-        children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
+        if !children.windows(2).all(|pair| {
+            let left = &nodes[pair[0]];
+            let right = &nodes[pair[1]];
+            (left.start, left.end) <= (right.start, right.end)
+        }) {
+            children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
+        }
         children.dedup();
-        nodes[new_index].children = children;
+        nodes[mapped as usize].children = children;
     }
 
     let mut window_leaves: Vec<usize> = Vec::new();
-    for token in &stream.tokens {
+    let first_token = stream
+        .tokens
+        .partition_point(|token| token.offset + token.length <= window_start);
+    for token in &stream.tokens[first_token..] {
         let start = token.offset;
         let end = token.offset + token.length;
-        if start < window_start || end > window_new_end || end <= window_start || start >= window_new_end {
+        if start >= window_new_end {
+            break;
+        }
+        if start < window_start || end > window_new_end {
             continue;
         }
         let leaf_index = create_token_node(&mut nodes, token, input);
         if let Some(artifact) = classification {
             let (role, modifiers) = bind_role(artifact, "", &nodes[leaf_index].kind);
             if nodes[leaf_index].role.is_none() {
-                nodes[leaf_index].role = Some(role);
+                nodes[leaf_index].role = Some(Arc::from(role));
                 nodes[leaf_index].modifiers = modifiers;
             }
         }
         let text = input.get(start..end).unwrap_or("");
         let material = format!(
             "{}|||{}|{}",
-            nodes[leaf_index].kind,
+            nodes[leaf_index].kind.as_ref(),
             nodes[leaf_index].role.as_deref().unwrap_or(""),
             text
         );
         let base_id = fnv1a(material.as_bytes());
         let mut id = base_id;
         let mut salt = 0u32;
-        while used_ids.contains_key(&id) {
-            salt += 1;
-            id = base_id.wrapping_add(fnv1a(&salt.to_le_bytes()));
-        }
-        used_ids.insert(id, 1);
+        let position = loop {
+            match used_ids.binary_search(&id) {
+                Ok(_) => {
+                    salt += 1;
+                    id = base_id.wrapping_add(fnv1a(&salt.to_le_bytes()));
+                }
+                Err(position) => break position,
+            }
+        };
+        used_ids.insert(position, id);
         nodes[leaf_index].id = id;
         window_leaves.push(leaf_index);
     }
 
     let mut root_children: Vec<usize> = Vec::new();
-    for (old_index, new_opt) in old_to_new.iter().enumerate() {
-        let Some(new_index) = *new_opt else {
+    for (old_index, mapped) in old_to_new.iter().enumerate() {
+        if *mapped == u32::MAX {
             continue;
-        };
+        }
+        let new_index = *mapped as usize;
         let parent = parent_of[old_index];
-        let parent_kept = parent != usize::MAX
-            && parent != prev_root
-            && keep.get(parent).copied().unwrap_or(false);
+        let parent_kept = parent != u32::MAX && is_kept(parent as usize);
         if !parent_kept {
             root_children.push(new_index);
         }
@@ -489,16 +531,17 @@ pub fn splice(
     root_children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
 
     let root_index = nodes.len();
-    let root_base = fnv1a(format!("document||||{input}").as_bytes());
+    let root_base = fnv1a_bytes(0xcbf2_9ce4_8422_2325, b"document||||");
+    let root_base = fnv1a_bytes(root_base, input.as_bytes());
     let mut root_id = root_base;
     let mut root_salt = 0u32;
-    while used_ids.contains_key(&root_id) {
+    while used_ids.binary_search(&root_id).is_ok() {
         root_salt += 1;
         root_id = root_base.wrapping_add(fnv1a(&root_salt.to_le_bytes()));
     }
     nodes.push(CstNode {
         id: root_id,
-        kind: "document".to_string(),
+        kind: Arc::from("document"),
         field: None,
         path: None,
         start: 0,

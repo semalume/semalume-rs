@@ -22,7 +22,7 @@ path = "src/main.rs"
 [dependencies]
 parsanol = "1.8"
 regex = "1"
-serde = { version = "1", features = ["derive"] }
+serde = { version = "1", features = ["derive", "rc"] }
 serde_json = "1"
 sha2 = "0.10"
 
