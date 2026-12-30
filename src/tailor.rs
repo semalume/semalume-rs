@@ -12,6 +12,11 @@
 //!   preserved;
 //! * unselected capture wrappers are inlined, leaving the deep grammar's
 //!   parsing structure unchanged;
+//! * a token-layer deep grammar (a `tokens { … }` block, rs#1105) keeps its
+//!   block: the parser rules and entries, every token rule in declaration
+//!   order with its lexer commands and mode blocks, and the captures inside
+//!   token rule bodies (rs#1171) projected like any other capture — selected
+//!   wrappers preserved verbatim, unselected wrappers inlined;
 //! * no corpus alignment, runtime heuristics or generated capture names are
 //!   involved.
 //!
@@ -22,6 +27,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 
 use parsanol::parg::frontend::envelope::compile_source;
 use parsanol::parg::frontend::parser::{self, Node};
+use parsanol::portable::grammar::{TokenCommand, DEFAULT_TOKEN_MODE};
 use parsanol::PargArtifact;
 use serde::Serialize;
 
@@ -41,6 +47,14 @@ pub struct TailoredGrammar {
     pub selectors: Vec<BindingSelector>,
     pub selected_captures: Vec<String>,
     pub kept_captures: Vec<String>,
+}
+
+/// One projected token-layer rule: its name, projected body and lexer
+/// commands, in the deep grammar's declaration order.
+struct ProjectedTokenRule {
+    name: String,
+    node: Node,
+    commands: Vec<TokenCommand>,
 }
 
 /// Compile an extracted grammar source into a PARG artifact.
@@ -120,8 +134,8 @@ pub fn extract_tokenizer_grammar(
     deep_source: &str,
     selectors: &[BindingSelector],
 ) -> Result<TailoredGrammar, String> {
-    let (parsed, _mode, _glue, states) =
-        parser::parse_grammar_with_state(deep_source).map_err(|e| e.to_string())?;
+    let (parsed, _mode, _glue, states, token_decls) =
+        parser::parse_grammar_with_tokens(deep_source).map_err(|e| e.to_string())?;
     if !states.is_empty() {
         return Err(
             "deep grammar declares state slots; extraction preserves stateless grammars only"
@@ -139,6 +153,11 @@ pub fn extract_tokenizer_grammar(
     let mut all_captures: BTreeSet<String> = BTreeSet::new();
     for (_, node) in &document.rules {
         collect_capture_names(node, &mut all_captures);
+    }
+    for mode in &token_decls.modes {
+        for rule in &mode.rules {
+            collect_capture_names(&rule.node, &mut all_captures);
+        }
     }
 
     let mut required: HashSet<String> = HashSet::new();
@@ -200,9 +219,38 @@ pub fn extract_tokenizer_grammar(
         }
     }
 
+    // Token-layer rules project like parser rules: selected capture wrappers
+    // inside token rule bodies (rs#1171) stay verbatim, unselected wrappers
+    // are inlined; the rule, its order, its mode and its lexer commands are
+    // preserved so the layer's longest-match contest is unchanged.
+    let mut transformed_modes: Vec<(String, Vec<ProjectedTokenRule>)> =
+        Vec::with_capacity(token_decls.modes.len());
+    for mode in &token_decls.modes {
+        let mut rules = Vec::with_capacity(mode.rules.len());
+        for rule in &mode.rules {
+            let (filtered, _) = project_node(rule.node.clone(), &required, &rule_has_required);
+            rules.push(ProjectedTokenRule {
+                name: rule.name.clone(),
+                node: filtered,
+                commands: rule.commands.clone(),
+            });
+        }
+        transformed_modes.push((mode.name.clone(), rules));
+    }
+    let default_mode = if token_decls.default_mode.is_empty() {
+        DEFAULT_TOKEN_MODE.to_string()
+    } else {
+        token_decls.default_mode.clone()
+    };
+
     let mut kept_captures: BTreeSet<String> = BTreeSet::new();
     for (_, node) in &transformed_rules {
         collect_capture_names(node, &mut kept_captures);
+    }
+    for (_, rules) in &transformed_modes {
+        for rule in rules {
+            collect_capture_names(&rule.node, &mut kept_captures);
+        }
     }
 
     let entry = document
@@ -231,6 +279,42 @@ pub fn extract_tokenizer_grammar(
             ""
         };
         source.push_str(&format!("  {prefix}{name} = {}\n", render_node(node)?));
+    }
+    if transformed_modes.iter().any(|(_, rules)| !rules.is_empty()) {
+        source.push_str("  tokens {\n");
+        // Rules of the default mode sit at the top level of the block; every
+        // other mode is a `mode NAME { … }` block, in the deep grammar's
+        // mode order. Rules keep their declaration order (longest-match tie
+        // break).
+        for (name, rules) in &transformed_modes {
+            if *name != default_mode {
+                continue;
+            }
+            for rule in rules {
+                source.push_str(&format!(
+                    "    {} = {}{}\n",
+                    rule.name,
+                    render_node(&rule.node)?,
+                    render_token_commands(&rule.commands)
+                ));
+            }
+        }
+        for (name, rules) in &transformed_modes {
+            if *name == default_mode {
+                continue;
+            }
+            source.push_str(&format!("    mode {name} {{\n"));
+            for rule in rules {
+                source.push_str(&format!(
+                    "      {} = {}{}\n",
+                    rule.name,
+                    render_node(&rule.node)?,
+                    render_token_commands(&rule.commands)
+                ));
+            }
+            source.push_str("    }\n");
+        }
+        source.push_str("  }\n");
     }
     for (name, target) in &document.entries {
         source.push_str(&format!("  entry {name}: {target}\n"));
@@ -587,6 +671,25 @@ fn render_node(node: &Node) -> Result<String, String> {
     }
 }
 
+fn render_token_commands(commands: &[TokenCommand]) -> String {
+    if commands.is_empty() {
+        return String::new();
+    }
+    let rendered: Vec<String> = commands
+        .iter()
+        .map(|command| match command {
+            TokenCommand::Skip => "skip".to_string(),
+            TokenCommand::More => "more".to_string(),
+            TokenCommand::PopMode => "popMode".to_string(),
+            TokenCommand::Type(name) => format!("type({name})"),
+            TokenCommand::Channel(name) => format!("channel({name})"),
+            TokenCommand::Mode(name) => format!("mode({name})"),
+            TokenCommand::PushMode(name) => format!("pushMode({name})"),
+        })
+        .collect();
+    format!(" -> {}", rendered.join(", "))
+}
+
 fn quote_parg(text: &str) -> String {
     let mut out = String::from("\"");
     for ch in text.chars() {
@@ -705,6 +808,102 @@ semalume_semantics "1.0" language demo {
         let error = extract_tokenizer_grammar(DEEP_GRAMMAR, &selectors(&[("rule", "missing")]))
             .expect_err("missing capture must fail");
         assert!(error.contains("missing"));
+    }
+
+    const TOKEN_LAYER_GRAMMAR: &str = r#"grammar Tok version "1.0.0" edition 2 {
+  doc = 1*( item )
+  item = WORD COMMA
+  tokens {
+    WORD = ( 1*( %x61-7A ) ) as WORD
+    COMMA = ( "," ) as COMMA
+    SEMI = ( ";" ) as SEMI -> type(COMMA)
+    WS = ( 1*( %x20 ) ) as WS -> skip
+  }
+  entry main: doc
+}
+"#;
+
+    #[test]
+    fn extracts_token_layer_captures_and_commands() {
+        let bindings = selectors(&[("rule", "WORD"), ("rule", "COMMA")]);
+        let extracted =
+            extract_tokenizer_grammar(TOKEN_LAYER_GRAMMAR, &bindings).expect("extract token layer");
+        assert!(extracted.source.contains("  tokens {\n"));
+        assert!(extracted.source.contains("as WORD"));
+        assert!(extracted.source.contains("as COMMA"));
+        assert!(!extracted.source.contains("as SEMI"));
+        assert!(!extracted.source.contains("as WS"));
+        assert!(extracted.source.contains("-> type(COMMA)"));
+        assert!(extracted.source.contains("-> skip"));
+        assert!(extracted.source.contains("entry main: doc"));
+        assert_eq!(extracted.grammar_name, "Tok");
+        assert_eq!(extracted.entry, "main");
+        assert_eq!(
+            extracted.selected_captures,
+            vec!["COMMA".to_string(), "WORD".to_string()]
+        );
+
+        let again = extract_tokenizer_grammar(TOKEN_LAYER_GRAMMAR, &bindings).expect("again");
+        assert_eq!(extracted.source, again.source);
+
+        let artifact = compile_tailored(&extracted.source).expect("token-layer grammar compiles");
+        let shape = artifact.parse_shape("main", "ab,").expect("token-layer shape");
+        let mut leaves = Vec::new();
+        let mut path = Vec::new();
+        collect_shape_leaf_captures(&shape, &mut path, &mut leaves);
+        assert!(leaves.contains(&"WORD".to_string()), "leaves: {leaves:?}");
+        assert!(leaves.contains(&"COMMA".to_string()), "leaves: {leaves:?}");
+    }
+
+    #[test]
+    fn renders_token_layer_modes_and_lexer_commands() {
+        let deep = r#"grammar Mod version "1.0.0" edition 2 {
+  doc = 1*( VALUE )
+  tokens {
+    ENTER = ( ":" ) as ENTER -> pushMode(VALUE_MODE)
+    VALUE = ( 1*( %x30-39 ) ) as VALUE -> popMode
+    mode VALUE_MODE {
+      LETTERS = ( 1*( %x61-7A ) ) as LETTERS -> more
+      TYPED = ( 1*( %x41-5A ) ) as TYPED -> type(VALUE), popMode
+      HIDDEN = ( "_" ) as HIDDEN -> channel(HIDDEN)
+      mode INNER {
+        X = ( "x" ) as X -> skip
+      }
+    }
+  }
+  entry main: doc
+}
+"#;
+        let extracted = extract_tokenizer_grammar(deep, &selectors(&[("rule", "VALUE")]))
+            .expect("extract modes");
+        for needle in [
+            "mode VALUE_MODE {",
+            "mode INNER {",
+            "-> pushMode(VALUE_MODE)",
+            "-> type(VALUE), popMode",
+            "-> more",
+            "-> channel(HIDDEN)",
+            "-> skip",
+            "as VALUE",
+        ] {
+            assert!(extracted.source.contains(needle), "missing {needle:?}:\n{}", extracted.source);
+        }
+        assert!(!extracted.source.contains("as LETTERS"));
+        assert!(!extracted.source.contains("as TYPED"));
+        let artifact = compile_tailored(&extracted.source).expect("mode grammar compiles");
+        let shape = artifact.parse_shape("main", "12").expect("mode shape");
+        let mut leaves = Vec::new();
+        let mut path = Vec::new();
+        collect_shape_leaf_captures(&shape, &mut path, &mut leaves);
+        assert!(leaves.contains(&"VALUE".to_string()), "leaves: {leaves:?}");
+    }
+
+    #[test]
+    fn token_free_grammars_emit_no_tokens_block() {
+        let extracted =
+            extract_tokenizer_grammar(DEEP_GRAMMAR, &selectors(&[("rule", "word_capture")]))
+                .expect("extract");
+        assert!(!extracted.source.contains("tokens {"));
     }
 
     fn collect_shape_leaf_captures(
