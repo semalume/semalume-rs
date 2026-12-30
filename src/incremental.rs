@@ -4,6 +4,7 @@
 //! back to full re-tokenization unless the window is proven stable.
 
 use std::collections::HashMap;
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -51,8 +52,8 @@ pub struct EngineStats {
 
 #[derive(Debug, Clone)]
 struct MemoEntry {
-    stream: TokenStream,
-    cst: Option<Cst>,
+    stream: Arc<TokenStream>,
+    cst: Option<Arc<Cst>>,
     revision: u64,
 }
 
@@ -64,9 +65,9 @@ pub struct DocumentSnapshot {
     pub text: String,
     pub text_hash: String,
     pub revision: u64,
-    pub stream: TokenStream,
+    pub stream: Arc<TokenStream>,
     pub last_update: String,
-    pub cst: Option<Cst>,
+    pub cst: Option<Arc<Cst>>,
 }
 
 /// Content-addressed incremental engine for one language pair.
@@ -154,26 +155,27 @@ impl IncrementalEngine {
         }
     }
 
-    fn compute(&mut self, text: &str) -> Result<(TokenStream, Option<Cst>)> {
+    fn compute(&mut self, text: &str) -> Result<(Arc<TokenStream>, Option<Arc<Cst>>)> {
         let hash = cst::text_hash(text);
         if let Some(entry) = self.memo.get_mut(&hash) {
             if entry.revision == self.revision {
                 self.stats.memo_hits += 1;
                 self.stats.queries += 1;
-                return Ok((entry.stream.clone(), entry.cst.clone()));
+                return Ok((Arc::clone(&entry.stream), entry.cst.as_ref().map(Arc::clone)));
             }
         }
         self.stats.memo_misses += 1;
         self.stats.queries += 1;
-        let stream = self
-            .lexicon
-            .tokenize(&self.language, self.entry.as_deref(), text)?;
-        let built = self.build_cst(&stream, text);
+        let stream = Arc::new(
+            self.lexicon
+                .tokenize(&self.language, self.entry.as_deref(), text)?,
+        );
+        let built = self.build_cst(&stream, text).map(Arc::new);
         self.memo.insert(
             hash,
             MemoEntry {
-                stream: stream.clone(),
-                cst: built.clone(),
+                stream: Arc::clone(&stream),
+                cst: built.as_ref().map(Arc::clone),
                 revision: self.revision,
             },
         );
@@ -291,9 +293,9 @@ impl IncrementalEngine {
                     text: new_text,
                     text_hash: new_hash,
                     revision: self.revision,
-                    stream: entry.stream.clone(),
+                    stream: Arc::clone(&entry.stream),
                     last_update: "memo-hit".to_string(),
-                    cst: entry.cst.clone(),
+                    cst: entry.cst.as_ref().map(Arc::clone),
                 };
                 self.documents.insert(uri.to_string(), snapshot.clone());
                 return Ok(snapshot);
@@ -330,7 +332,11 @@ impl IncrementalEngine {
                 if reused.is_some() {
                     self.stats.cst_incremental_updates += 1;
                 }
-                (stream, reused, "incremental".to_string())
+                (
+                    Arc::new(stream),
+                    reused.map(Arc::new),
+                    "incremental".to_string(),
+                )
             }
             None => {
                 self.stats.full_fallbacks += 1;
@@ -342,8 +348,8 @@ impl IncrementalEngine {
             self.memo.insert(
                 new_hash.clone(),
                 MemoEntry {
-                    stream: stream.clone(),
-                    cst: cst.clone(),
+                    stream: Arc::clone(&stream),
+                    cst: cst.as_ref().map(Arc::clone),
                     revision: self.revision,
                 },
             );
@@ -365,26 +371,27 @@ impl IncrementalEngine {
 
     /// Returns the CST for the document, deriving and caching it lazily after
     /// an incremental update.
-    pub fn ensure_cst(&mut self, uri: &str) -> Result<Cst> {
+    pub fn ensure_cst(&mut self, uri: &str) -> Result<Arc<Cst>> {
         let Some(document) = self.documents.get(uri).cloned() else {
             return Err(SemalumeError::UnknownDocument {
                 uri: uri.to_string(),
             });
         };
         if let Some(cst) = &document.cst {
-            return Ok(cst.clone());
+            return Ok(Arc::clone(cst));
         }
         self.stats.cst_full_rebuilds += 1;
-        let built = self
-            .build_cst(&document.stream, &document.text)
-            .ok_or_else(|| SemalumeError::UnknownLanguage {
-                language: self.language.clone(),
-            })?;
+        let built = Arc::new(
+            self.build_cst(&document.stream, &document.text)
+                .ok_or_else(|| SemalumeError::UnknownLanguage {
+                    language: self.language.clone(),
+                })?,
+        );
         if let Some(entry) = self.memo.get_mut(&document.text_hash) {
-            entry.cst = Some(built.clone());
+            entry.cst = Some(Arc::clone(&built));
         }
         if let Some(snapshot) = self.documents.get_mut(uri) {
-            snapshot.cst = Some(built.clone());
+            snapshot.cst = Some(Arc::clone(&built));
         }
         Ok(built)
     }
@@ -502,7 +509,6 @@ impl IncrementalEngine {
             return None;
         }
         let old_index = LineIndex::new(old_text);
-        let new_index = LineIndex::new(new_text);
         let delta: isize = new_text.len() as isize - old_text.len() as isize;
         let anchor = changed_start.min(old_text.len());
         let mut window_start = old_index.line_start(old_index.line_of_offset(anchor)).unwrap_or(0);
@@ -612,7 +618,8 @@ impl IncrementalEngine {
             return None;
         }
         // Splice: unchanged prefix tokens, re-tokenized window, shifted suffix.
-        let mut tokens: Vec<Token> = Vec::new();
+        let mut tokens: Vec<Token> =
+            Vec::with_capacity(previous.stream.tokens.len() + new_tokens.tokens.len());
         for token in &previous.stream.tokens {
             if token.offset + token.length <= window_start {
                 tokens.push(token.clone());
@@ -631,7 +638,9 @@ impl IncrementalEngine {
             }
         }
         // Diagnostics: prefix + window + suffix, offsets shifted.
-        let mut diagnostics: Vec<Diagnostic> = Vec::new();
+        let mut diagnostics: Vec<Diagnostic> = Vec::with_capacity(
+            previous.stream.diagnostics.len() + new_tokens.diagnostics.len(),
+        );
         for diagnostic in &previous.stream.diagnostics {
             if let Some(offset) = diagnostic.offset {
                 if offset + 0 < window_start {
@@ -668,7 +677,6 @@ impl IncrementalEngine {
         if !stream.reconstructs(new_text) {
             return None;
         }
-        let _ = new_index;
         Some((
             stream,
             SpliceInfo {
@@ -724,10 +732,42 @@ pub fn diff_span(old_text: &str, new_text: &str) -> (usize, usize, usize) {
 
 fn refresh_positions(stream: &mut TokenStream, text: &str) {
     let index = LineIndex::new(text);
-    for token in &mut stream.tokens {
-        let position = index.position_of(text, token.offset, PositionEncoding::Utf32);
-        token.line = position.line as usize + 1;
-        token.column = position.character as usize + 1;
+    let sorted = stream
+        .tokens
+        .windows(2)
+        .all(|pair| pair[0].offset <= pair[1].offset);
+    if sorted {
+        // Tokens are ordered by offset, so one forward scan over the text
+        // computes every line/column without re-walking each line per token.
+        let mut cursor = 0usize;
+        let mut line = 0usize;
+        let mut column = 0usize;
+        for token in &mut stream.tokens {
+            let offset = token.offset.min(text.len());
+            if offset >= cursor && text.is_char_boundary(offset) {
+                for ch in text[cursor..offset].chars() {
+                    if ch == '\n' {
+                        line += 1;
+                        column = 0;
+                    } else {
+                        column += 1;
+                    }
+                }
+                cursor = offset;
+                token.line = line + 1;
+                token.column = column + 1;
+            } else {
+                let position = index.position_of(text, offset, PositionEncoding::Utf32);
+                token.line = position.line as usize + 1;
+                token.column = position.character as usize + 1;
+            }
+        }
+    } else {
+        for token in &mut stream.tokens {
+            let position = index.position_of(text, token.offset, PositionEncoding::Utf32);
+            token.line = position.line as usize + 1;
+            token.column = position.character as usize + 1;
+        }
     }
     for diagnostic in &mut stream.diagnostics {
         if let Some(offset) = diagnostic.offset {
