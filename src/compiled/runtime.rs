@@ -446,6 +446,112 @@ impl std::hash::BuildHasher for FastBuild {
 
 type FastMap<K, V> = std::collections::HashMap<K, V, FastBuild>;
 
+/// Compact open-addressed memo table for `(atom_id, pos, consume_all)` keys.
+/// Replaces a general-purpose HashMap in the parser's hottest lookup path.
+struct MemoTable {
+    keys: Vec<u64>,
+    values: Vec<u64>,
+    mask: usize,
+    len: usize,
+}
+
+impl MemoTable {
+    fn with_capacity(capacity_hint: usize) -> Self {
+        let capacity = capacity_hint
+            .saturating_mul(2)
+            .next_power_of_two()
+            .clamp(64, 1 << 22);
+        Self {
+            keys: vec![0; capacity],
+            values: vec![0; capacity],
+            mask: capacity - 1,
+            len: 0,
+        }
+    }
+
+    fn hash(mut value: u64) -> u64 {
+        value = value.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        value = (value ^ (value >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        value = (value ^ (value >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        value ^ (value >> 31)
+    }
+
+    fn get(&self, key: u64) -> Option<Option<(usize, NodeId)>> {
+        let mut index = (Self::hash(key) as usize) & self.mask;
+        loop {
+            let stored = self.keys[index];
+            if stored == 0 {
+                return None;
+            }
+            if stored == key {
+                let packed = self.values[index];
+                if packed == u64::MAX {
+                    return Some(None);
+                }
+                let end = (packed & 0xffff_ffff) as usize;
+                let node = (packed >> 32) as usize;
+                return Some(Some((end, node)));
+            }
+            index = (index + 1) & self.mask;
+        }
+    }
+
+    fn insert(&mut self, key: u64, value: Option<(usize, NodeId)>) {
+        if (self.len + 1) * 10 >= self.keys.len() * 7 {
+            self.grow();
+        }
+        let packed = match value {
+            Some((end, node)) => {
+                debug_assert!(end <= u32::MAX as usize && node <= u32::MAX as usize);
+                ((node as u64) << 32) | end as u64
+            }
+            None => u64::MAX,
+        };
+        let mut index = (Self::hash(key) as usize) & self.mask;
+        loop {
+            let stored = self.keys[index];
+            if stored == key {
+                self.values[index] = packed;
+                return;
+            }
+            if stored == 0 {
+                self.keys[index] = key;
+                self.values[index] = packed;
+                self.len += 1;
+                return;
+            }
+            index = (index + 1) & self.mask;
+        }
+    }
+
+    fn grow(&mut self) {
+        let new_capacity = (self.keys.len() * 2).min(1 << 23);
+        let mut keys = vec![0u64; new_capacity];
+        let mut values = vec![0u64; new_capacity];
+        let mask = new_capacity - 1;
+        for (index, &stored) in self.keys.iter().enumerate() {
+            if stored == 0 {
+                continue;
+            }
+            let mut slot = (Self::hash(stored) as usize) & mask;
+            while keys[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            keys[slot] = stored;
+            values[slot] = self.values[index];
+        }
+        self.keys = keys;
+        self.values = values;
+        self.mask = mask;
+    }
+}
+
+fn memo_key(atom_id: usize, pos: usize, consume_all: bool) -> u64 {
+    debug_assert!(atom_id < (1 << 31) && pos < (1 << 31));
+    let packed = ((atom_id as u64) << 33) | ((pos as u64) << 1) | consume_all as u64;
+    packed.wrapping_add(1)
+}
+
 /// Interned hash key: parsanol compares hash keys by string-pool index while
 /// rendering them by text. Equal text may legitimately have distinct ids (its
 /// `store_hash` does not populate the intern lookup), and the shape transform
@@ -463,21 +569,31 @@ enum NodeData {
     Nil,
     InputRef { offset: usize, length: usize },
     Str(String),
-    Array { items: Vec<NodeId> },
-    Hash { pairs: Vec<(Key, NodeId)> },
+    Array { start: u32, len: u32 },
+    Hash { start: u32, len: u32 },
 }
 
 /// Flat arena of parse-tree nodes: memo entries and transform results are
 /// `NodeId` handles, so cache hits and tree rewrites never deep-clone nodes.
+/// Array items and hash pairs live in contiguous side arenas, avoiding a heap
+/// allocation for every sequence and named capture node.
 #[derive(Default)]
 struct AstArena {
     nodes: Vec<NodeData>,
+    array_items: Vec<NodeId>,
+    hash_pairs: Vec<(Key, NodeId)>,
 }
 
 impl AstArena {
     fn new() -> Self {
+        Self::with_capacity(1024)
+    }
+
+    fn with_capacity(capacity: usize) -> Self {
         Self {
-            nodes: Vec::with_capacity(1024),
+            nodes: Vec::with_capacity(capacity),
+            array_items: Vec::with_capacity(capacity),
+            hash_pairs: Vec::with_capacity(capacity / 4),
         }
     }
 
@@ -487,8 +603,60 @@ impl AstArena {
         id
     }
 
+    fn alloc_array(&mut self, items: &[NodeId]) -> NodeId {
+        let start = self.array_items.len() as u32;
+        self.array_items.extend_from_slice(items);
+        let len = items.len() as u32;
+        self.alloc(NodeData::Array { start, len })
+    }
+
+    fn alloc_array_with_prefix(&mut self, first: NodeId, rest: &[NodeId]) -> NodeId {
+        let start = self.array_items.len() as u32;
+        self.array_items.push(first);
+        self.array_items.extend_from_slice(rest);
+        let len = rest.len() as u32 + 1;
+        self.alloc(NodeData::Array { start, len })
+    }
+
+    fn alloc_hash(&mut self, pairs: &[(Key, NodeId)]) -> NodeId {
+        let start = self.hash_pairs.len() as u32;
+        self.hash_pairs.extend_from_slice(pairs);
+        let len = pairs.len() as u32;
+        self.alloc(NodeData::Hash { start, len })
+    }
+
+    fn alloc_single_hash(&mut self, key: Key, value: NodeId) -> NodeId {
+        let start = self.hash_pairs.len() as u32;
+        self.hash_pairs.push((key, value));
+        self.alloc(NodeData::Hash { start, len: 1 })
+    }
+
     fn get(&self, id: NodeId) -> &NodeData {
         &self.nodes[id]
+    }
+
+    fn array(&self, start: u32, len: u32) -> &[NodeId] {
+        let start = start as usize;
+        &self.array_items[start..start + len as usize]
+    }
+
+    fn pairs(&self, start: u32, len: u32) -> &[(Key, NodeId)] {
+        let start = start as usize;
+        &self.hash_pairs[start..start + len as usize]
+    }
+
+    fn array_items(&self, node: NodeId) -> Option<&[NodeId]> {
+        match self.get(node) {
+            NodeData::Array { start, len } => Some(self.array(*start, *len)),
+            _ => None,
+        }
+    }
+
+    fn hash_pairs(&self, node: NodeId) -> Option<&[(Key, NodeId)]> {
+        match self.get(node) {
+            NodeData::Hash { start, len } => Some(self.pairs(*start, *len)),
+            _ => None,
+        }
     }
 }
 
@@ -497,13 +665,16 @@ impl AstArena {
 struct Interner {
     next_id: usize,
     input_offsets: Vec<usize>,
-    interned: FastMap<String, usize>,
-    hash_texts: FastMap<String, Rc<str>>,
+    texts: FastMap<String, (Option<usize>, Rc<str>)>,
 }
 
 impl Interner {
     fn new() -> Self {
-        Self::default()
+        Self {
+            next_id: 0,
+            input_offsets: Vec::with_capacity(64),
+            texts: FastMap::with_capacity_and_hasher(64, FastBuild),
+        }
     }
 
     fn allocate(&mut self, input_offset: usize) -> usize {
@@ -513,34 +684,37 @@ impl Interner {
         id
     }
 
-    fn find(&self, text: &str) -> Option<usize> {
-        self.interned.get(text).copied()
-    }
-
     /// `string_pool` entry inserted by `store_hash`: not added to the intern
     /// lookup map.
     fn store_hash_key(&mut self, text: &str) -> Key {
-        let id = match self.find(text) {
-            Some(id) => id,
-            None => self.allocate(0),
+        let (existing_id, cached) = match self.texts.get(text) {
+            Some((id, cached)) => (*id, Some(cached.clone())),
+            None => (None, None),
         };
-        let text = match self.hash_texts.get(text) {
-            Some(cached) => cached.clone(),
-            None => {
-                let cached: Rc<str> = Rc::from(text);
-                self.hash_texts.insert(text.to_string(), cached.clone());
-                cached
-            }
-        };
-        Key { id, text }
+        if let Some(cached) = cached {
+            let id = match existing_id {
+                Some(id) => id,
+                None => self.allocate(0),
+            };
+            return Key { id, text: cached };
+        }
+        let id = self.allocate(0);
+        let cached: Rc<str> = Rc::from(text);
+        self.texts.insert(text.to_string(), (None, cached.clone()));
+        Key { id, text: cached }
     }
 
     fn intern_string_index(&mut self, text: &str) -> usize {
-        if let Some(id) = self.find(text) {
-            return id;
+        if let Some((Some(id), _)) = self.texts.get(text) {
+            return *id;
         }
         let id = self.allocate(0);
-        self.interned.insert(text.to_string(), id);
+        if let Some((slot, _)) = self.texts.get_mut(text) {
+            *slot = Some(id);
+        } else {
+            self.texts
+                .insert(text.to_string(), (Some(id), Rc::from(text)));
+        }
         id
     }
 
@@ -555,8 +729,8 @@ impl Interner {
         text: &str,
         offset: usize,
     ) -> NodeId {
-        if let Some(id) = self.find(text) {
-            if self.input_offsets[id] == offset {
+        if let Some((Some(id), _)) = self.texts.get(text) {
+            if self.input_offsets[*id] == offset {
                 return arena.alloc(NodeData::InputRef {
                     offset,
                     length: text.len(),
@@ -564,7 +738,12 @@ impl Interner {
             }
         }
         let id = self.allocate(offset);
-        self.interned.insert(text.to_string(), id);
+        if let Some((slot, _)) = self.texts.get_mut(text) {
+            *slot = Some(id);
+        } else {
+            self.texts
+                .insert(text.to_string(), (Some(id), Rc::from(text)));
+        }
         arena.alloc(NodeData::InputRef {
             offset,
             length: text.len(),
@@ -745,7 +924,7 @@ struct Parser<'a> {
     memo_modes: &'a [u8],
     char_classes: &'a [Vec<(u32, u32)>],
     lazy_spines: &'a [Option<LazySpine>],
-    memo: FastMap<MemoKey, MemoResult>,
+    memo: MemoTable,
     dyn_memo: FastMap<DynMemoKey, MemoResult>,
     depth: usize,
     interner: Interner,
@@ -765,17 +944,19 @@ impl<'a> Parser<'a> {
         char_classes: &'a [Vec<(u32, u32)>],
         lazy_spines: &'a [Option<LazySpine>],
     ) -> Self {
+        let memo_capacity = (input.len() / 8).clamp(64, 16_384);
+        let arena_capacity = (input.len() * 2).clamp(256, 65_536);
         Self {
             input,
             atoms,
             memo_modes,
             char_classes,
             lazy_spines,
-            memo: FastMap::default(),
-            dyn_memo: FastMap::default(),
+            memo: MemoTable::with_capacity(memo_capacity),
+            dyn_memo: FastMap::with_capacity_and_hasher(16, FastBuild),
             depth: 0,
             interner: Interner::new(),
-            arena: AstArena::new(),
+            arena: AstArena::with_capacity(arena_capacity),
             sequence_tag: None,
             repetition_tag: None,
             maybe_tag: None,
@@ -844,6 +1025,22 @@ impl<'a> Parser<'a> {
             let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
             return Ok(self.apply_consume_all(raw, consume_all));
         }
+        if mode == 0 {
+            if let Some(Atom::Entity { atom }) = self.atoms.get(atom_id) {
+                let target = *atom;
+                self.depth += 1;
+                if self.depth > MAX_RECURSION_DEPTH {
+                    self.depth -= 1;
+                    return Err(Error::unsupported(
+                        "recursion-limit",
+                        format!("parser recursion limit {MAX_RECURSION_DEPTH} exceeded"),
+                    ));
+                }
+                let result = self.match_atom(target, pos, consume_all);
+                self.depth -= 1;
+                return result;
+            }
+        }
         match mode {
             2 => self.match_atom_uncached(atom_id, pos, consume_all),
             1 => {
@@ -857,8 +1054,8 @@ impl<'a> Parser<'a> {
                 Ok(self.apply_consume_all(raw, consume_all))
             }
             _ => {
-                let key = (atom_id, pos, consume_all);
-                if let Some(cached) = self.memo.get(&key).copied() {
+                let key = memo_key(atom_id, pos, consume_all);
+                if let Some(cached) = self.memo.get(key) {
                     return Ok(cached);
                 }
                 let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
@@ -908,10 +1105,7 @@ impl<'a> Parser<'a> {
                     }
                     self.interner.intern_string_index(":sequence");
                     let tag = self.tag_node(":sequence");
-                    let mut tagged = Vec::with_capacity(items.len() + 1);
-                    tagged.push(tag);
-                    tagged.extend(items);
-                    let node = self.arena.alloc(NodeData::Array { items: tagged });
+                    let node = self.arena.alloc_array_with_prefix(tag, &items);
                     Ok(Some((current, node)))
                 })();
                 if self.stateful {
@@ -975,9 +1169,7 @@ impl<'a> Parser<'a> {
             Atom::Named { name, atom } => match self.match_atom(*atom, pos, consume_all)? {
                 Some((end, value)) => {
                     let key = self.interner.store_hash_key(name);
-                    let node = self.arena.alloc(NodeData::Hash {
-                        pairs: vec![(key, value)],
-                    });
+                    let node = self.arena.alloc_single_hash(key, value);
                     Ok(Some((end, node)))
                 }
                 None => Ok(None),
@@ -1446,10 +1638,7 @@ impl<'a> Parser<'a> {
         };
         self.interner.intern_string_index(tag_name);
         let tag_node = self.tag_node(tag_name);
-        let mut tagged = Vec::with_capacity(items.len() + 1);
-        tagged.push(tag_node);
-        tagged.extend(items);
-        let node = self.arena.alloc(NodeData::Array { items: tagged });
+        let node = self.arena.alloc_array_with_prefix(tag_node, &items);
         Ok(Some((current, node)))
     }
 
@@ -1467,18 +1656,13 @@ impl<'a> Parser<'a> {
         };
         self.interner.intern_string_index(tag_name);
         let tag_node = self.tag_node(tag_name);
-        let mut tagged = Vec::with_capacity(items.len() + 1);
-        tagged.push(tag_node);
-        tagged.extend_from_slice(items);
-        self.arena.alloc(NodeData::Array { items: tagged })
+        self.arena.alloc_array_with_prefix(tag_node, items)
     }
 
     fn wrap_lazy_named(&mut self, names: &[String], mut value: NodeId) -> NodeId {
         for name in names.iter().rev() {
             let key = self.interner.store_hash_key(name);
-            value = self.arena.alloc(NodeData::Hash {
-                pairs: vec![(key, value)],
-            });
+            value = self.arena.alloc_single_hash(key, value);
         }
         value
     }
@@ -1498,10 +1682,7 @@ impl<'a> Parser<'a> {
             };
             self.interner.intern_string_index(":sequence");
             let tag = self.tag_node(":sequence");
-            let mut tagged = Vec::with_capacity(values.len() + 1);
-            tagged.push(tag);
-            tagged.extend(values);
-            let node = self.arena.alloc(NodeData::Array { items: tagged });
+            let node = self.arena.alloc_array_with_prefix(tag, &values);
             Ok(Some((end_pos, node)))
         })();
         if self.stateful {
@@ -1679,24 +1860,23 @@ fn is_tag_node(arena: &AstArena, node: NodeId, input: &str) -> bool {
     }
 }
 
-fn tag_text(arena: &AstArena, node: NodeId, input: &str) -> String {
+fn tag_equals(arena: &AstArena, node: NodeId, input: &str, expected: &str) -> bool {
     match arena.get(node) {
-        NodeData::Str(text) => text.clone(),
+        NodeData::Str(text) => text == expected,
         NodeData::InputRef { offset, length } => input
             .get(*offset..*offset + *length)
-            .unwrap_or("")
-            .to_string(),
-        _ => String::new(),
+            .is_some_and(|text| text == expected),
+        _ => false,
     }
 }
 
 fn is_tagged_with(arena: &AstArena, node: NodeId, tag: &str, input: &str) -> bool {
-    match arena.get(node) {
-        NodeData::Array { items } if !items.is_empty() => {
-            is_tag_node(arena, items[0], input) && tag_text(arena, items[0], input) == tag
+    if let Some(items) = arena.array_items(node) {
+        if let Some(&first) = items.first() {
+            return is_tag_node(arena, first, input) && tag_equals(arena, first, input, tag);
         }
-        _ => false,
     }
+    false
 }
 
 fn is_empty_string_node(arena: &AstArena, node: NodeId) -> bool {
@@ -1708,17 +1888,13 @@ fn is_empty_string_node(arena: &AstArena, node: NodeId) -> bool {
 }
 
 fn array_items_of(arena: &AstArena, node: NodeId) -> Option<&[NodeId]> {
-    match arena.get(node) {
-        NodeData::Array { items } => Some(items),
-        _ => None,
-    }
+    arena.array_items(node)
 }
 
 fn is_hash_with_key(arena: &AstArena, node: NodeId, key: &str) -> bool {
-    match arena.get(node) {
-        NodeData::Hash { pairs } => pairs.len() == 1 && pairs[0].0.text.as_ref() == key,
-        _ => false,
-    }
+    arena
+        .hash_pairs(node)
+        .is_some_and(|pairs| pairs.len() == 1 && pairs[0].0.text.as_ref() == key)
 }
 
 fn all_items_hash_with_key(arena: &AstArena, items: &[NodeId], key: &str) -> bool {
@@ -1726,10 +1902,9 @@ fn all_items_hash_with_key(arena: &AstArena, items: &[NodeId], key: &str) -> boo
 }
 
 fn get_single_key(arena: &AstArena, node: NodeId) -> Option<usize> {
-    match arena.get(node) {
-        NodeData::Hash { pairs } if pairs.len() == 1 => Some(pairs[0].0.id),
-        _ => None,
-    }
+    arena
+        .hash_pairs(node)
+        .and_then(|pairs| (pairs.len() == 1).then_some(pairs[0].0.id))
 }
 
 fn raw_value_is_absent_maybe(arena: &AstArena, value: NodeId, input: &str) -> bool {
@@ -1745,15 +1920,11 @@ fn wrap_with_key(
     value: NodeId,
 ) -> NodeId {
     let key = interner.store_hash_key(key);
-    arena.alloc(NodeData::Hash {
-        pairs: vec![(key, value)],
-    })
+    arena.alloc_single_hash(key, value)
 }
 
 fn store_array_node(arena: &mut AstArena, items: &[NodeId]) -> NodeId {
-    arena.alloc(NodeData::Array {
-        items: items.to_vec(),
-    })
+    arena.alloc_array(items)
 }
 
 fn to_parslet_compatible(
@@ -1772,55 +1943,74 @@ fn to_parslet_compatible_in(
     arena: &mut AstArena,
     interner: &mut Interner,
 ) -> NodeId {
-    let data = arena.get(node).clone();
-    match data {
-        NodeData::Array { items } => {
-            let (tag_kind, content): (Option<String>, Vec<NodeId>) = match items.split_first() {
-                Some((first, rest)) if is_tag_node(arena, *first, input) => {
-                    (Some(tag_text(arena, *first, input)), rest.to_vec())
-                }
-                _ => (None, items),
-            };
-            match tag_kind.as_deref() {
-                Some(":maybe") => {
-                    if content.is_empty() {
-                        return interner.intern_string(arena, "");
-                    }
-                    return to_parslet_compatible_in(content[0], input, false, arena, interner);
-                }
-                Some(":repetition") => {
-                    if content.is_empty() {
-                        if named {
-                            return store_array_node(arena, &[]);
-                        }
-                        return interner.intern_string(arena, "");
-                    }
-                    let transformed_items: Vec<NodeId> = content
-                        .iter()
-                        .map(|&item| to_parslet_compatible_in(item, input, false, arena, interner))
-                        .collect();
-                    return flatten_repetition(&transformed_items, input, arena, interner);
-                }
-                Some(tag) if tag != ":repetition" && tag != ":maybe" && content.is_empty() => {
+    enum Shape {
+        Array(u32, u32),
+        Hash(u32, u32),
+    }
+    let shape = match arena.get(node) {
+        NodeData::Array { start, len } => Shape::Array(*start, *len),
+        NodeData::Hash { start, len } => Shape::Hash(*start, *len),
+        _ => return node,
+    };
+    match shape {
+        Shape::Array(start, len) => {
+            let start = start as usize;
+            let len = len as usize;
+            let first = (len > 0).then(|| arena.array_items[start]);
+            let first_is_tag = first.is_some_and(|first| is_tag_node(arena, first, input));
+            let tag_is_maybe =
+                first_is_tag && tag_equals(arena, first.expect("tag"), input, ":maybe");
+            let tag_is_repetition =
+                first_is_tag && tag_equals(arena, first.expect("tag"), input, ":repetition");
+            let content_start = start + usize::from(first_is_tag);
+            let content_len = len - usize::from(first_is_tag);
+            if tag_is_maybe {
+                if content_len == 0 {
                     return interner.intern_string(arena, "");
                 }
-                _ => {}
+                let item = arena.array_items[content_start];
+                return to_parslet_compatible_in(item, input, false, arena, interner);
             }
-            let transformed_items: Vec<NodeId> = content
-                .iter()
-                .map(|&item| to_parslet_compatible_in(item, input, false, arena, interner))
-                .collect();
+            if tag_is_repetition {
+                if content_len == 0 {
+                    if named {
+                        return store_array_node(arena, &[]);
+                    }
+                    return interner.intern_string(arena, "");
+                }
+                let mut transformed_items = Vec::with_capacity(content_len);
+                for index in 0..content_len {
+                    let item = arena.array_items[content_start + index];
+                    transformed_items.push(to_parslet_compatible_in(
+                        item, input, false, arena, interner,
+                    ));
+                }
+                return flatten_repetition(&transformed_items, input, arena, interner);
+            }
+            if first_is_tag && content_len == 0 {
+                return interner.intern_string(arena, "");
+            }
+            let mut transformed_items = Vec::with_capacity(content_len);
+            for index in 0..content_len {
+                let item = arena.array_items[content_start + index];
+                transformed_items.push(to_parslet_compatible_in(
+                    item, input, false, arena, interner,
+                ));
+            }
             flatten_sequence(&transformed_items, input, arena, interner)
         }
-        NodeData::Hash { pairs } => {
-            if pairs.len() == 1 {
-                let key = &pairs[0].0;
-                transform_single_key_hash(&key.text, pairs[0].1, input, arena, interner)
+        Shape::Hash(start, len) => {
+            let start = start as usize;
+            let len = len as usize;
+            if len == 1 {
+                let key_text = arena.hash_pairs[start].0.text.clone();
+                let value = arena.hash_pairs[start].1;
+                transform_single_key_hash(&key_text, value, input, arena, interner)
             } else {
+                let pairs = arena.pairs(start as u32, len as u32).to_vec();
                 transform_multi_key_hash(&pairs, input, arena, interner)
             }
         }
-        _ => node,
     }
 }
 
@@ -1832,9 +2022,10 @@ fn flatten_repetition(
 ) -> NodeId {
     let mut flat: Vec<NodeId> = Vec::with_capacity(items.len());
     for &item in items {
-        match arena.get(item).clone() {
-            NodeData::Array { items: nested } => flat.extend(nested),
-            _ => flat.push(item),
+        if let Some(nested) = arena.array_items(item) {
+            flat.extend_from_slice(nested);
+        } else {
+            flat.push(item);
         }
     }
     if flat.is_empty() {
@@ -1855,8 +2046,9 @@ fn flatten_repetition(
     let mut next_expected: Option<usize> = None;
     let mut contiguous = true;
     for &item in &flat {
-        match arena.get(item).clone() {
+        match arena.get(item) {
             NodeData::InputRef { offset, length } => {
+                let (offset, length) = (*offset, *length);
                 if first_input_offset.is_none() {
                     first_input_offset = Some(offset);
                 }
@@ -1873,7 +2065,7 @@ fn flatten_repetition(
                     if !text.is_empty() {
                         contiguous = false;
                     }
-                    string_parts.push(text);
+                    string_parts.push(text.clone());
                 }
             }
             _ => return store_array_node(arena, &flat),
@@ -1931,8 +2123,9 @@ fn transform_single_key_hash(
             all_items_hash_with_key(arena, &content, key)
         })
         .unwrap_or(false);
-    let is_empty_repetition =
-        matches!(arena.get(value), NodeData::Array { items } if items.is_empty());
+    let is_empty_repetition = arena
+        .array_items(value)
+        .is_some_and(|items| items.is_empty());
     let is_transformed_repetition = array_items_of(arena, transformed)
         .map(|items| all_items_hash_with_key(arena, items, key))
         .unwrap_or(false);
@@ -1942,7 +2135,7 @@ fn transform_single_key_hash(
         || is_empty_repetition;
     if is_repetition {
         transform_repetition_value(arena, interner, key, transformed)
-    } else if matches!(arena.get(transformed), NodeData::Array { .. }) {
+    } else if arena.array_items(transformed).is_some() {
         transform_array_value(arena, interner, key, transformed)
     } else {
         wrap_with_key(arena, interner, key, transformed)
@@ -1955,26 +2148,37 @@ fn transform_repetition_value(
     key: &str,
     transformed: NodeId,
 ) -> NodeId {
-    let data = arena.get(transformed).clone();
-    let replacement = match data {
-        NodeData::Array { items } => {
-            if items.is_empty() {
-                Some(store_array_node(arena, &[]))
-            } else if items
-                .iter()
-                .all(|&item| matches!(arena.get(item), NodeData::Hash { .. }))
-            {
+    let array_bounds = match arena.get(transformed) {
+        NodeData::Array { start, len } => Some((*start as usize, *len as usize)),
+        _ => None,
+    };
+    let replacement = if let Some((start, len)) = array_bounds {
+        if len == 0 {
+            Some(store_array_node(arena, &[]))
+        } else {
+            let mut all_hashes = true;
+            for index in 0..len {
+                let item = arena.array_items[start + index];
+                if !matches!(arena.get(item), NodeData::Hash { .. }) {
+                    all_hashes = false;
+                    break;
+                }
+            }
+            if all_hashes {
                 None
             } else {
-                let rewrapped: Vec<NodeId> = items
-                    .iter()
-                    .map(|&item| wrap_with_key(arena, interner, key, item))
-                    .collect();
+                let mut rewrapped = Vec::with_capacity(len);
+                for index in 0..len {
+                    let item = arena.array_items[start + index];
+                    rewrapped.push(wrap_with_key(arena, interner, key, item));
+                }
                 Some(store_array_node(arena, &rewrapped))
             }
         }
-        _ if is_empty_string_node(arena, transformed) => Some(store_array_node(arena, &[])),
-        _ => None,
+    } else if is_empty_string_node(arena, transformed) {
+        Some(store_array_node(arena, &[]))
+    } else {
+        None
     };
     let result = replacement.unwrap_or(transformed);
     wrap_with_key(arena, interner, key, result)
@@ -1986,8 +2190,9 @@ fn transform_array_value(
     key: &str,
     transformed: NodeId,
 ) -> NodeId {
-    let is_empty_array =
-        matches!(arena.get(transformed), NodeData::Array { items } if items.is_empty());
+    let is_empty_array = arena
+        .array_items(transformed)
+        .is_some_and(|items| items.is_empty());
     let value = if is_empty_array {
         interner.intern_string(arena, "")
     } else {
@@ -2017,22 +2222,22 @@ fn transform_multi_key_hash(
         .zip(transformed_values)
         .map(|((key, _), value)| (interner.store_hash_key(&key.text), value))
         .collect();
-    arena.alloc(NodeData::Hash { pairs: out_pairs })
+    arena.alloc_hash(&out_pairs)
 }
 
-fn count_keys_in_item(arena: &AstArena, item: NodeId, counts: &mut FastMap<usize, usize>) {
-    match arena.get(item) {
-        NodeData::Hash { pairs } => {
-            for (key, _) in pairs {
-                *counts.entry(key.id).or_insert(0) += 1;
+fn count_keys_in_item(arena: &AstArena, item: NodeId, counts: &mut Vec<(usize, usize)>) {
+    if let Some(pairs) = arena.hash_pairs(item) {
+        for (key, _) in pairs {
+            if let Some(entry) = counts.iter_mut().find(|(id, _)| *id == key.id) {
+                entry.1 += 1;
+            } else {
+                counts.push((key.id, 1));
             }
         }
-        NodeData::Array { items } => {
-            for &nested in items {
-                count_keys_in_item(arena, nested, counts);
-            }
+    } else if let Some(items) = arena.array_items(item) {
+        for &nested in items {
+            count_keys_in_item(arena, nested, counts);
         }
-        _ => {}
     }
 }
 
@@ -2058,17 +2263,18 @@ fn flatten_sequence(
         return items[0];
     }
 
-    let mut key_counts: FastMap<usize, usize> = FastMap::default();
+    let mut key_counts: Vec<(usize, usize)> = Vec::new();
     for &item in items {
         count_keys_in_item(arena, item, &mut key_counts);
     }
-    let has_repetition = key_counts.values().any(|&count| count > 1);
+    let has_repetition = key_counts.iter().any(|&(_, count)| count > 1);
     if has_repetition {
         let mut flat_items: Vec<NodeId> = Vec::new();
         for &item in items {
-            match arena.get(item).clone() {
-                NodeData::Array { items: nested } => flat_items.extend(nested),
-                _ => flat_items.push(item),
+            if let Some(nested) = arena.array_items(item) {
+                flat_items.extend_from_slice(nested);
+            } else {
+                flat_items.push(item);
             }
         }
         return store_array_node(arena, &flat_items);
@@ -2083,22 +2289,26 @@ fn flatten_sequence(
     let mut total_items = 0usize;
 
     for &item in items {
-        match arena.get(item).clone() {
-            NodeData::Hash { pairs } => {
-                for (key, value) in pairs {
+        match arena.get(item) {
+            NodeData::Hash { start, len } => {
+                let start = *start as usize;
+                let len = *len as usize;
+                for index in 0..len {
+                    let (key, value) = &arena.hash_pairs[start + index];
                     if let Some(position) = merged_hash
                         .iter()
                         .position(|(existing, _)| existing.id == key.id)
                     {
-                        merged_hash[position] = (key, value);
+                        merged_hash[position] = (key.clone(), *value);
                     } else {
-                        merged_hash.push((key, value));
+                        merged_hash.push((key.clone(), *value));
                     }
                 }
                 hash_count += 1;
                 total_items += 1;
             }
             NodeData::InputRef { offset, length } => {
+                let (offset, length) = (*offset, *length);
                 if first_input_offset.is_none() {
                     first_input_offset = Some(offset);
                 }
@@ -2113,7 +2323,7 @@ fn flatten_sequence(
             }
             NodeData::Str(text) => {
                 if !text.starts_with(':') {
-                    string_parts.push(text);
+                    string_parts.push(text.clone());
                 }
                 total_items += 1;
             }
@@ -2134,7 +2344,7 @@ fn flatten_sequence(
     }
 
     if !merged_hash.is_empty() {
-        return arena.alloc(NodeData::Hash { pairs: merged_hash });
+        return arena.alloc_hash(&merged_hash);
     }
 
     if !string_parts.is_empty() {
@@ -2169,7 +2379,10 @@ fn fold_sequence_ruby(
         if matches!(arena.get(item), NodeData::Nil) {
             continue;
         }
-        if matches!(arena.get(item), NodeData::Array { items } if items.is_empty()) {
+        if arena
+            .array_items(item)
+            .is_some_and(|items| items.is_empty())
+        {
             continue;
         }
         acc = Some(match acc {
@@ -2230,29 +2443,65 @@ fn merge_fold_ruby(
     let left_data = arena.get(left).clone();
     let right_data = arena.get(right).clone();
     match (left_data, right_data) {
-        (NodeData::Hash { pairs: left_pairs }, NodeData::Hash { pairs: right_pairs }) => arena
-            .alloc(NodeData::Hash {
-                pairs: merge_hash_pairs(&left_pairs, &right_pairs),
-            }),
+        (
+            NodeData::Hash {
+                start: left_start,
+                len: left_len,
+            },
+            NodeData::Hash {
+                start: right_start,
+                len: right_len,
+            },
+        ) => {
+            let left_pairs = arena.pairs(left_start, left_len).to_vec();
+            let right_pairs = arena.pairs(right_start, right_len).to_vec();
+            let merged = merge_hash_pairs(&left_pairs, &right_pairs);
+            arena.alloc_hash(&merged)
+        }
         (
             NodeData::Array {
-                items: mut left_items,
+                start: left_start,
+                len: left_len,
             },
-            NodeData::Array { items: right_items },
+            NodeData::Array {
+                start: right_start,
+                len: right_len,
+            },
         ) => {
-            left_items.extend(right_items);
-            arena.alloc(NodeData::Array { items: left_items })
+            let mut items = arena.array(left_start, left_len).to_vec();
+            items.extend_from_slice(arena.array(right_start, right_len));
+            arena.alloc_array(&items)
         }
-        (NodeData::Hash { pairs: left_pairs }, NodeData::Array { items: right_items }) => {
-            let mut out = Vec::with_capacity(right_items.len() + 1);
-            out.push(arena.alloc(NodeData::Hash { pairs: left_pairs }));
-            out.extend(right_items);
-            arena.alloc(NodeData::Array { items: out })
+        (
+            NodeData::Hash {
+                start: left_start,
+                len: left_len,
+            },
+            NodeData::Array {
+                start: right_start,
+                len: right_len,
+            },
+        ) => {
+            let left_pairs = arena.pairs(left_start, left_len).to_vec();
+            let mut out = Vec::with_capacity(right_len as usize + 1);
+            out.push(arena.alloc_hash(&left_pairs));
+            out.extend_from_slice(arena.array(right_start, right_len));
+            arena.alloc_array(&out)
         }
-        (NodeData::Array { items: left_items }, NodeData::Hash { pairs: right_pairs }) => {
-            let mut out = left_items;
-            out.push(arena.alloc(NodeData::Hash { pairs: right_pairs }));
-            arena.alloc(NodeData::Array { items: out })
+        (
+            NodeData::Array {
+                start: left_start,
+                len: left_len,
+            },
+            NodeData::Hash {
+                start: right_start,
+                len: right_len,
+            },
+        ) => {
+            let mut out = arena.array(left_start, left_len).to_vec();
+            let right_pairs = arena.pairs(right_start, right_len).to_vec();
+            out.push(arena.alloc_hash(&right_pairs));
+            arena.alloc_array(&out)
         }
         (left_data, right_data) => {
             let left_is_container =
@@ -2314,8 +2563,62 @@ fn merge_fold_ruby(
 struct Leaf {
     offset: usize,
     length: usize,
-    path: String,
-    capture: String,
+    path: Rc<str>,
+    capture: Rc<str>,
+}
+
+#[derive(Default)]
+struct PathState {
+    buf: String,
+    lens: Vec<usize>,
+    segments: Vec<Rc<str>>,
+    paths: FastMap<String, Rc<str>>,
+}
+
+impl PathState {
+    fn new() -> Self {
+        Self {
+            buf: String::with_capacity(64),
+            lens: Vec::with_capacity(8),
+            segments: Vec::with_capacity(8),
+            paths: FastMap::with_capacity_and_hasher(32, FastBuild),
+        }
+    }
+
+    fn push_rc(&mut self, segment: Rc<str>) {
+        self.lens.push(self.buf.len());
+        if !self.buf.is_empty() {
+            self.buf.push('.');
+        }
+        self.buf.push_str(&segment);
+        self.segments.push(segment);
+    }
+
+    fn push_str(&mut self, segment: &str) {
+        self.push_rc(Rc::from(segment));
+    }
+
+    fn pop(&mut self) {
+        let len = self.lens.pop().unwrap_or(0);
+        self.buf.truncate(len);
+        self.segments.pop();
+    }
+
+    fn capture(&self) -> Rc<str> {
+        self.segments
+            .last()
+            .cloned()
+            .unwrap_or_else(|| Rc::from(""))
+    }
+
+    fn intern_path(&mut self) -> Rc<str> {
+        if let Some(value) = self.paths.get(self.buf.as_str()) {
+            return value.clone();
+        }
+        let value: Rc<str> = Rc::from(self.buf.as_str());
+        self.paths.insert(self.buf.clone(), value.clone());
+        value
+    }
 }
 
 /// Walks the raw derivation the same way the interpreter's fast path does:
@@ -2326,20 +2629,27 @@ fn collect_captures(
     interner: &mut Interner,
     node: NodeId,
     input: &str,
-    path: &mut Vec<String>,
+    path: &mut PathState,
     out: &mut Vec<Leaf>,
 ) {
-    match arena.get(node).clone() {
-        NodeData::Hash { pairs } => {
-            for (key, value) in pairs {
+    match arena.get(node) {
+        NodeData::Hash { start, len } => {
+            let start = *start as usize;
+            let len = *len as usize;
+            for index in 0..len {
+                let key = arena.hash_pairs[start + index].0.clone();
+                let value = arena.hash_pairs[start + index].1;
                 let shaped = to_parslet_compatible(value, input, arena, interner);
-                path.push(key.text.to_string());
+                path.push_rc(key.text);
                 collect_leaves(arena, shaped, input, path, out);
                 path.pop();
             }
         }
-        NodeData::Array { items } => {
-            for item in items {
+        NodeData::Array { start, len } => {
+            let start = *start as usize;
+            let len = *len as usize;
+            for index in 0..len {
+                let item = arena.array_items[start + index];
                 if is_tag_node(arena, item, input) {
                     continue;
                 }
@@ -2354,40 +2664,48 @@ fn collect_leaves(
     arena: &AstArena,
     node: NodeId,
     input: &str,
-    path: &mut Vec<String>,
+    path: &mut PathState,
     out: &mut Vec<Leaf>,
 ) {
     match arena.get(node) {
         NodeData::InputRef { offset, length } => {
             let value_len = input.get(*offset..*offset + *length).map_or(0, str::len);
-            let capture = path.last().cloned().unwrap_or_default();
+            let leaf_path = path.intern_path();
+            let capture = path.capture();
             out.push(Leaf {
                 offset: *offset,
                 length: value_len,
-                path: path.join("."),
+                path: leaf_path,
                 capture,
             });
         }
-        NodeData::Array { items } => {
-            for &item in items {
+        NodeData::Array { start, len } => {
+            let start = *start as usize;
+            let len = *len as usize;
+            for index in 0..len {
+                let item = arena.array_items[start + index];
                 collect_leaves(arena, item, input, path, out);
             }
         }
-        NodeData::Hash { pairs } => {
-            if pairs.len() == 1 {
-                path.push(pairs[0].0.text.to_string());
-                collect_leaves(arena, pairs[0].1, input, path, out);
+        NodeData::Hash { start, len } => {
+            let start = *start as usize;
+            let len = *len as usize;
+            if len == 1 {
+                let key = arena.hash_pairs[start].0.text.clone();
+                let value = arena.hash_pairs[start].1;
+                path.push_rc(key);
+                collect_leaves(arena, value, input, path, out);
                 path.pop();
                 return;
             }
             let mut map: std::collections::BTreeMap<&str, NodeId> =
                 std::collections::BTreeMap::new();
-            for (key, value) in pairs {
+            for (key, value) in arena.pairs(start as u32, len as u32) {
                 let text: &str = &key.text;
                 map.insert(text, *value);
             }
             for (key, value) in map {
-                path.push(key.to_string());
+                path.push_str(key);
                 collect_leaves(arena, value, input, path, out);
                 path.pop();
             }
@@ -2408,6 +2726,7 @@ struct WorkToken {
 struct LineIndex {
     starts: Vec<usize>,
     len: usize,
+    ascii: bool,
 }
 
 impl LineIndex {
@@ -2421,6 +2740,7 @@ impl LineIndex {
         Self {
             starts,
             len: text.len(),
+            ascii: text.is_ascii(),
         }
     }
 
@@ -2434,13 +2754,17 @@ impl LineIndex {
             Err(index) => index.saturating_sub(1),
         };
         let start = self.starts[line];
-        let character = text.get(start..clamped).unwrap_or("").chars().count();
+        let character = if self.ascii {
+            clamped - start
+        } else {
+            text.get(start..clamped).unwrap_or("").chars().count()
+        };
         (line, character)
     }
 }
 
 fn resolve_overlaps(
-    leaves: &mut [Leaf],
+    mut leaves: Vec<Leaf>,
     input: &str,
     diagnostics: &mut Vec<Diagnostic>,
     base_offset: usize,
@@ -2448,8 +2772,8 @@ fn resolve_overlaps(
     leaves.sort_by(|a, b| {
         (a.offset, a.length, &a.path, &a.capture).cmp(&(b.offset, b.length, &b.path, &b.capture))
     });
-    let mut deduped: Vec<Leaf> = Vec::new();
-    for leaf in leaves.iter().cloned() {
+    let mut deduped: Vec<Leaf> = Vec::with_capacity(leaves.len());
+    for leaf in leaves {
         if leaf.length == 0 {
             continue;
         }
@@ -2462,37 +2786,27 @@ fn resolve_overlaps(
             ));
             continue;
         }
-        let duplicate = deduped
-            .iter()
-            .any(|existing| existing.offset == leaf.offset && existing.length == leaf.length);
+        let duplicate = deduped.last().is_some_and(|existing| {
+            existing.offset == leaf.offset && existing.length == leaf.length
+        });
         if !duplicate {
             deduped.push(leaf);
         }
     }
-    let mut by_length = deduped.clone();
+    let mut by_length = deduped;
     by_length.sort_by(|a, b| (a.length, a.offset, &a.path).cmp(&(b.length, b.offset, &b.path)));
-    let mut accepted: Vec<Leaf> = Vec::new();
-    let mut intervals: std::collections::BTreeMap<usize, usize> = std::collections::BTreeMap::new();
+    let mut accepted: Vec<Leaf> = Vec::with_capacity(by_length.len());
+    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(by_length.len());
     for leaf in by_length {
         let start = leaf.offset;
         let end = leaf.offset + leaf.length;
-        let overlaps = {
-            let overlaps_prev = intervals
-                .range(..=start)
-                .next_back()
-                .map(|(_, prev_end)| *prev_end > start)
-                .unwrap_or(false);
-            let overlaps_next = intervals
-                .range(start..)
-                .next()
-                .map(|(next_start, _)| *next_start < end)
-                .unwrap_or(false);
-            overlaps_prev || overlaps_next
-        };
-        if overlaps {
+        let index = intervals.partition_point(|&(interval_start, _)| interval_start < start);
+        let overlaps_prev = index > 0 && intervals[index - 1].1 > start;
+        let overlaps_next = index < intervals.len() && intervals[index].0 < end;
+        if overlaps_prev || overlaps_next {
             continue;
         }
-        intervals.insert(start, end);
+        intervals.insert(index, (start, end));
         accepted.push(leaf);
     }
     accepted.sort_by_key(|a| (a.offset, a.length));
@@ -2709,7 +3023,7 @@ fn tokenize_region(
         ));
     };
     let mut leaves = Vec::new();
-    let mut path = Vec::new();
+    let mut path = PathState::new();
     collect_captures(
         &mut arena,
         &mut interner,
@@ -2718,7 +3032,7 @@ fn tokenize_region(
         &mut path,
         &mut leaves,
     );
-    let accepted = resolve_overlaps(&mut leaves, input, diagnostics, base_offset);
+    let accepted = resolve_overlaps(leaves, input, diagnostics, base_offset);
 
     let mut work: Vec<WorkToken> = Vec::new();
     let mut covered_until = 0usize;
