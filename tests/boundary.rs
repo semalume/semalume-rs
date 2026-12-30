@@ -102,3 +102,49 @@ fn tokenize_boundaries_reconstruct_and_stay_contiguous() {
         assert_eq!(cursor, input.len(), "bytes covered in {input:?}");
     }
 }
+
+#[test]
+fn token_stream_canonical_json_matches_canonical_value() {
+    use semalume::{Diagnostic, Token, TokenStream};
+
+    let stream = TokenStream {
+        language: "json".to_string(),
+        entry: "main".to_string(),
+        tokens: vec![
+            Token {
+                offset: 0,
+                length: 1,
+                line: 1,
+                column: 1,
+                role: "punctuation".to_string(),
+                modifiers: vec!["bold".to_string(), "italic".to_string()],
+                language: None,
+            },
+            Token {
+                offset: 1,
+                length: 4,
+                line: 2,
+                column: 3,
+                role: "string\t\"\\\u{1f600}".to_string(),
+                modifiers: Vec::new(),
+                language: Some("embedded\"\\\n".to_string()),
+            },
+        ],
+        diagnostics: vec![
+            Diagnostic::default(),
+            Diagnostic {
+                code: "lint/x".to_string(),
+                severity: "error".to_string(),
+                message: "msg \" \\ \n \u{0008}\u{000c}\r\t\u{0001} 😀".to_string(),
+                offset: Some(4),
+                end_offset: Some(8),
+                rule: Some("rule".to_string()),
+                line: Some(1),
+                column: Some(2),
+                end_line: Some(1),
+                end_column: Some(5),
+            },
+        ],
+    };
+    assert_eq!(stream.canonical_json(), canonical_json(&stream.to_value()));
+}

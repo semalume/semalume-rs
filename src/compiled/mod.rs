@@ -11,7 +11,7 @@ pub use runtime::CompiledPlan;
 #[cfg(feature = "compiled")]
 use std::sync::OnceLock;
 
-use crate::tokenize::{Diagnostic, Token, TokenStream};
+use crate::tokenize::TokenStream;
 
 pub const LANGUAGES: &[&str] = &[
     "json",
@@ -89,42 +89,6 @@ pub fn load_plan_file(path: &std::path::Path) -> Result<CompiledPlan, String> {
     CompiledPlan::from_json(&text)
 }
 
-fn convert_token_stream(stream: runtime::TokenStream) -> TokenStream {
-    TokenStream {
-        language: stream.language,
-        entry: stream.entry,
-        tokens: stream
-            .tokens
-            .into_iter()
-            .map(|token| Token {
-                offset: token.offset,
-                length: token.length,
-                line: token.line,
-                column: token.column,
-                role: token.role,
-                modifiers: token.modifiers,
-                language: token.language,
-            })
-            .collect(),
-        diagnostics: stream
-            .diagnostics
-            .into_iter()
-            .map(|diagnostic| Diagnostic {
-                code: diagnostic.code,
-                severity: diagnostic.severity,
-                message: diagnostic.message,
-                rule: diagnostic.rule,
-                offset: diagnostic.offset,
-                end_offset: diagnostic.end_offset,
-                line: diagnostic.line,
-                column: diagnostic.column,
-                end_line: diagnostic.end_line,
-                end_column: diagnostic.end_column,
-            })
-            .collect(),
-    }
-}
-
 /// Tokenizes with a specific plan and preserves the failure detail.
 pub fn tokenize_plan_checked(
     plan: &CompiledPlan,
@@ -133,7 +97,6 @@ pub fn tokenize_plan_checked(
     input: &str,
 ) -> Result<TokenStream, String> {
     plan.tokenize(language_id, entry, input)
-        .map(convert_token_stream)
         .map_err(|error| error.to_string())
 }
 

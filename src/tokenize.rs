@@ -7,7 +7,6 @@ use serde_json::Value;
 use crate::artifact::{
     verify_pairing, ClassificationArtifact, Delegate, Embed, LanguageRef, LoadedGrammar,
 };
-use crate::canonical;
 use crate::error::{Result, SemalumeError};
 use crate::semantic_lint::SemanticLintArtifact;
 
@@ -134,8 +133,32 @@ impl TokenStream {
         Value::Object(map)
     }
 
+    /// Canonical JSON encoding (sorted object keys, no insignificant
+    /// whitespace) written directly without building a `serde_json::Value`
+    /// DOM, keeping cold-start memory and latency bounded for large streams.
     pub fn canonical_json(&self) -> String {
-        canonical::canonical_json(&self.to_value())
+        let mut out =
+            String::with_capacity(64 + self.tokens.len() * 96 + self.diagnostics.len() * 96);
+        out.push_str("{\"diagnostics\":[");
+        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_diagnostic_json(diagnostic, &mut out);
+        }
+        out.push_str("],\"entry\":");
+        write_json_string(&self.entry, &mut out);
+        out.push_str(",\"language\":");
+        write_json_string(&self.language, &mut out);
+        out.push_str(",\"tokens\":[");
+        for (index, token) in self.tokens.iter().enumerate() {
+            if index > 0 {
+                out.push(',');
+            }
+            write_token_json(token, &mut out);
+        }
+        out.push_str("]}");
+        out
     }
 
     pub fn reconstructs(&self, input: &str) -> bool {
@@ -148,6 +171,106 @@ impl TokenStream {
         }
         cursor == input.len()
     }
+}
+
+fn write_json_string(text: &str, out: &mut String) {
+    out.push('"');
+    for character in text.chars() {
+        match character {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            other if (other as u32) < 0x20 => {
+                use std::fmt::Write;
+                let _ = write!(out, "\\u{:04x}", other as u32);
+            }
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+}
+
+fn write_string_array(items: &[String], out: &mut String) {
+    out.push('[');
+    for (index, item) in items.iter().enumerate() {
+        if index > 0 {
+            out.push(',');
+        }
+        write_json_string(item, out);
+    }
+    out.push(']');
+}
+
+fn write_token_json(token: &Token, out: &mut String) {
+    use std::fmt::Write;
+    out.push_str("{\"column\":");
+    let _ = write!(out, "{}", token.column);
+    if let Some(language) = &token.language {
+        out.push_str(",\"language\":");
+        write_json_string(language, out);
+    }
+    out.push_str(",\"length\":");
+    let _ = write!(out, "{}", token.length);
+    out.push_str(",\"line\":");
+    let _ = write!(out, "{}", token.line);
+    out.push_str(",\"modifiers\":");
+    write_string_array(&token.modifiers, out);
+    out.push_str(",\"offset\":");
+    let _ = write!(out, "{}", token.offset);
+    out.push_str(",\"role\":");
+    write_json_string(&token.role, out);
+    out.push('}');
+}
+
+fn write_diagnostic_json(diagnostic: &Diagnostic, out: &mut String) {
+    use std::fmt::Write;
+    out.push_str("{\"code\":");
+    write_json_string(&diagnostic.code, out);
+    if let Some(value) = diagnostic.column {
+        out.push_str(",\"column\":");
+        let _ = write!(out, "{}", value);
+    }
+    if let Some(value) = diagnostic.end_offset {
+        out.push_str(",\"end\":");
+        let _ = write!(out, "{}", value);
+    }
+    if let Some(value) = diagnostic.end_column {
+        out.push_str(",\"endColumn\":");
+        let _ = write!(out, "{}", value);
+    }
+    if let Some(value) = diagnostic.end_line {
+        out.push_str(",\"endLine\":");
+        let _ = write!(out, "{}", value);
+    }
+    if let Some(value) = diagnostic.end_offset {
+        out.push_str(",\"endOffset\":");
+        let _ = write!(out, "{}", value);
+    }
+    if let Some(value) = diagnostic.line {
+        out.push_str(",\"line\":");
+        let _ = write!(out, "{}", value);
+    }
+    out.push_str(",\"message\":");
+    write_json_string(&diagnostic.message, out);
+    if let Some(value) = diagnostic.offset {
+        out.push_str(",\"offset\":");
+        let _ = write!(out, "{}", value);
+    }
+    if let Some(rule) = &diagnostic.rule {
+        out.push_str(",\"rule\":");
+        write_json_string(rule, out);
+    }
+    out.push_str(",\"severity\":");
+    write_json_string(&diagnostic.severity, out);
+    if let Some(value) = diagnostic.offset {
+        out.push_str(",\"start\":");
+        let _ = write!(out, "{}", value);
+    }
+    out.push('}');
 }
 
 pub struct LoadedLanguage {
