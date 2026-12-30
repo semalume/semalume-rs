@@ -608,8 +608,12 @@ fn cmd_tokenize(args: &Args) -> Result<(), String> {
     let stream = lexicon
         .tokenize(&language, args.get("entry"), &input)
         .map_err(|error| error.to_string())?;
-    println!("{}", stream.canonical_json());
-    Ok(())
+    let stdout = std::io::stdout();
+    let mut out = stdout.lock();
+    stream
+        .write_canonical_json(&mut out)
+        .and_then(|()| out.write_all(b"\n"))
+        .map_err(|error| error.to_string())
 }
 
 fn cmd_semantic_stream(args: &Args) -> Result<(), String> {

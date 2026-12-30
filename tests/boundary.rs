@@ -148,3 +148,44 @@ fn token_stream_canonical_json_matches_canonical_value() {
     };
     assert_eq!(stream.canonical_json(), canonical_json(&stream.to_value()));
 }
+
+#[test]
+fn token_stream_write_canonical_json_matches_string_and_handles_flush_boundaries() {
+    use semalume::{Diagnostic, Token, TokenStream};
+
+    let mut tokens = Vec::new();
+    for index in 0..2_000usize {
+        tokens.push(Token {
+            offset: index,
+            length: 1,
+            line: index + 1,
+            column: 1,
+            role: "string\t\"\\\u{1f600}".to_string(),
+            modifiers: vec!["bold".to_string()],
+            language: (index % 3 == 0).then(|| "json".to_string()),
+        });
+    }
+    let stream = TokenStream {
+        language: "json".to_string(),
+        entry: "main".to_string(),
+        tokens,
+        diagnostics: vec![Diagnostic {
+            code: "lint/x".to_string(),
+            severity: "error".to_string(),
+            message: "msg \u{0001} \" \\ 😀".to_string(),
+            offset: Some(4),
+            end_offset: Some(8),
+            rule: Some("rule".to_string()),
+            line: Some(1),
+            column: Some(2),
+            end_line: Some(1),
+            end_column: Some(5),
+        }],
+    };
+    let expected = stream.canonical_json();
+    let mut actual = Vec::new();
+    stream.write_canonical_json(&mut actual).expect("write canonical");
+    assert_eq!(String::from_utf8(actual).unwrap(), expected);
+    assert_eq!(expected, canonical_json(&stream.to_value()));
+    assert!(expected.len() > 64 * 1024, "test must cross the streaming flush boundary");
+}
