@@ -2960,4 +2960,237 @@ mod tests {
             .all(|symbol| symbol["name"] != json!("changed")));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    fn test_lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    fn test_pick<'a>(state: &mut u64, items: &'a [&'a str]) -> &'a str {
+        items[(test_lcg(state) as usize) % items.len()]
+    }
+
+    fn test_json_value(state: &mut u64, depth: usize) -> Value {
+        let choice = test_lcg(state) % if depth == 0 { 5 } else { 7 };
+        match choice {
+            0 => Value::Null,
+            1 => Value::Bool(test_lcg(state) % 2 == 0),
+            2 => json!((test_lcg(state) % 400) as i64 - 100),
+            3 => Value::String(
+                test_pick(
+                    state,
+                    &[
+                        "",
+                        "a",
+                        "é",
+                        "😀",
+                        "\n",
+                        "file:///fuzz.json",
+                        "}",
+                        "/*",
+                        "\\",
+                    ],
+                )
+                .to_string(),
+            ),
+            4 => json!((test_lcg(state) % 1000) as u64),
+            5 => {
+                let count = (test_lcg(state) % 3) as usize;
+                Value::Array(
+                    (0..count)
+                        .map(|_| test_json_value(state, depth - 1))
+                        .collect(),
+                )
+            }
+            _ => {
+                let count = (test_lcg(state) % 3) as usize;
+                let keys = [
+                    "uri",
+                    "text",
+                    "version",
+                    "position",
+                    "line",
+                    "character",
+                    "range",
+                    "start",
+                    "end",
+                    "contentChanges",
+                    "context",
+                    "textDocument",
+                    "capabilities",
+                    "query",
+                    "changes",
+                    "id",
+                    "method",
+                    "params",
+                ];
+                let mut map = serde_json::Map::new();
+                for _ in 0..count {
+                    let key = keys[(test_lcg(state) as usize) % keys.len()];
+                    map.insert(key.to_string(), test_json_value(state, depth - 1));
+                }
+                Value::Object(map)
+            }
+        }
+    }
+
+    const PROPERTY_METHODS: &[&str] = &[
+        "initialize",
+        "initialized",
+        "shutdown",
+        "exit",
+        "$/cancelRequest",
+        "$/setTrace",
+        "textDocument/didOpen",
+        "textDocument/didChange",
+        "textDocument/didSave",
+        "textDocument/didClose",
+        "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/full/delta",
+        "textDocument/semanticTokens/range",
+        "semalume/experimental/augmentedSemanticTokens",
+        "textDocument/diagnostic",
+        "workspace/diagnostic",
+        "textDocument/hover",
+        "textDocument/inlineCompletion",
+        "textDocument/completion",
+        "completionItem/resolve",
+        "textDocument/definition",
+        "textDocument/references",
+        "textDocument/prepareRename",
+        "textDocument/rename",
+        "textDocument/prepareCallHierarchy",
+        "callHierarchy/incomingCalls",
+        "callHierarchy/outgoingCalls",
+        "textDocument/documentHighlight",
+        "textDocument/documentSymbol",
+        "workspace/symbol",
+        "textDocument/foldingRange",
+        "textDocument/selectionRange",
+        "textDocument/inlayHint",
+        "inlayHint/resolve",
+        "textDocument/codeAction",
+        "textDocument/documentLink",
+        "textDocument/codeLens",
+        "textDocument/formatting",
+        "textDocument/rangeFormatting",
+        "textDocument/rangesFormatting",
+        "textDocument/onTypeFormatting",
+        "workspace/textDocumentContent",
+        "workspace/didChangeWatchedFiles",
+        "textDocument/unknown",
+    ];
+
+    #[test]
+    fn handle_is_total_for_generated_messages() {
+        let mut state = LspState::new(
+            crate::Lexicon::new(),
+            "json",
+            None,
+            Some(FormattingModel::generic("json")),
+            None,
+            None,
+        );
+        let uris = [
+            "file:///fuzz.json",
+            "file:///other.json",
+            "",
+            "file:///é😀.json",
+        ];
+        let text_tokens = [
+            "{", "}", "[", "]", ",", ":", "\"a\"", "1", "true", "null", " ", "\n", "\t", "\r\n",
+            "é", "😀", "\\", "\"", "/*", "*/", "\u{2028}",
+        ];
+        let mut rng = 0x1a5b_0000_1234_abcd_u64;
+        for iteration in 0..300u64 {
+            let uri = uris[(test_lcg(&mut rng) as usize) % uris.len()];
+            let method = test_pick(&mut rng, PROPERTY_METHODS);
+            let mut text = String::new();
+            let count = (test_lcg(&mut rng) as usize) % 20;
+            for _ in 0..count {
+                text.push_str(test_pick(&mut rng, &text_tokens));
+            }
+            let line = (test_lcg(&mut rng) % 12) as u64;
+            let character = (test_lcg(&mut rng) % 20) as u64;
+            let params = match method {
+                "initialize" => json!({
+                    "capabilities": test_json_value(&mut rng, 2),
+                    "initializationOptions": test_json_value(&mut rng, 2),
+                    "workspaceFolders": test_json_value(&mut rng, 2),
+                    "rootUri": uri,
+                    "rootPath": uri,
+                }),
+                "textDocument/didOpen" => json!({
+                    "textDocument": {"uri": uri, "text": text, "version": iteration + 1}
+                }),
+                "textDocument/didChange" => json!({
+                    "textDocument": {"uri": uri, "version": iteration + 2},
+                    "contentChanges": [
+                        {"text": text},
+                        {
+                            "range": {
+                                "start": {"line": line, "character": character},
+                                "end": {"line": line + 2, "character": character + 3},
+                            },
+                            "text": text,
+                        },
+                    ],
+                }),
+                _ if test_lcg(&mut rng) % 2 == 0 => json!({
+                    "textDocument": {"uri": uri},
+                    "uri": uri,
+                    "position": {"line": line, "character": character},
+                    "range": {
+                        "start": {"line": line, "character": character},
+                        "end": {"line": line + 1, "character": character + 2},
+                    },
+                    "query": text,
+                    "newName": text,
+                    "context": test_json_value(&mut rng, 2),
+                    "contentChanges": test_json_value(&mut rng, 2),
+                }),
+                _ => test_json_value(&mut rng, 2),
+            };
+            let mut message = json!({
+                "jsonrpc": "2.0",
+                "method": method,
+                "params": params,
+            });
+            let request_id = if test_lcg(&mut rng) % 4 == 0 {
+                None
+            } else {
+                let id = json!(iteration + 1);
+                message["id"] = id.clone();
+                Some(id)
+            };
+            let responses = state.handle(&message);
+            for response in &responses {
+                assert!(
+                    response.is_object(),
+                    "response must be an object: {response}"
+                );
+                assert_eq!(response.get("jsonrpc").and_then(Value::as_str), Some("2.0"));
+                let has_result = response.get("result").is_some();
+                let has_error = response.get("error").is_some();
+                if response.get("method").is_some() && !has_result && !has_error {
+                    continue;
+                }
+                assert!(
+                    has_result ^ has_error,
+                    "response must carry exactly one of result/error: {response}"
+                );
+                assert_eq!(
+                    response.get("id"),
+                    request_id.as_ref(),
+                    "response id must match request id: {response}"
+                );
+                if let Some(error) = response.get("error") {
+                    assert!(error.get("code").and_then(Value::as_i64).is_some());
+                    assert!(error.get("message").and_then(Value::as_str).is_some());
+                }
+            }
+        }
+    }
 }

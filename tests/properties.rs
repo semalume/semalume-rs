@@ -2,7 +2,8 @@ use std::path::PathBuf;
 
 use semalume::canonical::{canonical_json, checksum, validate};
 use semalume::format::{apply_edits, format_document, FormattingModel};
-use semalume::Lexicon;
+use semalume::smp::SmpServer;
+use semalume::{IncrementalEngine, Lexicon};
 use serde_json::{json, Map, Value};
 
 fn lcg(state: &mut u64) -> u64 {
@@ -208,4 +209,275 @@ fn formatter_handles_crlf_and_lone_surrogates_are_rejected_by_json_parser() {
     let stream = lexicon.tokenize("json", None, input).expect("tokenize CRLF");
     assert!(stream.reconstructs(input));
     assert!(serde_json::from_str::<Value>("\"\\ud800\"").is_err());
+}
+
+
+fn embedded_json_lexicon() -> Lexicon {
+    let mut lexicon = Lexicon::new();
+    lexicon
+        .load_compiled_plan_json(include_str!("../src/compiled/plans/json.json"))
+        .expect("load embedded json compiled plan");
+    lexicon
+}
+
+fn non_whitespace_signature(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .collect()
+}
+
+fn gen_text(state: &mut u64, alphabet: &[&str], max_tokens: usize) -> String {
+    let count = (lcg(state) as usize) % (max_tokens + 1);
+    let mut out = String::new();
+    for _ in 0..count {
+        out.push_str(pick(state, alphabet));
+    }
+    out
+}
+
+#[test]
+fn formatter_edits_are_safe_and_idempotent_without_artifacts() {
+    let lexicon = embedded_json_lexicon();
+    let model = FormattingModel::generic("json");
+    let mut state = 0x0f0f_1234_abcd_9876u64;
+    let whitespace = ["", " ", "  ", "\t", "\n", "\r\n", "\n\n"];
+    for _ in 0..120 {
+        let value = gen_value(&mut state, 3);
+        let compact = serde_json::to_string(&value).expect("serialize generated value");
+        let mut spaced = String::new();
+        for character in compact.chars() {
+            if matches!(character, ',' | ':' | '{' | '}' | '[' | ']') {
+                let gap = whitespace[(lcg(&mut state) as usize) % whitespace.len()];
+                spaced.push_str(gap);
+                spaced.push(character);
+                spaced.push_str(gap);
+            } else {
+                spaced.push(character);
+            }
+        }
+        let stream = lexicon.tokenize("json", None, &spaced).expect("tokenize");
+        let edits = format_document(&stream, &spaced, &model).expect("format");
+        for edit in &edits {
+            assert!(
+                edit.start <= edit.end,
+                "inverted edit {edit:?} for {spaced:?}"
+            );
+            assert!(
+                edit.end <= spaced.len(),
+                "out-of-bounds edit {edit:?} for {spaced:?}"
+            );
+            assert!(
+                spaced.is_char_boundary(edit.start) && spaced.is_char_boundary(edit.end),
+                "edit splits a UTF-8 character: {edit:?} for {spaced:?}"
+            );
+        }
+        let formatted = apply_edits(&spaced, &edits);
+        assert_eq!(
+            non_whitespace_signature(&spaced),
+            non_whitespace_signature(&formatted),
+            "formatter changed non-whitespace content"
+        );
+        let formatted_stream = lexicon
+            .tokenize("json", None, &formatted)
+            .expect("retokenize");
+        assert!(formatted_stream.reconstructs(&formatted));
+        let again = format_document(&formatted_stream, &formatted, &model).expect("reformat");
+        assert!(
+            again.is_empty(),
+            "formatting must be idempotent: {spaced:?} -> {formatted:?} -> {again:?}"
+        );
+    }
+}
+
+#[test]
+fn formatter_edits_stay_in_bounds_for_generated_token_soup() {
+    let lexicon = embedded_json_lexicon();
+    let model = FormattingModel::generic("json");
+    let alphabet = [
+        "{", "}", "[", "]", ",", ":", "\"a\"", "1", "true", "null", " ", "\n", "\t", "\r\n", "é",
+        "😀", "\\", "\"", "//", "/*", "*/",
+    ];
+    let mut state = 0x1dea_face_5eed_cafeu64;
+    for _ in 0..160 {
+        let input = gen_text(&mut state, &alphabet, 28);
+        let Ok(stream) = lexicon.tokenize("json", None, &input) else {
+            continue;
+        };
+        let Ok(edits) = format_document(&stream, &input, &model) else {
+            continue;
+        };
+        for edit in &edits {
+            assert!(
+                edit.start <= edit.end,
+                "inverted edit {edit:?} for {input:?}"
+            );
+            assert!(
+                edit.end <= input.len(),
+                "out-of-bounds edit {edit:?} for {input:?}"
+            );
+            assert!(
+                input.is_char_boundary(edit.start) && input.is_char_boundary(edit.end),
+                "edit splits a UTF-8 character: {edit:?} for {input:?}"
+            );
+        }
+        let formatted = apply_edits(&input, &edits);
+        if !edits.is_empty() {
+            assert_eq!(
+                non_whitespace_signature(&input),
+                non_whitespace_signature(&formatted),
+                "formatter changed non-whitespace content"
+            );
+        }
+    }
+}
+
+fn assert_jsonrpc_response_valid(message: &Value) {
+    assert!(message.is_object(), "response must be an object: {message}");
+    assert_eq!(message.get("jsonrpc").and_then(Value::as_str), Some("2.0"));
+    let has_result = message.get("result").is_some();
+    let has_error = message.get("error").is_some();
+    if message.get("method").is_some() && !has_result && !has_error {
+        return;
+    }
+    assert!(
+        message.get("id").is_some(),
+        "response without method must carry an id: {message}"
+    );
+    assert!(
+        has_result ^ has_error,
+        "response must carry exactly one of result/error: {message}"
+    );
+    if let Some(error) = message.get("error") {
+        assert!(error.is_object(), "error must be an object: {message}");
+        assert!(
+            error.get("code").and_then(Value::as_i64).is_some(),
+            "error code: {message}"
+        );
+        assert!(
+            error.get("message").and_then(Value::as_str).is_some(),
+            "error message: {message}"
+        );
+    }
+}
+
+const SMP_METHODS: &[&str] = &[
+    "smp/initialize",
+    "smp/model",
+    "smp/queries",
+    "smp/invalidate",
+    "smp/open",
+    "smp/change",
+    "smp/close",
+    "smp/tokens",
+    "smp/semanticTokens",
+    "smp/cst",
+    "smp/diagnostics",
+    "smp/hover",
+    "smp/symbols",
+    "smp/workspaceSymbols",
+    "smp/definition",
+    "smp/references",
+    "smp/rename",
+    "smp/format",
+    "smp/diff",
+    "smp/subscribe",
+    "smp/unsubscribe",
+    "smp/cancel",
+    "smp/batch",
+    "smp/shutdown",
+    "smp/unknown",
+    "",
+];
+
+fn smp_server() -> SmpServer {
+    let engine = IncrementalEngine::new(embedded_json_lexicon(), "json", None);
+    SmpServer::new(
+        engine,
+        "json",
+        None,
+        None,
+        None,
+        Some(FormattingModel::generic("json")),
+    )
+}
+
+#[test]
+fn smp_message_handling_properties_hold_for_generated_messages() {
+    let mut server = smp_server();
+    let mut state = 0x51a7_7e57_1234_9876u64;
+    let uris = [
+        "file:///fuzz.json",
+        "file:///other.json",
+        "",
+        "file:///é😀.json",
+    ];
+    let tokens = [
+        "{", "}", "[", "]", ",", ":", "\"a\"", "1", "true", "null", " ", "\n", "\t", "é", "😀",
+        "\\", "\"", "/*", "*/",
+    ];
+    for iteration in 0..80u64 {
+        let uri = uris[(lcg(&mut state) as usize) % uris.len()];
+        let text = gen_text(&mut state, &tokens, 24);
+        let method = pick(&mut state, SMP_METHODS);
+        let notification = lcg(&mut state) % 3 == 0;
+        let params = match method {
+            "smp/open" => json!({"uri": uri, "text": text, "version": iteration + 1}),
+            "smp/change" => {
+                let start = (lcg(&mut state) as usize) % (text.len() + 8);
+                let end = start + (lcg(&mut state) as usize) % 8;
+                json!({
+                    "uri": uri,
+                    "version": iteration + 2,
+                    "changes": [{"start": start, "end": end, "text": text}],
+                })
+            }
+            "smp/format" => json!({
+                "uri": uri,
+                "mode": pick(&mut state, &["full", "range", "on-type", "unknown"]),
+                "start": (lcg(&mut state) as usize) % 64,
+                "end": (lcg(&mut state) as usize) % 128,
+                "offset": (lcg(&mut state) as usize) % 64,
+                "typed": pick(&mut state, &["", "\n", "}", "]", "x"]),
+            }),
+            "smp/hover" | "smp/definition" | "smp/references" | "smp/rename" | "smp/tokens"
+            | "smp/semanticTokens" | "smp/cst" | "smp/diagnostics" | "smp/symbols" => json!({
+                "uri": uri,
+                "offset": (lcg(&mut state) as usize) % 64,
+                "line": (lcg(&mut state) as u64) % 8,
+                "column": (lcg(&mut state) as u64) % 8,
+                "encoding": pick(&mut state, &["utf-8", "utf-16", "utf-32", "bad"]),
+            }),
+            _ => gen_value(&mut state, 2),
+        };
+        let mut message = json!({
+            "jsonrpc": "2.0",
+            "method": method,
+            "params": params,
+        });
+        if !notification {
+            let id = json!(iteration + 1);
+            message["id"] = id.clone();
+            let responses = server.handle(&message);
+            let mut matching = 0usize;
+            for response in &responses {
+                assert_jsonrpc_response_valid(response);
+                if response.get("id") == Some(&id) {
+                    matching += 1;
+                }
+            }
+            assert_eq!(
+                matching, 1,
+                "request {method} must produce exactly one response with its id: {responses:?}"
+            );
+        } else {
+            let responses = server.handle(&message);
+            for response in &responses {
+                assert_jsonrpc_response_valid(response);
+                assert!(
+                    response.get("id").is_none(),
+                    "notifications must not produce id responses: {response}"
+                );
+            }
+        }
+    }
 }

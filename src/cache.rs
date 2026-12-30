@@ -16,6 +16,7 @@ use crate::artifact::{verify_pairing, ClassificationArtifact, LoadedGrammar, The
 use crate::bundle::{check_schema_major, install_command, missing_artifact, CandidateRef, Version};
 use crate::canonical;
 use crate::error::{Result, SemalumeError};
+use crate::path::contained_join;
 use crate::vocabulary::Vocabulary;
 
 /// `sha256:<64 lowercase hex>` over exact bytes.
@@ -303,7 +304,7 @@ impl Cache {
         fallback_relative: Option<&str>,
     ) -> Result<(PathBuf, Vec<u8>)> {
         if let Some(file_ref) = entry.files.get(role) {
-            let full = self.root.join(&file_ref.path);
+            let full = contained_join(&self.root, &file_ref.path, "semalume.cache-index")?;
             let bytes = std::fs::read(&full).map_err(|error| {
                 SemalumeError::Io(format!(
                     "cannot read cache blob {} for {} `{}`: {error}",
@@ -335,7 +336,7 @@ impl Cache {
             return Ok((full, bytes));
         }
         if let Some(relative) = fallback_relative {
-            let full = self.root.join(relative);
+            let full = contained_join(&self.root, relative, "semalume.cache-index")?;
             let bytes = std::fs::read(&full).map_err(|error| {
                 SemalumeError::Io(format!(
                     "cannot read cache file {} for {} `{}`: {error}",
@@ -545,11 +546,12 @@ impl Cache {
             None
         };
 
-        let directory = self.root.join(if entry.path.is_empty() {
+        let relative_directory = if entry.path.is_empty() {
             format!("languages/{}", entry.id)
         } else {
             entry.path.clone()
-        });
+        };
+        let directory = contained_join(&self.root, &relative_directory, "semalume.cache-index")?;
         Ok(ResolvedArtifact {
             kind: entry.kind.clone(),
             id: entry.id.clone(),

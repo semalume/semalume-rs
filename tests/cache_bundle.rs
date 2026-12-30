@@ -1369,3 +1369,108 @@ fn cli_tokenize_from_cache_matches_bundle() {
     assert!(explicit.status.success());
     assert_eq!(via_cache.stdout, explicit.stdout);
 }
+
+#[test]
+fn cache_rejects_paths_escaping_its_root() {
+    let outside = TempRoot::new("cache-outside");
+    let outside_file = outside.write("escaped.json", b"{}");
+    let outside_abs = outside_file.to_string_lossy().to_string();
+
+    for candidate in [
+        "../escaped.json",
+        "languages/../../escaped.json",
+        outside_abs.as_str(),
+    ] {
+        let mut fx = build_cache_fixture();
+        fx.index["artifacts"][0]["files"]["package"]["path"] = json!(candidate);
+        fx.temp.write_text(
+            "index.json",
+            &serde_json::to_string_pretty(&fx.index).unwrap(),
+        );
+        let cache = Cache::open(fx.temp.path()).unwrap();
+        let error = cache
+            .resolve_language("json", None)
+            .expect_err("escaping artifact path must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("escapes the semalume.cache-index root"),
+            "unexpected error for `{candidate}`: {error}"
+        );
+    }
+
+    // The materialized-view fallback derived from `path` is checked too.
+    let mut fx = build_cache_fixture();
+    fx.index["artifacts"][0]["files"] = json!({});
+    fx.index["artifacts"][0]["path"] = json!("../escaped");
+    fx.temp.write_text(
+        "index.json",
+        &serde_json::to_string_pretty(&fx.index).unwrap(),
+    );
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let error = cache
+        .resolve_language("json", None)
+        .expect_err("escaping fallback path must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("escapes the semalume.cache-index root"),
+        "{error}"
+    );
+
+    // The resolved artifact directory is checked even when every blob is
+    // inside the cache root.
+    let mut fx = build_cache_fixture();
+    fx.index["artifacts"][0]["path"] = json!("../escaped");
+    fx.temp.write_text(
+        "index.json",
+        &serde_json::to_string_pretty(&fx.index).unwrap(),
+    );
+    let cache = Cache::open(fx.temp.path()).unwrap();
+    let error = cache
+        .resolve_language("json", None)
+        .expect_err("escaping artifact directory must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("escapes the semalume.cache-index root"),
+        "{error}"
+    );
+}
+
+#[test]
+fn bundle_rejects_paths_escaping_its_root() {
+    let outside = TempRoot::new("bundle-outside");
+    let outside_file = outside.write("escaped.json", b"{}");
+    let outside_abs = outside_file.to_string_lossy().to_string();
+
+    for candidate in [outside_abs.as_str(), "../escaped/formatting.json"] {
+        let mut fx = build_bundle_fixture();
+        let mut manifest = fx.manifest_value.clone();
+        manifest["entries"][0]["files"]["formatting"] = json!(candidate);
+        fx.manifest_path = write_bundle_manifest(&fx.temp, &manifest);
+        let bundle = Bundle::load(&fx.manifest_path).unwrap();
+        let error = bundle
+            .resolve_formatting("json", Some("1.0.0"))
+            .expect_err("escaping bundle file path must be rejected");
+        assert!(
+            error
+                .to_string()
+                .contains("escapes the semalume.bundle root"),
+            "unexpected error for `{candidate}`: {error}"
+        );
+    }
+
+    let mut fx = build_bundle_fixture();
+    let mut manifest = fx.manifest_value.clone();
+    manifest["vocabulary"]["path"] = json!("../vocabulary.json");
+    fx.manifest_path = write_bundle_manifest(&fx.temp, &manifest);
+    let error =
+        Bundle::load(&fx.manifest_path).expect_err("escaping vocabulary path must be rejected");
+    assert!(
+        error
+            .to_string()
+            .contains("escapes the semalume.bundle root"),
+        "{error}"
+    );
+}
