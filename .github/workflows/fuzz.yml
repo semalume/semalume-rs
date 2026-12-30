@@ -1,0 +1,117 @@
+name: fuzz
+
+# Continuous fuzzing for the Rust engine. The nightly schedule (plus manual
+# dispatch) runs every cargo-fuzz target with a bounded per-target time budget,
+# retains corpora across runs, and uploads crash/minimized inputs for
+# reproduction. Regular pull-request CI is unchanged: the deterministic
+# protocol, formatter, and path-containment property suites run in the existing
+# unit/integration test jobs on every branch.
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+    inputs:
+      seconds:
+        description: "Seconds per fuzz target (bounded by the job timeout)"
+        required: false
+        type: string
+        default: "300"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  fuzz:
+    name: Fuzz (${{ matrix.target }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - canonical_json
+          - cache_ingest
+          - grammar_ingest
+          - manifests
+    env:
+      FUZZ_SECONDS: ${{ github.event.inputs.seconds || '300' }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # nightly
+        with:
+          toolchain: nightly
+          components: rust-src
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Restore fuzz corpus
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          restore-keys: |
+            fuzz-corpus-${{ matrix.target }}-
+
+      - name: Prepare corpus and artifact directories
+        run: |
+          mkdir -p "fuzz/corpus/${{ matrix.target }}" "fuzz/artifacts/${{ matrix.target }}"
+          if [ -z "$(ls -A "fuzz/corpus/${{ matrix.target }}")" ]; then
+            printf '{}\n' > "fuzz/corpus/${{ matrix.target }}/seed.json"
+          fi
+
+      - name: Run cargo-fuzz target
+        id: fuzz
+        run: |
+          set -euo pipefail
+          cargo fuzz run "${{ matrix.target }}" -- \
+            -max_total_time="${FUZZ_SECONDS}" \
+            -timeout=20 \
+            -max_len=65536 \
+            -print_final_stats=1
+
+      - name: Upload crash artifacts and minimized repros
+        if: steps.fuzz.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-crash-${{ matrix.target }}-${{ github.run_id }}
+          path: fuzz/artifacts/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 30
+
+      - name: Upload retained corpus snapshot
+        if: steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+          path: fuzz/corpus/${{ matrix.target }}
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Save fuzz corpus
+        if: steps.fuzz.outcome == 'success' || steps.fuzz.outcome == 'failure'
+        continue-on-error: true
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: fuzz/corpus/${{ matrix.target }}
+          key: fuzz-corpus-${{ matrix.target }}-${{ github.run_id }}
+
+      - name: Report reproduction command
+        if: steps.fuzz.outcome == 'failure'
+        run: |
+          {
+            echo "## Fuzz target failed: ${{ matrix.target }}"
+            echo ""
+            echo "Crash and minimized repros are attached as \`fuzz-crash-${{ matrix.target }}-${{ github.run_id }}\`."
+            echo ""
+            echo "Reproduce locally:"
+            echo '```'
+            echo "cargo +nightly fuzz run ${{ matrix.target }}"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

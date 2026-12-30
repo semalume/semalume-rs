@@ -15,6 +15,7 @@ pub mod format;
 pub mod incremental;
 pub mod lsp;
 pub mod mcp;
+mod path;
 pub mod position;
 pub mod present;
 pub mod semantic_index;

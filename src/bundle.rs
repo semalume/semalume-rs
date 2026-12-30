@@ -16,6 +16,7 @@ use serde_json::Value;
 use crate::cache::{sha256_prefixed, Cache};
 use crate::canonical;
 use crate::error::{Result, SemalumeError};
+use crate::path::contained_join;
 
 // ---------------------------------------------------------------------------
 // Semver versions and constraints
@@ -548,7 +549,7 @@ impl Bundle {
         let entry = select_entry(&self.manifest.entries, kind, id, version)?;
         let mut files = BTreeMap::new();
         for (role, relative) in &entry.files {
-            let full = self.root.join(relative);
+            let full = contained_join(&self.root, relative, "semalume.bundle")?;
             if !full.is_file() {
                 return Err(SemalumeError::Io(format!(
                     "bundle file `{role}` for {kind} `{id}` is missing: {}",
@@ -718,7 +719,10 @@ fn validate_embedded_closure(manifest: &BundleManifest) -> Result<()> {
 
 fn resolve_vocabulary(root: &Path, manifest: &BundleManifest) -> Result<PathBuf> {
     let (path, expected_sha) = match &manifest.vocabulary {
-        Some(reference) => (root.join(&reference.path), Some(reference.sha256.clone())),
+        Some(reference) => (
+            contained_join(root, &reference.path, "semalume.bundle")?,
+            Some(reference.sha256.clone()),
+        ),
         None => (root.join("vocabulary.json"), None),
     };
     let bytes = std::fs::read(&path).map_err(|error| {
