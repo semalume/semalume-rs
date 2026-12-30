@@ -13,9 +13,7 @@ use serde_json::{json, Value};
 
 use crate::artifact::AppearanceProfile;
 use crate::cst::text_hash;
-use crate::format::{
-    apply_edits, format_document, format_on_type, format_range, FormattingModel,
-};
+use crate::format::{apply_edits, format_document, format_on_type, format_range, FormattingModel};
 use crate::incremental::{diff_span, IncrementalEngine, TextChange};
 use crate::position::{LineIndex, PositionEncoding};
 use crate::present::StyleContext;
@@ -135,7 +133,10 @@ impl SmpServer {
             .subscriptions
             .iter()
             .filter(|subscription| {
-                subscription.events.iter().any(|event| event == "change" || event == "document")
+                subscription
+                    .events
+                    .iter()
+                    .any(|event| event == "change" || event == "document")
             })
             .map(|subscription| subscription.id.clone())
             .collect();
@@ -237,34 +238,36 @@ impl SmpServer {
                 },
             })),
             "smp/model" => {
-                let artifact = self
-                    .engine
-                    .lexicon()
-                    .classification(&self.language)
-                    .map(|classification| {
-                        json!({
-                            "language": classification.language,
-                            "vocabularyVersion": classification.vocabulary_version,
-                            "grammar": {
-                                "file": classification.grammar.file,
-                                "entry": classification.grammar.entry,
-                                "checksum": classification.grammar.checksum,
-                                "sourceHash": classification.grammar.source_hash,
-                            },
-                            "bindings": classification.bindings.len(),
-                            "embedded": classification.embedded.len(),
-                            "defaults": classification.defaults,
-                        })
-                    });
-                let semantic_lint = self
-                    .engine
-                    .lexicon()
-                    .semantic_lint(&self.language)
-                    .map(|lint| json!({
-                        "language": lint.language,
-                        "rules": lint.rules.len(),
-                        "checksum": lint.checksum,
-                    }));
+                let artifact =
+                    self.engine
+                        .lexicon()
+                        .classification(&self.language)
+                        .map(|classification| {
+                            json!({
+                                "language": classification.language,
+                                "vocabularyVersion": classification.vocabulary_version,
+                                "grammar": {
+                                    "file": classification.grammar.file,
+                                    "entry": classification.grammar.entry,
+                                    "checksum": classification.grammar.checksum,
+                                    "sourceHash": classification.grammar.source_hash,
+                                },
+                                "bindings": classification.bindings.len(),
+                                "embedded": classification.embedded.len(),
+                                "defaults": classification.defaults,
+                            })
+                        });
+                let semantic_lint =
+                    self.engine
+                        .lexicon()
+                        .semantic_lint(&self.language)
+                        .map(|lint| {
+                            json!({
+                                "language": lint.language,
+                                "rules": lint.rules.len(),
+                                "checksum": lint.checksum,
+                            })
+                        });
                 Ok(json!({
                     "kind": "semalume.model-graph",
                     "schema_version": "1.0.0",
@@ -296,9 +299,12 @@ impl SmpServer {
                 Ok(json!({"revision": self.engine.revision(), "invalidated": true}))
             }
             "smp/open" => {
-                let uri = params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
                 let text = params_str(params, "text").unwrap_or("");
-                let version = params_u64(params, "version").map(|value| value as i64).unwrap_or(1);
+                let version = params_u64(params, "version")
+                    .map(|value| value as i64)
+                    .unwrap_or(1);
                 let snapshot = self
                     .engine
                     .open(uri, version, text)
@@ -317,9 +323,23 @@ impl SmpServer {
                 }))
             }
             "smp/change" => {
-                let uri = params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
-                let version = params_u64(params, "version").map(|value| value as i64).unwrap_or(2);
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let version = params_u64(params, "version")
+                    .map(|value| value as i64)
+                    .unwrap_or(2);
                 let previous = self.document(params)?;
+                // Document versions are strictly increasing; reject stale
+                // updates instead of rolling the document state backwards.
+                if version <= previous.version {
+                    return Err((
+                        -32002,
+                        format!(
+                            "stale version: {version} is not newer than current version {}",
+                            previous.version
+                        ),
+                    ));
+                }
                 let encoding = Self::encoding(params)?;
                 let before_semantic =
                     semtokens::encode_full(&previous.stream.tokens, &previous.text, encoding);
@@ -358,7 +378,8 @@ impl SmpServer {
                 }))
             }
             "smp/close" => {
-                let uri = params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
                 let closed = self.engine.close(uri);
                 self.history.remove(uri);
                 Ok(json!({"uri": uri, "closed": closed}))
@@ -380,7 +401,8 @@ impl SmpServer {
                     let end = range
                         .get("end")
                         .and_then(Value::as_u64)
-                        .unwrap_or(document.text.len() as u64) as usize;
+                        .unwrap_or(document.text.len() as u64)
+                        as usize;
                     let data = self
                         .engine
                         .semantic_tokens_range(&document.uri, encoding, start, end)
@@ -470,7 +492,8 @@ impl SmpServer {
                 }
             }
             "smp/cst" => {
-                let uri = params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
                 let document = self.document(params)?;
                 let cst = self
                     .engine
@@ -537,11 +560,10 @@ impl SmpServer {
             "smp/hover" => {
                 let document = self.document(params)?;
                 let offset = params_u64(params, "offset").unwrap_or(0) as usize;
-                let hit = document
-                    .stream
-                    .tokens
-                    .iter()
-                    .find(|token| offset >= token.offset && offset < token.offset + token.length);
+                let hit =
+                    document.stream.tokens.iter().find(|token| {
+                        offset >= token.offset && offset < token.offset + token.length
+                    });
                 match hit {
                     Some(token) => {
                         let text = document
@@ -672,7 +694,8 @@ impl SmpServer {
                 let edits = match mode {
                     "range" => {
                         let start = params_u64(params, "start").unwrap_or(0) as usize;
-                        let end = params_u64(params, "end").unwrap_or(document.text.len() as u64) as usize;
+                        let end = params_u64(params, "end").unwrap_or(document.text.len() as u64)
+                            as usize;
                         format_range(&document.stream, &document.text, &model, start, end)
                     }
                     "on-type" => {
@@ -768,7 +791,8 @@ impl SmpServer {
             "smp/unsubscribe" => {
                 let id = params_str(params, "subscription").unwrap_or("");
                 let before = self.subscriptions.len();
-                self.subscriptions.retain(|subscription| subscription.id != id);
+                self.subscriptions
+                    .retain(|subscription| subscription.id != id);
                 Ok(json!({"subscription": id, "removed": before != self.subscriptions.len()}))
             }
             "smp/cancel" => {
@@ -789,13 +813,11 @@ impl SmpServer {
                     .get("transaction")
                     .and_then(Value::as_bool)
                     .unwrap_or(false);
-                let mut snapshots: HashMap<String, Option<crate::DocumentSnapshot>> = HashMap::new();
+                let mut snapshots: HashMap<String, Option<crate::DocumentSnapshot>> =
+                    HashMap::new();
                 if transactional {
                     for request in requests {
-                        if let Some(uri) = request
-                            .pointer("/params/uri")
-                            .and_then(Value::as_str)
-                        {
+                        if let Some(uri) = request.pointer("/params/uri").and_then(Value::as_str) {
                             snapshots
                                 .entry(uri.to_string())
                                 .or_insert_with(|| self.engine.document(uri).cloned());
@@ -856,6 +878,13 @@ impl SmpServer {
     pub fn handle(&mut self, message: &Value) -> Vec<Value> {
         self.pending_events.clear();
         let mut out = Vec::new();
+        if !message.is_object() {
+            out.push(json!({
+                "jsonrpc": "2.0", "id": null,
+                "error": {"code": -32600, "message": "invalid request: expected a JSON object"}
+            }));
+            return out;
+        }
         let method = message
             .get("method")
             .and_then(Value::as_str)
@@ -865,12 +894,11 @@ impl SmpServer {
         let params = message.get("params").cloned().unwrap_or(Value::Null);
         // Notifications have no id and produce no response.
         if method.is_empty() {
-            if let Some(id) = id {
-                out.push(json!({
-                    "jsonrpc": "2.0", "id": id,
-                    "error": {"code": -32600, "message": "invalid request"}
-                }));
-            }
+            out.push(json!({
+                "jsonrpc": "2.0",
+                "id": id.unwrap_or(Value::Null),
+                "error": {"code": -32600, "message": "invalid request: missing method"}
+            }));
             return out;
         }
         if id.is_none() && !method.starts_with("smp/") {
@@ -918,27 +946,48 @@ pub fn serve(
     let mut reader = io::BufReader::new(stdin.lock());
     let stdout = io::stdout();
     let mut writer = io::BufWriter::new(stdout.lock());
-    let mut line = String::new();
+    let mut raw = Vec::new();
     loop {
-        line.clear();
-        let read = reader.read_line(&mut line)?;
+        raw.clear();
+        let read = reader.read_until(b'\n', &mut raw)?;
         if read == 0 {
             break;
         }
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let message: Value = match serde_json::from_str(trimmed) {
-            Ok(value) => value,
+        let message: Value = match std::str::from_utf8(&raw) {
             Err(error) => {
                 let response = json!({
                     "jsonrpc": "2.0", "id": null,
-                    "error": {"code": -32700, "message": format!("parse error: {error}")}
+                    "error": {"code": -32700, "message": format!("parse error: invalid UTF-8: {error}")}
                 });
-                writeln!(writer, "{}", serde_json::to_string(&response).unwrap_or_default())?;
+                writeln!(
+                    writer,
+                    "{}",
+                    serde_json::to_string(&response).unwrap_or_default()
+                )?;
                 writer.flush()?;
                 continue;
+            }
+            Ok(line) => {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str(trimmed) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        let response = json!({
+                            "jsonrpc": "2.0", "id": null,
+                            "error": {"code": -32700, "message": format!("parse error: {error}")}
+                        });
+                        writeln!(
+                            writer,
+                            "{}",
+                            serde_json::to_string(&response).unwrap_or_default()
+                        )?;
+                        writer.flush()?;
+                        continue;
+                    }
+                }
             }
         };
         let responses = server.handle(&message);
@@ -948,7 +997,11 @@ pub fn serve(
                 shutdown = true;
                 continue;
             }
-            writeln!(writer, "{}", serde_json::to_string(&response).unwrap_or_default())?;
+            writeln!(
+                writer,
+                "{}",
+                serde_json::to_string(&response).unwrap_or_default()
+            )?;
         }
         writer.flush()?;
         if shutdown {
@@ -972,9 +1025,346 @@ pub fn style_context<'a>(
 
 /// Helper: line/character range of a byte span (exported for protocol
 /// adapters and tests).
-pub fn span_range(text: &str, start: usize, end: usize, encoding: PositionEncoding) -> (u32, u32, u32, u32) {
+pub fn span_range(
+    text: &str,
+    start: usize,
+    end: usize,
+    encoding: PositionEncoding,
+) -> (u32, u32, u32, u32) {
     let index = LineIndex::new(text);
     let start_pos = index.position_of(text, start, encoding);
     let end_pos = index.position_of(text, end, encoding);
-    (start_pos.line, start_pos.character, end_pos.line, end_pos.character)
+    (
+        start_pos.line,
+        start_pos.character,
+        end_pos.line,
+        end_pos.character,
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn empty_server() -> SmpServer {
+        SmpServer::new(
+            IncrementalEngine::new(crate::Lexicon::new(), "json", None),
+            "json",
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+
+    fn fuzz_lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    fn fuzz_params(rng: &mut u64) -> Value {
+        let uris = [
+            "file:///fuzz-a.json",
+            "file:///fuzz-b.json",
+            "file:///missing.json",
+            "",
+        ];
+        let uri = uris[(fuzz_lcg(rng) as usize) % uris.len()];
+        match fuzz_lcg(rng) % 13 {
+            0 => Value::Null,
+            1 => json!(42),
+            2 => json!("garbage"),
+            3 => json!({"uri": uri, "text": "{\"😀\": [1, }", "version": 1}),
+            4 => {
+                json!({"uri": uri, "version": 2, "changes": [{"start": 0, "end": 1, "text": "x"}, {"start": 99, "end": 0, "text": "y"}]})
+            }
+            5 => json!({"uri": uri, "offset": 9_999}),
+            6 => json!({"uri": uri, "mode": "delta", "previous": [1, "x", null]}),
+            7 => json!({"uri": uri, "encoding": "utf-7"}),
+            8 => json!({"uri": uri, "query": "a", "fromVersion": 99}),
+            9 => {
+                json!({"transaction": true, "requests": [{"id": "a", "method": "smp/nonexistent", "params": {}}]})
+            }
+            10 => {
+                json!({"transaction": false, "requests": [{"id": 1, "method": "smp/queries", "params": {}}, {"id": 2, "method": "smp/tokens", "params": {"uri": uri}}]})
+            }
+            11 => json!({"events": ["change", 7, null], "subscription": "sub-1", "id": 42}),
+            _ => json!({"junk": [1, null, "😀", {"nested": true}]}),
+        }
+    }
+
+    const FUZZ_REQUEST_METHODS: &[&str] = &[
+        "smp/initialize",
+        "smp/model",
+        "smp/queries",
+        "smp/invalidate",
+        "smp/open",
+        "smp/change",
+        "smp/close",
+        "smp/tokens",
+        "smp/semanticTokens",
+        "smp/cst",
+        "smp/diagnostics",
+        "smp/hover",
+        "smp/symbols",
+        "smp/workspaceSymbols",
+        "smp/definition",
+        "smp/references",
+        "smp/rename",
+        "smp/format",
+        "smp/diff",
+        "smp/subscribe",
+        "smp/unsubscribe",
+        "smp/cancel",
+        "smp/batch",
+        "smp/nonexistent",
+    ];
+
+    fn fuzz_message(rng: &mut u64, index: u64) -> Value {
+        match fuzz_lcg(rng) % 10 {
+            0 => Value::Null,
+            1 => json!([{"jsonrpc": "2.0", "id": index, "method": "smp/initialize"}]),
+            2 => json!("not an object"),
+            3 => json!({"jsonrpc": "2.0"}),
+            4 => json!({"jsonrpc": "2.0", "id": 9, "method": ""}),
+            5 => {
+                let method =
+                    FUZZ_REQUEST_METHODS[(fuzz_lcg(rng) as usize) % FUZZ_REQUEST_METHODS.len()];
+                json!({"jsonrpc": "2.0", "method": method, "params": fuzz_params(rng)})
+            }
+            _ => {
+                let method =
+                    FUZZ_REQUEST_METHODS[(fuzz_lcg(rng) as usize) % FUZZ_REQUEST_METHODS.len()];
+                json!({"jsonrpc": "2.0", "id": index, "method": method, "params": fuzz_params(rng)})
+            }
+        }
+    }
+
+    fn assert_smp_invariants(message: &Value, responses: &[Value]) {
+        if !message.is_object() {
+            assert_eq!(responses.len(), 1, "non-object message: {message}");
+            assert_eq!(responses[0]["jsonrpc"], json!("2.0"));
+            assert_eq!(responses[0]["id"], Value::Null);
+            assert_eq!(responses[0]["error"]["code"], json!(-32600));
+            return;
+        }
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let has_id = message.get("id").is_some();
+        for response in responses {
+            assert_eq!(
+                response["jsonrpc"],
+                json!("2.0"),
+                "response envelope: {response}"
+            );
+            let has_reply_id = response.get("id").is_some();
+            let has_method = response.get("method").is_some();
+            assert!(
+                has_reply_id ^ has_method,
+                "response must be either a reply or an event notification: {response}"
+            );
+            if has_reply_id {
+                assert!(
+                    response.get("result").is_some() ^ response.get("error").is_some(),
+                    "reply must carry exactly one of result/error: {response}"
+                );
+                if let Some(error) = response.get("error") {
+                    let code = error["code"].as_i64().expect("integer error code");
+                    assert!(
+                        matches!(code, -32600 | -32601 | -32602 | -32000 | -32001 | -32002),
+                        "unexpected SMP error code: {response}"
+                    );
+                }
+            }
+        }
+        let replies: Vec<&Value> = responses
+            .iter()
+            .filter(|response| response.get("id").is_some())
+            .collect();
+        if method.is_empty() {
+            assert_eq!(
+                replies.len(),
+                1,
+                "empty method must produce one reply: {message}"
+            );
+            assert_eq!(
+                replies[0]["id"],
+                message.get("id").cloned().unwrap_or(Value::Null)
+            );
+            assert_eq!(replies[0]["error"]["code"], json!(-32600));
+        } else if has_id {
+            assert_eq!(
+                replies.len(),
+                1,
+                "request must produce exactly one reply: {message} => {responses:?}"
+            );
+            assert_eq!(replies[0]["id"], message["id"]);
+        } else {
+            assert!(
+                replies.is_empty(),
+                "notification must not produce a reply: {message} => {responses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_fuzz_invariants_hold_for_malformed_messages() {
+        let mut server = empty_server();
+        let mut rng = 0xf00d_beef_0bad_c0deu64;
+        for index in 0..500u64 {
+            let message = fuzz_message(&mut rng, index + 1);
+            let responses = server.handle(&message);
+            assert_smp_invariants(&message, &responses);
+        }
+    }
+
+    #[test]
+    fn malformed_requests_use_jsonrpc_error_codes() {
+        let mut server = empty_server();
+        for message in [json!([1, 2]), json!(42), json!(null), json!("text")] {
+            let responses = server.handle(&message);
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0]["id"], Value::Null);
+            assert_eq!(responses[0]["error"]["code"], json!(-32600));
+        }
+        let missing_method = server.handle(&json!({"jsonrpc": "2.0", "id": 7}));
+        assert_eq!(missing_method.len(), 1);
+        assert_eq!(missing_method[0]["id"], json!(7));
+        assert_eq!(missing_method[0]["error"]["code"], json!(-32600));
+        let missing_method_without_id = server.handle(&json!({"jsonrpc": "2.0"}));
+        assert_eq!(missing_method_without_id.len(), 1);
+        assert_eq!(missing_method_without_id[0]["id"], Value::Null);
+        assert_eq!(missing_method_without_id[0]["error"]["code"], json!(-32600));
+        let call = |server: &mut SmpServer, method: &str, params: Value| -> Value {
+            let responses = server.handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": method,
+                "params": params
+            }));
+            responses
+                .into_iter()
+                .find(|message| message.get("id") == Some(&json!(1)))
+                .expect("reply for id 1")
+        };
+        assert_eq!(
+            call(&mut server, "smp/nonexistent", json!({}))["error"]["code"],
+            json!(-32601)
+        );
+        assert_eq!(
+            call(&mut server, "smp/open", json!({}))["error"]["code"],
+            json!(-32602)
+        );
+        assert_eq!(
+            call(&mut server, "smp/change", json!({}))["error"]["code"],
+            json!(-32602)
+        );
+        assert_eq!(
+            call(&mut server, "smp/tokens", json!({}))["error"]["code"],
+            json!(-32602)
+        );
+        assert_eq!(
+            call(
+                &mut server,
+                "smp/tokens",
+                json!({"uri": "file:///missing.json"})
+            )["error"]["code"],
+            json!(-32001)
+        );
+        assert_eq!(
+            call(
+                &mut server,
+                "smp/semanticTokens",
+                json!({"uri": "file:///missing.json", "encoding": "utf-7"})
+            )["error"]["code"],
+            json!(-32001)
+        );
+        assert_eq!(
+            call(&mut server, "smp/batch", json!({}))["error"]["code"],
+            json!(-32602)
+        );
+        assert_eq!(
+            call(&mut server, "smp/cancel", json!({}))["result"]["cancelled"],
+            json!(false)
+        );
+        assert_eq!(
+            call(
+                &mut server,
+                "smp/unsubscribe",
+                json!({"subscription": "sub-404"})
+            )["result"]["removed"],
+            json!(false)
+        );
+    }
+
+    #[test]
+    fn invalid_ranges_and_encodings_report_errors_without_panics() {
+        let mut server = empty_server();
+        let call = |server: &mut SmpServer, method: &str, params: Value| -> Value {
+            let responses = server.handle(&json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": method,
+                "params": params
+            }));
+            responses
+                .into_iter()
+                .find(|message| message.get("id") == Some(&json!(2)))
+                .expect("reply for id 2")
+        };
+        // Unknown document: every query rejects with -32001, never panics.
+        for (method, params) in [
+            (
+                "smp/semanticTokens",
+                json!({"uri": "file:///missing.json", "mode": "range", "range": {"start": 10, "end": 0}}),
+            ),
+            (
+                "smp/cst",
+                json!({"uri": "file:///missing.json", "query": "nodeAt", "offset": 999}),
+            ),
+            (
+                "smp/format",
+                json!({"uri": "file:///missing.json", "mode": "range", "start": 10, "end": 0}),
+            ),
+            (
+                "smp/diff",
+                json!({"uri": "file:///missing.json", "fromVersion": 999}),
+            ),
+            ("smp/diagnostics", json!({"uri": "file:///missing.json"})),
+            (
+                "smp/hover",
+                json!({"uri": "file:///missing.json", "offset": 999}),
+            ),
+            ("smp/symbols", json!({"uri": "file:///missing.json"})),
+        ] {
+            let response = call(&mut server, method, params);
+            assert_eq!(
+                response["error"]["code"],
+                json!(-32001),
+                "{method}: {response}"
+            );
+        }
+        // Index queries against an unknown document return empty results.
+        for (method, params) in [
+            (
+                "smp/references",
+                json!({"uri": "file:///missing.json", "offset": 999}),
+            ),
+            (
+                "smp/rename",
+                json!({"uri": "file:///missing.json", "offset": 999, "newName": "x"}),
+            ),
+            (
+                "smp/definition",
+                json!({"uri": "file:///missing.json", "offset": 999}),
+            ),
+        ] {
+            let response = call(&mut server, method, params);
+            assert!(response.get("result").is_some(), "{method}: {response}");
+        }
+        // The server stays responsive.
+        let alive = call(&mut server, "smp/queries", json!({}));
+        assert!(alive["result"].is_object());
+    }
 }

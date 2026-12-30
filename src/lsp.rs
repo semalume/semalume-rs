@@ -53,6 +53,14 @@ struct LspState {
     code_action_documentation: bool,
 }
 
+fn invalid_request(id: Value, message: &str) -> Value {
+    json!({
+        "jsonrpc": "2.0",
+        "id": id,
+        "error": {"code": -32600, "message": message}
+    })
+}
+
 fn lsp_range_json(range: &crate::position::Range) -> Value {
     json!({
         "start": {"line": range.start.line, "character": range.start.character},
@@ -62,8 +70,18 @@ fn lsp_range_json(range: &crate::position::Range) -> Value {
 
 fn parse_pairs(model: &FormattingModel) -> (Vec<String>, Vec<String>) {
     (
-        model.constructs.pairs.iter().map(|pair| pair.open.clone()).collect(),
-        model.constructs.pairs.iter().map(|pair| pair.close.clone()).collect(),
+        model
+            .constructs
+            .pairs
+            .iter()
+            .map(|pair| pair.open.clone())
+            .collect(),
+        model
+            .constructs
+            .pairs
+            .iter()
+            .map(|pair| pair.close.clone())
+            .collect(),
     )
 }
 
@@ -186,7 +204,9 @@ fn ranked_inline_candidates(
             continue;
         }
         let priority = if (member_access && family == "entity")
-            || context_family.map(|context| context == family).unwrap_or(false)
+            || context_family
+                .map(|context| context == family)
+                .unwrap_or(false)
         {
             0
         } else {
@@ -321,7 +341,10 @@ impl LspState {
 
     fn offset_of(&self, text: &str, position: &Value) -> usize {
         let line = position.get("line").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let character = position.get("character").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let character = position
+            .get("character")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as u32;
         LineIndex::new(text).offset_of(text, Position { line, character }, self.encoding)
     }
 
@@ -344,7 +367,9 @@ impl LspState {
     }
 
     fn doc_text(&self, uri: &str) -> Option<String> {
-        self.engine.document(uri).map(|document| document.text.clone())
+        self.engine
+            .document(uri)
+            .map(|document| document.text.clone())
     }
 
     /// LSP 3.18 `textDocument/inlineCompletion`: completes the identifier
@@ -377,19 +402,18 @@ impl LspState {
             })
             .collect();
         let cursor = offset.min(text.len());
-        let context_token = document
-            .stream
-            .tokens
-            .iter()
-            .rev()
-            .find(|token| cursor > token.offset && cursor <= token.offset + token.length)
-            .or_else(|| {
-                document
-                    .stream
-                    .tokens
-                    .iter()
-                    .find(|token| cursor >= token.offset && cursor < token.offset + token.length)
-            });
+        let context_token =
+            document
+                .stream
+                .tokens
+                .iter()
+                .rev()
+                .find(|token| cursor > token.offset && cursor <= token.offset + token.length)
+                .or_else(|| {
+                    document.stream.tokens.iter().find(|token| {
+                        cursor >= token.offset && cursor < token.offset + token.length
+                    })
+                });
         let context_role = context_token.map(|token| token.role.as_str());
         let word_start = word_start_offset(&text, cursor);
         let member_access = word_start > 0 && text[..word_start].ends_with('.');
@@ -475,7 +499,9 @@ impl LspState {
     fn semantic_index(&self) -> Option<crate::SemanticIndex<'_>> {
         let restored = self.index_snapshot.borrow_mut().take();
         let mut index = restored
-            .and_then(|value| crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok())
+            .and_then(|value| {
+                crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok()
+            })
             .unwrap_or_else(|| crate::SemanticIndex::new(self.engine.lexicon()));
         for uri in self.engine.document_uris() {
             if let Some(document) = self.engine.document(&uri) {
@@ -488,14 +514,18 @@ impl LspState {
     }
 
     fn persist_index_cache(&self) {
-        let Some(path) = &self.index_cache else { return };
+        let Some(path) = &self.index_cache else {
+            return;
+        };
         if let Some(index) = self.semantic_index() {
             let _ = index.save_snapshot(path);
         }
     }
 
     fn write_index_cache(&self) {
-        let Some(path) = &self.index_cache else { return };
+        let Some(path) = &self.index_cache else {
+            return;
+        };
         let Some(snapshot) = self.index_snapshot.borrow().clone() else {
             return;
         };
@@ -511,7 +541,9 @@ impl LspState {
     fn index_workspace_file(&self, uri: &str, text: &str) -> bool {
         let restored = self.index_snapshot.borrow_mut().take();
         let mut index = restored
-            .and_then(|value| crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok())
+            .and_then(|value| {
+                crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok()
+            })
             .unwrap_or_else(|| crate::SemanticIndex::new(self.engine.lexicon()));
         let indexed = index.update_document(uri, &self.language, text).is_ok();
         *self.index_snapshot.borrow_mut() = Some(index.snapshot());
@@ -524,7 +556,9 @@ impl LspState {
     fn remove_workspace_file(&self, uri: &str) -> bool {
         let restored = self.index_snapshot.borrow_mut().take();
         let mut index = restored
-            .and_then(|value| crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok())
+            .and_then(|value| {
+                crate::SemanticIndex::from_snapshot(self.engine.lexicon(), &value).ok()
+            })
             .unwrap_or_else(|| crate::SemanticIndex::new(self.engine.lexicon()));
         let removed = index.remove_document(uri);
         *self.index_snapshot.borrow_mut() = Some(index.snapshot());
@@ -565,7 +599,12 @@ impl LspState {
                     .text
                     .get(token.offset..token.offset + token.length)?;
                 if text == needle {
-                    Some((token.offset, token.offset + token.length, token.role.clone(), token.modifiers.clone()))
+                    Some((
+                        token.offset,
+                        token.offset + token.length,
+                        token.role.clone(),
+                        token.modifiers.clone(),
+                    ))
                 } else {
                     None
                 }
@@ -614,7 +653,10 @@ impl LspState {
         Self::is_declaration(modifiers) || role.starts_with("entity.name")
     }
 
-    fn call_hierarchy_item_json(&self, symbol: &crate::semantic_index::CallHierarchySymbol) -> Value {
+    fn call_hierarchy_item_json(
+        &self,
+        symbol: &crate::semantic_index::CallHierarchySymbol,
+    ) -> Value {
         json!({
             "name": symbol.name,
             "kind": Self::lsp_symbol_kind(&symbol.kind),
@@ -645,16 +687,29 @@ impl LspState {
     }
 
     fn handle(&mut self, message: &Value) -> Vec<Value> {
+        let mut out = Vec::new();
+        if !message.is_object() {
+            out.push(invalid_request(
+                Value::Null,
+                "invalid request: expected a JSON object",
+            ));
+            return out;
+        }
         let method = message.get("method").and_then(Value::as_str).unwrap_or("");
         let id = message.get("id").cloned();
         let params = message.get("params").cloned().unwrap_or(Value::Null);
-        let mut out = Vec::new();
         // Responses to server-initiated requests (e.g.
         // `workspace/foldingRange/refresh`) carry an id but no method; they
         // are not client requests and must not be answered.
-        if method.is_empty()
-            && (message.get("result").is_some() || message.get("error").is_some())
+        if method.is_empty() && (message.get("result").is_some() || message.get("error").is_some())
         {
+            return out;
+        }
+        if method.is_empty() {
+            out.push(invalid_request(
+                id.unwrap_or(Value::Null),
+                "invalid request: missing method",
+            ));
             return out;
         }
         let respond = |out: &mut Vec<Value>, result: Value| {
@@ -820,10 +875,13 @@ impl LspState {
                         }
                     });
                 }
-                respond(&mut out, json!({
-                    "capabilities": capabilities,
-                    "serverInfo": {"name": "semalume-rs", "version": crate::VERSION},
-                }));
+                respond(
+                    &mut out,
+                    json!({
+                        "capabilities": capabilities,
+                        "serverInfo": {"name": "semalume-rs", "version": crate::VERSION},
+                    }),
+                );
             }
             "initialized" => {}
             "shutdown" => {
@@ -839,8 +897,16 @@ impl LspState {
             "$/setTrace" => {}
             "textDocument/didOpen" => {
                 if let Some(doc) = params.get("textDocument") {
-                    let uri = doc.get("uri").and_then(Value::as_str).unwrap_or("").to_string();
-                    let text = doc.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+                    let uri = doc
+                        .get("uri")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let text = doc
+                        .get("text")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
                     let version = doc.get("version").and_then(Value::as_i64).unwrap_or(1);
                     let _ = self.engine.open(&uri, version, &text);
                     self.semantic_cache.remove(&uri);
@@ -865,11 +931,33 @@ impl LspState {
                     .pointer("/textDocument/version")
                     .and_then(Value::as_i64)
                     .unwrap_or(0);
+                // LSP document versions are strictly increasing. A change
+                // carrying a stale (or missing) version must not roll the
+                // document back or apply edits against newer text; ignore it
+                // and republish the current diagnostics.
+                let stale = self
+                    .engine
+                    .document(&uri)
+                    .map(|document| version <= document.version)
+                    .unwrap_or(false);
+                if stale {
+                    out.push(json!({
+                        "jsonrpc": "2.0",
+                        "method": "textDocument/publishDiagnostics",
+                        "params": {"uri": uri, "diagnostics": self.diagnostics(&uri)}
+                    }));
+                    return out;
+                }
                 let mut text = self.doc_text(&uri).unwrap_or_default();
                 let mut changes: Vec<TextChange> = Vec::new();
                 if let Some(items) = params.get("contentChanges").and_then(Value::as_array) {
                     for item in items {
-                        let new_text = item.get("text").and_then(Value::as_str).unwrap_or("");
+                        // A malformed change (not an object, or without a
+                        // string `text`) is skipped rather than being read
+                        // as a full-document replacement with empty text.
+                        let Some(new_text) = item.get("text").and_then(Value::as_str) else {
+                            continue;
+                        };
                         if let Some(range) = item.get("range") {
                             let (start, end) = self.range_offsets(&text, range);
                             if start <= end && end <= text.len() {
@@ -938,7 +1026,9 @@ impl LspState {
                 match self.engine.semantic_tokens_full(uri, self.encoding) {
                     Ok(data) => {
                         let document = self.engine.document(uri);
-                        let hash = document.map(|doc| doc.text_hash.clone()).unwrap_or_default();
+                        let hash = document
+                            .map(|doc| doc.text_hash.clone())
+                            .unwrap_or_default();
                         let result_id = semtokens::result_id(&hash, self.encoding);
                         self.semantic_cache
                             .insert(uri.to_string(), (result_id.clone(), data.clone()));
@@ -959,7 +1049,9 @@ impl LspState {
                 match self.engine.semantic_tokens_full(uri, self.encoding) {
                     Ok(data) => {
                         let document = self.engine.document(uri);
-                        let hash = document.map(|doc| doc.text_hash.clone()).unwrap_or_default();
+                        let hash = document
+                            .map(|doc| doc.text_hash.clone())
+                            .unwrap_or_default();
                         let result_id = semtokens::result_id(&hash, self.encoding);
                         let cached = self.semantic_cache.get(uri).cloned();
                         let response = match cached {
@@ -986,7 +1078,10 @@ impl LspState {
                     Some(range) => self.range_offsets(&text, range),
                     None => (0, text.len()),
                 };
-                match self.engine.semantic_tokens_range(uri, self.encoding, start, end) {
+                match self
+                    .engine
+                    .semantic_tokens_range(uri, self.encoding, start, end)
+                {
                     Ok(data) => respond(&mut out, json!({"data": data})),
                     Err(error) => respond_error(&mut out, -32602, &error.to_string()),
                 }
@@ -1006,7 +1101,8 @@ impl LspState {
                     .tokens
                     .iter()
                     .map(|token| {
-                        let position = index.position_of(&document.text, token.offset, self.encoding);
+                        let position =
+                            index.position_of(&document.text, token.offset, self.encoding);
                         let end = index.position_of(
                             &document.text,
                             token.offset + token.length,
@@ -1116,8 +1212,14 @@ impl LspState {
                             let text = document
                                 .text
                                 .get(token.offset..token.offset + token.length)?;
-                            if text.chars().all(|character| character.is_alphanumeric() || character == '_')
-                                && text.chars().next().map(|character| character.is_alphabetic()).unwrap_or(false)
+                            if text
+                                .chars()
+                                .all(|character| character.is_alphanumeric() || character == '_')
+                                && text
+                                    .chars()
+                                    .next()
+                                    .map(|character| character.is_alphabetic())
+                                    .unwrap_or(false)
                             {
                                 Some((text.to_string(), token.role.clone()))
                             } else {
@@ -1183,7 +1285,10 @@ impl LspState {
                 }
                 respond(&mut out, item);
             }
-            "textDocument/definition" | "textDocument/declaration" | "textDocument/typeDefinition" | "textDocument/implementation" => {
+            "textDocument/definition"
+            | "textDocument/declaration"
+            | "textDocument/typeDefinition"
+            | "textDocument/implementation" => {
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
@@ -1356,10 +1461,7 @@ impl LspState {
                 respond(&mut out, Value::Array(self.document_symbols(uri)));
             }
             "workspace/symbol" => {
-                let query = params
-                    .get("query")
-                    .and_then(Value::as_str)
-                    .unwrap_or("");
+                let query = params.get("query").and_then(Value::as_str).unwrap_or("");
                 let symbols: Vec<Value> = self
                     .semantic_index()
                     .map(|index| {
@@ -1437,9 +1539,7 @@ impl LspState {
                 };
                 let mut links = Vec::new();
                 for token in &document.stream.tokens {
-                    let Some(value) = document
-                        .text
-                        .get(token.offset..token.offset + token.length)
+                    let Some(value) = document.text.get(token.offset..token.offset + token.length)
                     else {
                         continue;
                     };
@@ -1448,7 +1548,10 @@ impl LspState {
                     for scheme in ["https://", "http://"] {
                         if let Some(start) = rest.find(scheme) {
                             let target_end = rest[start..]
-                                .find(|character: char| character.is_whitespace() || matches!(character, '"' | '\'' | ')' | '>' | '<'))
+                                .find(|character: char| {
+                                    character.is_whitespace()
+                                        || matches!(character, '"' | '\'' | ')' | '>' | '<')
+                                })
                                 .map(|index| start + index)
                                 .unwrap_or(rest.len());
                             let target = &rest[start..target_end];
@@ -1488,14 +1591,20 @@ impl LspState {
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                respond(&mut out, Value::Array(self.format_document_edits(uri, &params)));
+                respond(
+                    &mut out,
+                    Value::Array(self.format_document_edits(uri, &params)),
+                );
             }
             "textDocument/rangeFormatting" => {
                 let uri = params
                     .pointer("/textDocument/uri")
                     .and_then(Value::as_str)
                     .unwrap_or("");
-                respond(&mut out, Value::Array(self.format_range_edits(uri, &params)));
+                respond(
+                    &mut out,
+                    Value::Array(self.format_range_edits(uri, &params)),
+                );
             }
             "textDocument/rangesFormatting" => {
                 let uri = params
@@ -1526,10 +1635,15 @@ impl LspState {
                 let uri = params.get("uri").and_then(Value::as_str).unwrap_or("");
                 match self.engine.document(uri) {
                     Some(document) => respond(&mut out, json!({"text": document.text})),
-                    None => respond_error(&mut out, -32602, &format!("unknown text document: {uri}")),
+                    None => {
+                        respond_error(&mut out, -32602, &format!("unknown text document: {uri}"))
+                    }
                 }
             }
-            "workspace/didChangeConfiguration" | "workspace/didChangeWatchedFiles" | "workspace/didChangeWorkspaceFolders" | "textDocument/willSave" => {}
+            "workspace/didChangeConfiguration"
+            | "workspace/didChangeWatchedFiles"
+            | "workspace/didChangeWorkspaceFolders"
+            | "textDocument/willSave" => {}
             _ => {
                 respond_error(&mut out, -32601, &format!("method not found: {method}"));
             }
@@ -1550,10 +1664,7 @@ impl LspState {
         };
         let mut symbols = Vec::new();
         for token in &document.stream.tokens {
-            let Some(value) = document
-                .text
-                .get(token.offset..token.offset + token.length)
-            else {
+            let Some(value) = document.text.get(token.offset..token.offset + token.length) else {
                 continue;
             };
             let entity = token.role.starts_with("entity.name");
@@ -1588,14 +1699,17 @@ impl LspState {
         let mut ranges = Vec::new();
         let mut stack: Vec<(usize, usize)> = Vec::new();
         for token in &document.stream.tokens {
-            let Some(value) = document
-                .text
-                .get(token.offset..token.offset + token.length)
-            else {
+            let Some(value) = document.text.get(token.offset..token.offset + token.length) else {
                 continue;
             };
             if openers.iter().any(|opener| opener == value) {
-                stack.push((openers.iter().position(|opener| opener == value).unwrap_or(0), line_of(token.offset)));
+                stack.push((
+                    openers
+                        .iter()
+                        .position(|opener| opener == value)
+                        .unwrap_or(0),
+                    line_of(token.offset),
+                ));
             } else if let Some(close_index) = closers.iter().position(|closer| closer == value) {
                 if let Some((open_index, start_line)) = stack.pop() {
                     let _ = open_index;
@@ -1647,7 +1761,9 @@ impl LspState {
         }
         let index = LineIndex::new(&text);
         let line = index.position_of(&text, offset, self.encoding).line as usize;
-        if let (Some(line_start), Some(next_start)) = (index.line_start(line), index.line_start(line + 1)) {
+        if let (Some(line_start), Some(next_start)) =
+            (index.line_start(line), index.line_start(line + 1))
+        {
             let end = next_start.saturating_sub(1);
             chain.push(self.range_value(&text, line_start, end.max(line_start)));
         } else if let Some(line_start) = index.line_start(line) {
@@ -1658,7 +1774,8 @@ impl LspState {
             let mut stack: Vec<usize> = Vec::new();
             for token in &document.stream.tokens {
                 if token.offset + token.length <= offset {
-                    let Some(value) = document.text.get(token.offset..token.offset + token.length) else {
+                    let Some(value) = document.text.get(token.offset..token.offset + token.length)
+                    else {
                         continue;
                     };
                     if openers.iter().any(|opener| opener == value) {
@@ -1679,7 +1796,8 @@ impl LspState {
                     if token.offset < open_offset {
                         continue;
                     }
-                    let Some(value) = document.text.get(token.offset..token.offset + token.length) else {
+                    let Some(value) = document.text.get(token.offset..token.offset + token.length)
+                    else {
                         continue;
                     };
                     if openers.iter().any(|opener| opener == value) {
@@ -1687,7 +1805,11 @@ impl LspState {
                     } else if closers.iter().any(|closer| closer == value) {
                         depth = depth.saturating_sub(1);
                         if depth == 0 {
-                            chain.push(self.range_value(&text, open_offset, token.offset + token.length));
+                            chain.push(self.range_value(
+                                &text,
+                                open_offset,
+                                token.offset + token.length,
+                            ));
                             break;
                         }
                     }
@@ -1747,7 +1869,10 @@ impl LspState {
         // its recovered text unchanged is a no-op, so offer a model inspection
         // command instead.
         if let Some(range) = params.get("range") {
-            let document_uri = self.engine.document(uri).map(|document| document.uri.clone());
+            let document_uri = self
+                .engine
+                .document(uri)
+                .map(|document| document.uri.clone());
             if let Some(document_uri) = document_uri {
                 let diagnostics = self.diagnostics(uri);
                 for diagnostic in diagnostics {
@@ -1859,7 +1984,8 @@ impl LspState {
             return Vec::new();
         };
         let (start, end) = self.range_offsets(&document.text, range);
-        let edits = format_range(&document.stream, &document.text, &model, start, end).unwrap_or_default();
+        let edits =
+            format_range(&document.stream, &document.text, &model, start, end).unwrap_or_default();
         edits
             .into_iter()
             .map(|edit| {
@@ -1879,7 +2005,8 @@ impl LspState {
         let position = params.get("position").unwrap_or(&Value::Null);
         let offset = self.offset_of(&document.text, position);
         let typed = params.get("ch").and_then(Value::as_str).unwrap_or("");
-        let edits = format_on_type(&document.stream, &document.text, &model, offset, typed).unwrap_or_default();
+        let edits = format_on_type(&document.stream, &document.text, &model, offset, typed)
+            .unwrap_or_default();
         edits
             .into_iter()
             .map(|edit| {
@@ -1892,13 +2019,19 @@ impl LspState {
     }
 }
 
-fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
+/// Reads one framed JSON-RPC message from the LSP transport.
+///
+/// Returns `None` on a clean end of stream, `Some(Err(_))` for a framing or
+/// JSON parse error the server must answer with `-32700` and then keep
+/// serving, and `Some(Ok(_))` for a decoded message.
+fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Result<Value, String>>> {
     let mut length: Option<usize> = None;
     loop {
-        let mut line = String::new();
-        if reader.read_line(&mut line)? == 0 {
+        let mut raw = Vec::new();
+        if reader.read_until(b'\n', &mut raw)? == 0 {
             return Ok(None);
         }
+        let line = String::from_utf8_lossy(&raw);
         let trimmed = line.trim_end_matches(['\r', '\n']);
         if trimmed.is_empty() {
             break;
@@ -1907,18 +2040,58 @@ fn read_message(reader: &mut impl BufRead) -> io::Result<Option<Value>> {
             length = rest.trim().parse().ok();
         }
     }
-    let Some(length) = length else { return Ok(None) };
+    let Some(length) = length else {
+        return Ok(Some(Err(
+            "missing or invalid Content-Length header".to_string()
+        )));
+    };
     let mut buffer = vec![0u8; length];
-    reader.read_exact(&mut buffer)?;
-    serde_json::from_slice(&buffer)
-        .map(Some)
-        .map_err(|error| io::Error::new(io::ErrorKind::InvalidData, error))
+    match reader.read_exact(&mut buffer) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::UnexpectedEof => return Ok(None),
+        Err(error) => return Err(error),
+    }
+    match serde_json::from_slice::<Value>(&buffer) {
+        Ok(value) => Ok(Some(Ok(value))),
+        Err(error) => Ok(Some(Err(error.to_string()))),
+    }
 }
 
 fn write_message(writer: &mut impl Write, value: &Value) -> io::Result<()> {
     let text = serde_json::to_string(value).unwrap_or_else(|_| "{}".to_string());
     write!(writer, "Content-Length: {}\r\n\r\n{}", text.len(), text)?;
     writer.flush()
+}
+
+fn serve_transport(
+    reader: &mut impl BufRead,
+    writer: &mut impl Write,
+    mut handle: impl FnMut(&Value) -> Vec<Value>,
+) -> io::Result<()> {
+    while let Some(incoming) = read_message(reader)? {
+        let message = match incoming {
+            Ok(message) => message,
+            Err(error) => {
+                write_message(
+                    writer,
+                    &json!({
+                        "jsonrpc": "2.0",
+                        "id": null,
+                        "error": {"code": -32700, "message": format!("parse error: {error}")}
+                    }),
+                )?;
+                continue;
+            }
+        };
+        let is_exit = message.get("method").and_then(Value::as_str) == Some("exit");
+        for response in handle(&message) {
+            write_message(writer, &response)?;
+        }
+        if is_exit {
+            break;
+        }
+    }
+    Ok(())
 }
 
 pub fn serve(
@@ -1939,20 +2112,18 @@ pub fn serve_with_index_cache(
     vocabulary: Option<Vocabulary>,
     index_cache: Option<PathBuf>,
 ) -> io::Result<()> {
-    let mut state = LspState::new(lexicon, language, entry, format_model, vocabulary, index_cache);
+    let mut state = LspState::new(
+        lexicon,
+        language,
+        entry,
+        format_model,
+        vocabulary,
+        index_cache,
+    );
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(io::stdout());
-    while let Some(message) = read_message(&mut reader)? {
-        let is_exit = message.get("method").and_then(Value::as_str) == Some("exit");
-        let responses = state.handle(&message);
-        for response in responses {
-            write_message(&mut writer, &response)?;
-        }
-        if is_exit {
-            break;
-        }
-    }
+    serve_transport(&mut reader, &mut writer, |message| state.handle(message))?;
     let _ = state.shutdown;
     Ok(())
 }
@@ -2080,17 +2251,23 @@ impl WorkspaceState {
         for language in &manifest.languages {
             let mut lexicon = crate::Lexicon::new();
             lexicon
-                .load_language_with_embedded(&language.id, &language.grammar, &language.classification)
+                .load_language_with_embedded(
+                    &language.id,
+                    &language.grammar,
+                    &language.classification,
+                )
                 .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
             if let Some(compiled) = &language.compiled {
-                lexicon
-                    .load_compiled_plan(compiled)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+                lexicon.load_compiled_plan(compiled).map_err(|error| {
+                    io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                })?;
             }
             if let Some(lint) = &language.lint {
                 lexicon
                     .load_semantic_lint(&language.id, lint)
-                    .map_err(|error| io::Error::new(io::ErrorKind::InvalidInput, error.to_string()))?;
+                    .map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                    })?;
             }
             let cache = manifest.index_cache_for(&language.id);
             states.push(LspState::new(
@@ -2123,7 +2300,11 @@ impl WorkspaceState {
         files.sort();
         for path in files {
             let uri = path_to_uri(&path);
-            let Some(language) = self.manifest.language_for(None, &uri).map(|entry| entry.id.clone()) else {
+            let Some(language) = self
+                .manifest
+                .language_for(None, &uri)
+                .map(|entry| entry.id.clone())
+            else {
                 continue;
             };
             let Some(index) = self.state_index_for_language(&language) else {
@@ -2174,15 +2355,11 @@ impl WorkspaceState {
                 }
             }
             3 => {
-                let language = self
-                    .uri_languages
-                    .get(uri)
-                    .cloned()
-                    .or_else(|| {
-                        self.manifest
-                            .language_for(None, uri)
-                            .map(|entry| entry.id.clone())
-                    });
+                let language = self.uri_languages.get(uri).cloned().or_else(|| {
+                    self.manifest
+                        .language_for(None, uri)
+                        .map(|entry| entry.id.clone())
+                });
                 if let Some(language) = language {
                     if let Some(index) = self.state_index_for_language(&language) {
                         let _ = self.states[index].remove_workspace_file(uri);
@@ -2354,7 +2531,10 @@ impl WorkspaceState {
                     if let Some(index) = self.state_index_for_uri(uri) {
                         return self.states[index].handle(message);
                     }
-                    return error_response(-32602, &format!("no workspace language for document: {uri}"));
+                    return error_response(
+                        -32602,
+                        &format!("no workspace language for document: {uri}"),
+                    );
                 }
                 self.states
                     .first_mut()
@@ -2374,17 +2554,7 @@ pub fn serve_workspace(
     let stdin = io::stdin();
     let mut reader = io::BufReader::new(stdin.lock());
     let mut writer = io::BufWriter::new(io::stdout());
-    while let Some(message) = read_message(&mut reader)? {
-        let is_exit = message.get("method").and_then(Value::as_str) == Some("exit");
-        let responses = state.handle(&message);
-        for response in responses {
-            write_message(&mut writer, &response)?;
-        }
-        if is_exit {
-            break;
-        }
-    }
-    Ok(())
+    serve_transport(&mut reader, &mut writer, |message| state.handle(message))
 }
 
 #[cfg(test)]
@@ -2392,14 +2562,7 @@ mod tests {
     use super::*;
 
     fn empty_state() -> LspState {
-        LspState::new(
-            crate::Lexicon::new(),
-            "json",
-            None,
-            None,
-            None,
-            None,
-        )
+        LspState::new(crate::Lexicon::new(), "json", None, None, None, None)
     }
 
     #[test]
@@ -2468,7 +2631,9 @@ mod tests {
         assert_eq!(candidates[0].2, "alpha");
         // No prefix (cursor after a space) yields no candidates.
         let spaced = "let alpha = ";
-        assert!(ranked_inline_candidates(spaced, spaced.len(), &identifiers, None, false).is_empty());
+        assert!(
+            ranked_inline_candidates(spaced, spaced.len(), &identifiers, None, false).is_empty()
+        );
         // Prefix with no matching identifier yields none.
         assert!(ranked_inline_candidates("zz", 2, &identifiers, None, false).is_empty());
 
@@ -2478,26 +2643,22 @@ mod tests {
             ("alpha".to_string(), "string.quoted.double".to_string()),
             ("alpine".to_string(), "entity.name.function".to_string()),
         ];
-        let code_candidates = ranked_inline_candidates(
-            "al",
-            2,
-            &mixed,
-            Some("keyword.control"),
-            false,
-        );
+        let code_candidates =
+            ranked_inline_candidates("al", 2, &mixed, Some("keyword.control"), false);
         assert_eq!(
-            code_candidates.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+            code_candidates
+                .iter()
+                .map(|c| c.2.as_str())
+                .collect::<Vec<_>>(),
             vec!["alpine"]
         );
-        let string_candidates = ranked_inline_candidates(
-            "al",
-            2,
-            &mixed,
-            Some("string.quoted.double"),
-            false,
-        );
+        let string_candidates =
+            ranked_inline_candidates("al", 2, &mixed, Some("string.quoted.double"), false);
         assert_eq!(
-            string_candidates.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+            string_candidates
+                .iter()
+                .map(|c| c.2.as_str())
+                .collect::<Vec<_>>(),
             vec!["alpha"]
         );
         let member_candidates = ranked_inline_candidates(
@@ -2511,17 +2672,17 @@ mod tests {
             true,
         );
         assert_eq!(
-            member_candidates.iter().map(|c| c.2.as_str()).collect::<Vec<_>>(),
+            member_candidates
+                .iter()
+                .map(|c| c.2.as_str())
+                .collect::<Vec<_>>(),
             vec!["alps", "alpha"]
         );
     }
 
     #[test]
     fn identifier_runs_extract_words_from_quoted_tokens() {
-        assert_eq!(
-            identifier_runs("\"alpha\""),
-            vec!["alpha".to_string()]
-        );
+        assert_eq!(identifier_runs("\"alpha\""), vec!["alpha".to_string()]);
         assert_eq!(
             identifier_runs("foo_bar9 + 12"),
             vec!["foo_bar9".to_string()]
@@ -2573,7 +2734,10 @@ mod tests {
             true,
             None,
         );
-        assert_eq!(with_apply_kind["itemDefaults"]["insertTextFormat"], json!(1));
+        assert_eq!(
+            with_apply_kind["itemDefaults"]["insertTextFormat"],
+            json!(1)
+        );
         // ApplyKind.Replace = 1 for commitCharacters, Merge = 2 for data.
         assert_eq!(with_apply_kind["applyKind"]["commitCharacters"], json!(1));
         assert_eq!(with_apply_kind["applyKind"]["data"], json!(2));
@@ -3192,5 +3356,273 @@ mod tests {
                 }
             }
         }
+    }
+
+    fn fuzz_lcg(state: &mut u64) -> u64 {
+        *state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        *state >> 33
+    }
+
+    fn fuzz_position(rng: &mut u64) -> Value {
+        match fuzz_lcg(rng) % 7 {
+            0 => json!({"line": -1, "character": -1}),
+            1 => json!({"line": 0, "character": 0}),
+            2 => json!({"line": 10_000, "character": 10_000}),
+            3 => json!({"line": 0.5, "character": "x"}),
+            4 => json!({"line": 0}),
+            5 => json!({"character": 3}),
+            _ => Value::Null,
+        }
+    }
+
+    fn fuzz_range(rng: &mut u64) -> Value {
+        match fuzz_lcg(rng) % 6 {
+            0 => json!({"start": fuzz_position(rng), "end": fuzz_position(rng)}),
+            1 => json!({"start": {"line": 1, "character": 4}, "end": {"line": 0, "character": 0}}),
+            2 => {
+                json!({"start": {"line": 0, "character": 0}, "end": {"line": 99_999, "character": 99_999}})
+            }
+            3 => json!({"start": {"line": 0, "character": 0}}),
+            4 => Value::Null,
+            _ => json!({"start": "x", "end": []}),
+        }
+    }
+
+    const FUZZ_REQUEST_METHODS: &[&str] = &[
+        "initialize",
+        "shutdown",
+        "textDocument/hover",
+        "textDocument/completion",
+        "completionItem/resolve",
+        "textDocument/semanticTokens/full",
+        "textDocument/semanticTokens/range",
+        "textDocument/semanticTokens/full/delta",
+        "textDocument/documentSymbol",
+        "textDocument/foldingRange",
+        "textDocument/selectionRange",
+        "textDocument/inlayHint",
+        "textDocument/codeLens",
+        "textDocument/codeAction",
+        "textDocument/documentLink",
+        "textDocument/formatting",
+        "textDocument/rangeFormatting",
+        "textDocument/rangesFormatting",
+        "textDocument/onTypeFormatting",
+        "textDocument/definition",
+        "textDocument/references",
+        "textDocument/prepareRename",
+        "textDocument/rename",
+        "textDocument/prepareCallHierarchy",
+        "callHierarchy/incomingCalls",
+        "callHierarchy/outgoingCalls",
+        "textDocument/documentHighlight",
+        "textDocument/diagnostic",
+        "workspace/diagnostic",
+        "textDocument/inlineCompletion",
+        "workspace/symbol",
+        "workspace/textDocumentContent",
+        "semalume/experimental/augmentedSemanticTokens",
+        "workspace/doesNotExist",
+        "textDocument/doesNotExist",
+    ];
+
+    const FUZZ_NOTIFICATION_METHODS: &[&str] = &[
+        "initialized",
+        "textDocument/didOpen",
+        "textDocument/didChange",
+        "textDocument/didClose",
+        "textDocument/didSave",
+        "$/cancelRequest",
+        "$/setTrace",
+        "unknown/notification",
+    ];
+
+    fn fuzz_params(rng: &mut u64) -> Value {
+        let uris = [
+            "file:///fuzz-a.json",
+            "file:///fuzz-b.json",
+            "file:///missing.json",
+            "",
+        ];
+        let uri = uris[(fuzz_lcg(rng) as usize) % uris.len()];
+        match fuzz_lcg(rng) % 14 {
+            0 => Value::Null,
+            1 => json!(42),
+            2 => json!("garbage"),
+            3 => json!({"textDocument": {"uri": uri}, "position": fuzz_position(rng)}),
+            4 => json!({"textDocument": {"uri": uri}, "range": fuzz_range(rng)}),
+            5 => {
+                json!({"textDocument": {"uri": uri}, "positions": [fuzz_position(rng), fuzz_position(rng)]})
+            }
+            6 => json!({"textDocument": {"uri": uri}, "previousResultId": "stale-id"}),
+            7 => {
+                json!({"textDocument": {"uri": uri, "version": 2}, "contentChanges": [{"range": fuzz_range(rng), "text": "x"}, {"text": "ü😀\r\n"}]})
+            }
+            8 => json!({"uri": uri}),
+            9 => json!({"query": "a", "item": {"uri": uri, "data": {"offset": 999}}}),
+            10 => {
+                json!({"textDocument": {"uri": uri}, "newName": "z", "ch": "}", "options": {"tabSize": 2, "insertSpaces": true}})
+            }
+            11 => {
+                json!({"textDocument": {"uri": uri, "languageId": "json", "version": 1, "text": "{\"😀\": [1, }"}, "context": {"triggerKind": 2}})
+            }
+            12 => json!({"textDocument": {"uri": 42}, "position": "x", "range": [1, 2]}),
+            _ => json!({"junk": [1, null, "😀", {"nested": true}]}),
+        }
+    }
+
+    fn fuzz_message(rng: &mut u64, index: u64) -> Value {
+        match fuzz_lcg(rng) % 10 {
+            0 => Value::Null,
+            1 => json!([{"jsonrpc": "2.0", "id": index, "method": "textDocument/hover"}]),
+            2 => json!("not an object"),
+            3 => json!({"jsonrpc": "2.0"}),
+            4 => json!({"jsonrpc": "2.0", "id": 9, "method": ""}),
+            5 => json!({"jsonrpc": "2.0", "id": "server-reply", "result": null}),
+            6 => {
+                let method = FUZZ_NOTIFICATION_METHODS
+                    [(fuzz_lcg(rng) as usize) % FUZZ_NOTIFICATION_METHODS.len()];
+                json!({"jsonrpc": "2.0", "method": method, "params": fuzz_params(rng)})
+            }
+            _ => {
+                let method =
+                    FUZZ_REQUEST_METHODS[(fuzz_lcg(rng) as usize) % FUZZ_REQUEST_METHODS.len()];
+                json!({"jsonrpc": "2.0", "id": index, "method": method, "params": fuzz_params(rng)})
+            }
+        }
+    }
+
+    fn assert_lsp_invariants(message: &Value, responses: &[Value]) {
+        if !message.is_object() {
+            assert_eq!(responses.len(), 1, "non-object message: {message}");
+            assert_eq!(responses[0]["jsonrpc"], json!("2.0"));
+            assert_eq!(responses[0]["id"], Value::Null);
+            assert_eq!(responses[0]["error"]["code"], json!(-32600));
+            return;
+        }
+        let method = message.get("method").and_then(Value::as_str).unwrap_or("");
+        let has_id = message.get("id").is_some();
+        let is_client_response = method.is_empty()
+            && (message.get("result").is_some() || message.get("error").is_some());
+        for response in responses {
+            assert_eq!(
+                response["jsonrpc"],
+                json!("2.0"),
+                "response envelope: {response}"
+            );
+            let has_reply_id = response.get("id").is_some();
+            let has_method = response.get("method").is_some();
+            assert!(
+                has_reply_id ^ has_method,
+                "response must be either a reply or a server notification: {response}"
+            );
+            if has_reply_id {
+                assert!(
+                    response.get("result").is_some() ^ response.get("error").is_some(),
+                    "reply must carry exactly one of result/error: {response}"
+                );
+                if let Some(error) = response.get("error") {
+                    let code = error["code"].as_i64().expect("integer error code");
+                    assert!(
+                        matches!(code, -32600 | -32601 | -32602 | -32800),
+                        "unexpected LSP error code: {response}"
+                    );
+                }
+            }
+        }
+        let replies: Vec<&Value> = responses
+            .iter()
+            .filter(|response| response.get("id").is_some())
+            .collect();
+        if is_client_response {
+            assert!(
+                responses.is_empty(),
+                "client responses must not be answered: {message} => {responses:?}"
+            );
+        } else if method.is_empty() {
+            assert_eq!(
+                replies.len(),
+                1,
+                "empty method must produce one reply: {message}"
+            );
+            assert_eq!(
+                replies[0]["id"],
+                message.get("id").cloned().unwrap_or(Value::Null)
+            );
+            assert_eq!(replies[0]["error"]["code"], json!(-32600));
+        } else if has_id {
+            assert_eq!(
+                replies.len(),
+                1,
+                "request must produce exactly one reply: {message} => {responses:?}"
+            );
+            assert_eq!(replies[0]["id"], message["id"]);
+        } else {
+            assert!(
+                replies.is_empty(),
+                "notification must not produce a reply: {message} => {responses:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn protocol_fuzz_invariants_hold_for_malformed_messages() {
+        let mut state = empty_state();
+        let mut rng = 0x5eed_cafe_1234_5678u64;
+        for index in 0..500u64 {
+            let message = fuzz_message(&mut rng, index + 1);
+            let responses = state.handle(&message);
+            assert_lsp_invariants(&message, &responses);
+        }
+    }
+
+    #[test]
+    fn malformed_requests_use_jsonrpc_error_codes() {
+        let mut state = empty_state();
+        for message in [json!([1, 2]), json!(42), json!(null), json!("text")] {
+            let responses = state.handle(&message);
+            assert_eq!(responses.len(), 1);
+            assert_eq!(responses[0]["id"], Value::Null);
+            assert_eq!(responses[0]["error"]["code"], json!(-32600));
+        }
+        let missing_method = state.handle(&json!({"jsonrpc": "2.0", "id": 7}));
+        assert_eq!(missing_method.len(), 1);
+        assert_eq!(missing_method[0]["id"], json!(7));
+        assert_eq!(missing_method[0]["error"]["code"], json!(-32600));
+        let missing_method_without_id = state.handle(&json!({"jsonrpc": "2.0"}));
+        assert_eq!(missing_method_without_id.len(), 1);
+        assert_eq!(missing_method_without_id[0]["id"], Value::Null);
+        assert_eq!(missing_method_without_id[0]["error"]["code"], json!(-32600));
+        let unknown =
+            state.handle(&json!({"jsonrpc": "2.0", "id": 8, "method": "workspace/unknown"}));
+        assert_eq!(unknown[0]["error"]["code"], json!(-32601));
+        let unknown_document = state.handle(&json!({
+            "jsonrpc": "2.0", "id": 9,
+            "method": "textDocument/semanticTokens/full",
+            "params": {"textDocument": {"uri": "file:///missing.json"}}
+        }));
+        assert_eq!(unknown_document[0]["error"]["code"], json!(-32602));
+    }
+
+    #[test]
+    fn invalid_ranges_and_positions_are_clamped_without_panics() {
+        let mut state = empty_state();
+        let requests = [
+            json!({"jsonrpc": "2.0", "id": 1, "method": "textDocument/semanticTokens/range", "params": {"textDocument": {"uri": "file:///missing.json"}, "range": {"start": {"line": 9, "character": 9}, "end": {"line": 0, "character": 0}}}}),
+            json!({"jsonrpc": "2.0", "id": 2, "method": "textDocument/selectionRange", "params": {"textDocument": {"uri": "file:///missing.json"}, "positions": [{"line": -1, "character": -1}, {"line": 999, "character": 999}]}}),
+            json!({"jsonrpc": "2.0", "id": 3, "method": "textDocument/rangeFormatting", "params": {"textDocument": {"uri": "file:///missing.json"}, "range": {"start": {"line": 5, "character": 5}, "end": {"line": 0, "character": 0}}, "options": {"tabSize": 2, "insertSpaces": true}}}),
+            json!({"jsonrpc": "2.0", "id": 4, "method": "textDocument/hover", "params": {"textDocument": {"uri": "file:///missing.json"}, "position": {"line": 999, "character": 999}}}),
+        ];
+        for request in requests {
+            let responses = state.handle(&request);
+            assert_lsp_invariants(&request, &responses);
+            assert_eq!(responses.len(), 1);
+        }
+        // The server remains responsive after invalid ranges and positions.
+        let alive = state.handle(&json!({"jsonrpc": "2.0", "id": 5, "method": "workspace/symbol", "params": {"query": ""}}));
+        assert_eq!(alive[0]["id"], json!(5));
+        assert!(alive[0]["result"].is_array());
     }
 }
