@@ -4623,15 +4623,6 @@ fn collect_leaves(
     }
 }
 
-#[derive(Debug, Clone)]
-struct WorkToken {
-    offset: usize,
-    length: usize,
-    role: String,
-    modifiers: Vec<String>,
-    language: Option<String>,
-}
-
 struct LineIndex {
     starts: Vec<usize>,
     len: usize,
@@ -4805,7 +4796,35 @@ fn resolve_overlaps(
     // bitset. Any zero-length, out-of-bounds, or overlapping leaf falls
     // through to the full algorithm.
     if !leaves.0.windows(2).all(|pair| pair[0].offset <= pair[1].offset) {
-        leaves.sort_unstable_by_key(|leaf| leaf.offset);
+        let max_offset = leaves.0.iter().map(|leaf| leaf.offset).max().unwrap_or(0);
+        if max_offset <= input.len() && input.len() <= 4 * 1024 * 1024 {
+            let mut counts = vec![0u32; max_offset + 2];
+            for leaf in &leaves.0 {
+                counts[leaf.offset + 1] += 1;
+            }
+            let mut total = 0u32;
+            for count in &mut counts {
+                total += *count;
+                *count = total;
+            }
+            let mut sorted = vec![
+                Leaf {
+                    offset: 0,
+                    length: 0,
+                    path: 0,
+                    capture: 0,
+                };
+                leaves.0.len()
+            ];
+            for leaf in &leaves.0 {
+                let position = counts[leaf.offset] as usize;
+                sorted[position] = *leaf;
+                counts[leaf.offset] += 1;
+            }
+            leaves.0 = sorted;
+        } else {
+            leaves.sort_unstable_by_key(|leaf| leaf.offset);
+        }
     }
     {
         let mut disjoint = true;
@@ -4900,7 +4919,7 @@ fn leaves_estimate(buckets: &[(usize, Vec<Leaf>)]) -> usize {
 }
 
 fn push_gap(
-    out: &mut Vec<WorkToken>,
+    out: &mut Vec<Token>,
     start: usize,
     end: usize,
     input: &str,
@@ -4918,7 +4937,7 @@ fn push_gap(
     let mut recovered_modifiers: Option<Vec<String>> = None;
     let mut run_start = 0usize;
     let mut run_whitespace: Option<bool> = None;
-    let push_run = |out: &mut Vec<WorkToken>,
+    let push_run = |out: &mut Vec<Token>,
                         diagnostics: &mut Vec<Diagnostic>,
                         recovered_modifiers: &mut Option<Vec<String>>,
                         run_start: usize,
@@ -4953,9 +4972,11 @@ fn push_gap(
             });
             (defaults.invalid_role.as_str(), recovered.clone())
         };
-        out.push(WorkToken {
+        out.push(Token {
             offset: start + run_start + base_offset,
             length: run_end - run_start,
+            line: 0,
+            column: 0,
             role: role.to_string(),
             modifiers,
             language: None,
@@ -4991,10 +5012,10 @@ fn push_gap(
 }
 
 fn resolve_and_order(
-    mut work: Vec<WorkToken>,
+    mut work: Vec<Token>,
     input: &str,
     diagnostics: &mut Vec<Diagnostic>,
-) -> Vec<WorkToken> {
+) -> Vec<Token> {
     let _ = input;
     let mut ordered = true;
     for pair in work.windows(2) {
@@ -5046,14 +5067,14 @@ fn resolve_and_order(
 fn delegate(
     plan: &CompiledPlan,
     embed: &EmbedSpec,
-    token: &WorkToken,
+    token: &Token,
     region_input: &str,
     base_offset: usize,
     depth: usize,
     stack: &mut Vec<String>,
     diagnostics: &mut Vec<Diagnostic>,
     profile: Option<&mut ProfileAccum>,
-) -> Result<Option<Vec<WorkToken>>, Error> {
+) -> Result<Option<Vec<Token>>, Error> {
     let next_depth = depth + 1;
     if next_depth > embed.max_depth || stack.iter().any(|value| value == &embed.language) {
         diagnostics.push(new_diagnostic(
@@ -5125,7 +5146,7 @@ fn tokenize_region(
     stack: &mut Vec<String>,
     diagnostics: &mut Vec<Diagnostic>,
     mut profile: Option<&mut ProfileAccum>,
-) -> Result<Vec<WorkToken>, Error> {
+) -> Result<Vec<Token>, Error> {
     let mut parser = Parser::new(
         input,
         &entry.atoms,
@@ -5179,7 +5200,7 @@ fn tokenize_region(
         &segment_rank,
     );
 
-    let mut work: Vec<WorkToken> =
+    let mut work: Vec<Token> =
         Vec::with_capacity(accepted.len() + input.len() / 6 + 16);
     let mut covered_until = 0usize;
     let defaults = &spec.defaults;
@@ -5198,9 +5219,11 @@ fn tokenize_region(
             );
         }
         let (role, binding_modifiers) = path.binding_for(leaf.path, leaf.capture);
-        let token = WorkToken {
+        let token = Token {
             offset: leaf.offset + base_offset,
             length: leaf.length,
+            line: 0,
+            column: 0,
             role: role.to_string(),
             modifiers: binding_modifiers.to_vec(),
             language: None,
@@ -5257,7 +5280,7 @@ fn tokenize_region_by_id(
     stack: &mut Vec<String>,
     diagnostics: &mut Vec<Diagnostic>,
     profile: Option<&mut ProfileAccum>,
-) -> Result<Vec<WorkToken>, Error> {
+) -> Result<Vec<Token>, Error> {
     let spec = plan.language(language_id).ok_or_else(|| {
         Error::unsupported(
             "unknown-language",
@@ -5679,13 +5702,12 @@ impl CompiledPlan {
             &mut diagnostics,
             profile,
         )?;
-        let ordered = resolve_and_order(work, input, &mut diagnostics);
+        let mut ordered = resolve_and_order(work, input, &mut diagnostics);
         let ascii = input.is_ascii();
-        let mut tokens = Vec::with_capacity(ordered.len());
         let mut scan = 0usize;
         let mut line = 0usize;
         let mut line_start = 0usize;
-        for raw in ordered {
+        for raw in ordered.iter_mut() {
             let mut offset = raw.offset.min(input.len());
             while offset > 0 && !input.is_char_boundary(offset) {
                 offset -= 1;
@@ -5706,15 +5728,8 @@ impl CompiledPlan {
                     .get(line_start..offset)
                     .map_or(0, |text| text.chars().count())
             };
-            tokens.push(Token {
-                offset: raw.offset,
-                length: raw.length,
-                line: line + 1,
-                column: column + 1,
-                role: raw.role,
-                modifiers: raw.modifiers,
-                language: raw.language,
-            });
+            raw.line = line + 1;
+            raw.column = column + 1;
         }
         if !diagnostics.is_empty() {
             let index = LineIndex::new(input);
@@ -5729,7 +5744,7 @@ impl CompiledPlan {
         Ok(TokenStream {
             language: language_id.to_string(),
             entry: entry_name.to_string(),
-            tokens,
+            tokens: ordered,
             diagnostics,
         })
     }
