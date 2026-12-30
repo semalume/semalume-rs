@@ -5,7 +5,9 @@
 //! data produced by `semalume-codegen`. One runtime implementation serves all
 //! compiled plans (embedded or loaded from verified cache/bundle data).
 
+use std::cell::RefCell;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::time::Instant;
 
 #[cfg(unix)]
@@ -66,52 +68,21 @@ impl PhaseTimer {
 use serde::Deserialize;
 use serde_json::Value;
 
-/// A classified token span.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Token {
-    pub offset: usize,
-    pub length: usize,
-    pub line: usize,
-    pub column: usize,
-    pub role: String,
-    pub modifiers: Vec<String>,
-    pub language: Option<String>,
-}
+use crate::tokenize::{Diagnostic, Token, TokenStream};
 
-/// A tokenization diagnostic.
-#[derive(Debug, Clone, PartialEq, Eq, Default)]
-pub struct Diagnostic {
-    pub code: String,
-    pub severity: String,
-    pub message: String,
-    pub rule: Option<String>,
-    pub offset: Option<usize>,
-    pub end_offset: Option<usize>,
-    pub line: Option<usize>,
-    pub column: Option<usize>,
-    pub end_line: Option<usize>,
-    pub end_column: Option<usize>,
-}
-
-impl Diagnostic {
-    fn new(code: &str, severity: &str, message: String, offset: Option<usize>) -> Self {
-        Self {
-            code: code.to_string(),
-            severity: severity.to_string(),
-            message,
-            offset,
-            ..Self::default()
-        }
+fn new_diagnostic(
+    code: &str,
+    severity: &str,
+    message: String,
+    offset: Option<usize>,
+) -> Diagnostic {
+    Diagnostic {
+        code: code.to_string(),
+        severity: severity.to_string(),
+        message,
+        offset,
+        ..Diagnostic::default()
     }
-}
-
-/// The result of tokenizing one input string.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TokenStream {
-    pub language: String,
-    pub entry: String,
-    pub tokens: Vec<Token>,
-    pub diagnostics: Vec<Diagnostic>,
 }
 
 /// Phase timing breakdown collected by [`CompiledPlan::profile_tokenize`].
@@ -158,131 +129,6 @@ impl std::fmt::Display for Error {
 }
 
 impl std::error::Error for Error {}
-
-impl TokenStream {
-    /// Canonical JSON encoding matching `semalume-rs`'s
-    /// `TokenStream::canonical_json` (sorted object keys, no whitespace).
-    pub fn to_json(&self) -> String {
-        let mut out = String::new();
-        out.push_str("{\"diagnostics\":[");
-        for (index, diagnostic) in self.diagnostics.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            write_diagnostic_json(diagnostic, &mut out);
-        }
-        out.push_str("],\"entry\":");
-        write_json_string(&self.entry, &mut out);
-        out.push_str(",\"language\":");
-        write_json_string(&self.language, &mut out);
-        out.push_str(",\"tokens\":[");
-        for (index, token) in self.tokens.iter().enumerate() {
-            if index > 0 {
-                out.push(',');
-            }
-            write_token_json(token, &mut out);
-        }
-        out.push_str("]}");
-        out
-    }
-}
-
-fn write_json_string(text: &str, out: &mut String) {
-    out.push('"');
-    for character in text.chars() {
-        match character {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            other if (other as u32) < 0x20 => {
-                out.push_str(&format!("\\u{:04x}", other as u32));
-            }
-            other => out.push(other),
-        }
-    }
-    out.push('"');
-}
-
-fn write_string_array(items: &[String], out: &mut String) {
-    out.push('[');
-    for (index, item) in items.iter().enumerate() {
-        if index > 0 {
-            out.push(',');
-        }
-        write_json_string(item, out);
-    }
-    out.push(']');
-}
-
-fn write_token_json(token: &Token, out: &mut String) {
-    out.push_str("{\"column\":");
-    out.push_str(&token.column.to_string());
-    if let Some(language) = &token.language {
-        out.push_str(",\"language\":");
-        write_json_string(language, out);
-    }
-    out.push_str(",\"length\":");
-    out.push_str(&token.length.to_string());
-    out.push_str(",\"line\":");
-    out.push_str(&token.line.to_string());
-    out.push_str(",\"modifiers\":");
-    write_string_array(&token.modifiers, out);
-    out.push_str(",\"offset\":");
-    out.push_str(&token.offset.to_string());
-    out.push_str(",\"role\":");
-    write_json_string(&token.role, out);
-    out.push('}');
-}
-
-fn write_diagnostic_json(diagnostic: &Diagnostic, out: &mut String) {
-    out.push_str("{\"code\":");
-    write_json_string(&diagnostic.code, out);
-    if let Some(value) = diagnostic.column {
-        out.push_str(",\"column\":");
-        out.push_str(&value.to_string());
-    }
-    if let Some(value) = diagnostic.end_offset {
-        out.push_str(",\"end\":");
-        out.push_str(&value.to_string());
-    }
-    if let Some(value) = diagnostic.end_column {
-        out.push_str(",\"endColumn\":");
-        out.push_str(&value.to_string());
-    }
-    if let Some(value) = diagnostic.end_line {
-        out.push_str(",\"endLine\":");
-        out.push_str(&value.to_string());
-    }
-    if let Some(value) = diagnostic.end_offset {
-        out.push_str(",\"endOffset\":");
-        out.push_str(&value.to_string());
-    }
-    if let Some(value) = diagnostic.line {
-        out.push_str(",\"line\":");
-        out.push_str(&value.to_string());
-    }
-    out.push_str(",\"message\":");
-    write_json_string(&diagnostic.message, out);
-    if let Some(value) = diagnostic.offset {
-        out.push_str(",\"offset\":");
-        out.push_str(&value.to_string());
-    }
-    if let Some(rule) = &diagnostic.rule {
-        out.push_str(",\"rule\":");
-        write_json_string(rule, out);
-    }
-    out.push_str(",\"severity\":");
-    write_json_string(&diagnostic.severity, out);
-    if let Some(value) = diagnostic.offset {
-        out.push_str(",\"start\":");
-        out.push_str(&value.to_string());
-    }
-    out.push('}');
-}
 
 // ---------------------------------------------------------------------------
 // PARG parser (strict PEG semantics of parsanol's portable parser)
@@ -446,13 +292,852 @@ impl std::hash::BuildHasher for FastBuild {
 
 type FastMap<K, V> = std::collections::HashMap<K, V, FastBuild>;
 
-/// Compact open-addressed memo table for `(atom_id, pos, consume_all)` keys.
-/// Replaces a general-purpose HashMap in the parser's hottest lookup path.
+const TEXT_BLOOM_WORDS: usize = 16;
+
+/// Texts whose interner identity state can affect shape transformation: the
+/// grammar's named-capture keys plus the parser's structural tags. Other
+/// matched token text never becomes a hash key, so the interner can skip
+/// recording it (the Parslet string pool's Rc payload is not observed).
+#[derive(Clone, Debug)]
+struct TrackedTexts {
+    bloom: [u64; TEXT_BLOOM_WORDS],
+    members: FastMap<String, ()>,
+    /// Subset of `members` that are named-capture keys; interning one of
+    /// these strings can make later hash keys share ids.
+    key_texts: FastMap<String, ()>,
+}
+
+impl TrackedTexts {
+    fn empty() -> Self {
+        Self {
+            bloom: [0; TEXT_BLOOM_WORDS],
+            members: FastMap::with_capacity_and_hasher(8, FastBuild),
+            key_texts: FastMap::with_capacity_and_hasher(8, FastBuild),
+        }
+    }
+
+    fn insert(&mut self, text: &str) {
+        self.members.insert(text.to_string(), ());
+        let (first, second) = bloom_bits(text);
+        self.bloom[first >> 6] |= 1u64 << (first & 63);
+        self.bloom[second >> 6] |= 1u64 << (second & 63);
+    }
+
+    fn insert_key(&mut self, text: &str) {
+        self.insert(text);
+        self.key_texts.insert(text.to_string(), ());
+    }
+
+    #[inline]
+    fn is_key_text(&self, text: &str) -> bool {
+        self.key_texts.contains_key(text)
+    }
+
+    #[inline]
+    fn contains(&self, text: &str) -> bool {
+        let (first, second) = bloom_bits(text);
+        if self.bloom[first >> 6] & (1u64 << (first & 63)) == 0 {
+            return false;
+        }
+        if self.bloom[second >> 6] & (1u64 << (second & 63)) == 0 {
+            return false;
+        }
+        self.members.contains_key(text)
+    }
+}
+
+#[inline]
+fn bloom_bits(text: &str) -> (usize, usize) {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in text.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01B3);
+    }
+    let second = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ (hash >> 29);
+    (
+        (hash as usize) & ((TEXT_BLOOM_WORDS * 64) - 1),
+        (second as usize) & ((TEXT_BLOOM_WORDS * 64) - 1),
+    )
+}
+
+/// Compiled matcher for "text-pure" atoms (entities, literals, character
+/// classes and their sequences/alternatives/repetitions). Such atoms always
+/// consume a contiguous span and the Parslet shape transform collapses them
+/// into a single input-reference node, so they can be matched directly without
+/// building per-character AST nodes or touching the PEG memo table.
+#[derive(Clone, Debug)]
+enum TextNode {
+    Str(String),
+    Class(u32),
+    Classes(Vec<u32>),
+    CharSet {
+        ascii: [u64; 2],
+        ranges: Vec<(u32, u32)>,
+    },
+    Entity(u32),
+    Seq(Vec<u32>),
+    Alt(Vec<u32>),
+    Rep {
+        body: u32,
+        min: usize,
+        max: Option<usize>,
+        maybe: bool,
+    },
+}
+
+#[derive(Clone, Debug)]
+struct TextProgram {
+    nodes: Vec<TextNode>,
+    roots: Vec<Option<u32>>,
+    done: Vec<bool>,
+    /// Atoms whose memoized result must be preserved: only atoms that can match
+    /// an empty span while carrying named/state side effects can have a memo hit
+    /// reuse a node (and its Parslet key identities) in two surviving positions.
+    need_memo: Vec<bool>,
+    named_slots: Vec<u32>,
+    named_count: usize,
+    tracked: Arc<TrackedTexts>,
+    enabled: bool,
+}
+
+impl Default for TextProgram {
+    fn default() -> Self {
+        Self {
+            nodes: Vec::new(),
+            roots: Vec::new(),
+            done: Vec::new(),
+            need_memo: Vec::new(),
+            named_slots: Vec::new(),
+            named_count: 0,
+            tracked: Arc::new(TrackedTexts::empty()),
+            enabled: false,
+        }
+    }
+}
+
+fn compute_need_memo(atoms: &[Atom]) -> Vec<bool> {
+    let count = atoms.len();
+    let mut can_empty = vec![false; count];
+    let mut has_effect = vec![false; count];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, atom) in atoms.iter().enumerate() {
+            let (empty, effect) = match atom {
+                Atom::Str(pattern) => (pattern.is_empty(), false),
+                Atom::CharClass(_) | Atom::CharSeq(_) => (false, false),
+                Atom::Entity { atom } | Atom::Scope { atom } => {
+                    (can_empty[*atom], has_effect[*atom])
+                }
+                Atom::Named { atom, .. } => (can_empty[*atom], true),
+                Atom::Capture { atom, .. } => (can_empty[*atom], true),
+                Atom::Sequence(children) => (
+                    children.is_empty() || children.iter().all(|&child| can_empty[child]),
+                    children.iter().any(|&child| has_effect[child]),
+                ),
+                Atom::Alternative(children) => (
+                    children.iter().any(|&child| can_empty[child]),
+                    children.iter().any(|&child| has_effect[child]),
+                ),
+                Atom::Repetition { atom, min, .. }
+                | Atom::LazyRepetition { atom, min, .. } => {
+                    (*min == 0, has_effect[*atom])
+                }
+                Atom::Lookahead { atom, .. } => (true, has_effect[*atom]),
+                Atom::Ignore { atom } | Atom::Trivia { atom } => (true, has_effect[*atom]),
+                Atom::LookbehindLiteral { .. }
+                | Atom::LookbehindRegex { .. }
+                | Atom::WordBoundary { .. }
+                | Atom::Cut
+                | Atom::StatePop { .. }
+                | Atom::StatePeek { .. }
+                | Atom::StateShift { .. }
+                | Atom::StateInc { .. }
+                | Atom::StateDec { .. }
+                | Atom::StateCount { .. }
+                | Atom::StateCopy { .. }
+                | Atom::StateEq { .. }
+                | Atom::StateMatch { .. } => (true, true),
+                Atom::StateSet { expr, .. } | Atom::StatePush { expr, .. } => (
+                    expr.is_none_or(|expr| can_empty[expr]),
+                    true,
+                ),
+                Atom::StateSwitch { arms, default, .. } => (
+                    arms.iter().any(|(_, arm)| can_empty[*arm])
+                        || default.is_some_and(|arm| can_empty[arm]),
+                    true,
+                ),
+            };
+            if empty && !can_empty[id] {
+                can_empty[id] = true;
+                changed = true;
+            }
+            if effect && !has_effect[id] {
+                has_effect[id] = true;
+                changed = true;
+            }
+        }
+    }
+    (0..count)
+        .map(|id| can_empty[id] && has_effect[id])
+        .collect()
+}
+
+impl TextProgram {
+    fn compile(atoms: &[Atom], char_classes: &[Vec<(u32, u32)>]) -> Self {
+        let mut tracked = TrackedTexts::empty();
+        tracked.insert("");
+        for tag in [":sequence", ":repetition", ":maybe"] {
+            tracked.insert(tag);
+        }
+        let mut collision = false;
+        for atom in atoms {
+            if let Atom::Named { name, .. } = atom {
+                if name.is_empty() || matches!(name.as_str(), ":sequence" | ":repetition" | ":maybe") {
+                    collision = true;
+                }
+                tracked.insert_key(name);
+            }
+        }
+        let mut named_slots = vec![u32::MAX; atoms.len()];
+        let mut named_count = 0usize;
+        for (id, atom) in atoms.iter().enumerate() {
+            if let Atom::Named { .. } = atom {
+                named_slots[id] = named_count as u32;
+                named_count += 1;
+            }
+        }
+        let mut program = Self {
+            nodes: Vec::new(),
+            roots: vec![None; atoms.len()],
+            done: vec![false; atoms.len()],
+            need_memo: compute_need_memo(atoms),
+            named_slots,
+            named_count,
+            tracked: Arc::new(tracked),
+            enabled: !collision,
+        };
+        if collision {
+            return program;
+        }
+        let mut visiting = vec![false; atoms.len()];
+        for id in 0..atoms.len() {
+            program.compile_atom(id, atoms, char_classes, &mut visiting);
+        }
+        program
+    }
+
+    fn compile_atom(
+        &mut self,
+        id: usize,
+        atoms: &[Atom],
+        char_classes: &[Vec<(u32, u32)>],
+        visiting: &mut [bool],
+    ) -> Option<u32> {
+        if self.done[id] {
+            return self.roots[id];
+        }
+        if let Some(existing) = self.roots[id] {
+            return Some(existing);
+        }
+        if visiting[id] {
+            return None;
+        }
+        let Some(atom) = atoms.get(id) else {
+            self.done[id] = true;
+            return None;
+        };
+        if let Atom::Entity { atom: target } = atom {
+            let placeholder = self.nodes.len() as u32;
+            self.nodes.push(TextNode::Entity(u32::MAX));
+            self.roots[id] = Some(placeholder);
+            let compiled = self.compile_atom(*target, atoms, char_classes, visiting);
+            match compiled {
+                Some(child) => {
+                    self.nodes[placeholder as usize] = TextNode::Entity(child);
+                    self.done[id] = true;
+                    Some(placeholder)
+                }
+                None => {
+                    self.roots[id] = None;
+                    self.done[id] = true;
+                    None
+                }
+            }
+        } else {
+            visiting[id] = true;
+            let compiled = match atom {
+                Atom::Str(pattern) => {
+                    let node = self.nodes.len() as u32;
+                    self.nodes.push(TextNode::Str(pattern.clone()));
+                    Some(node)
+                }
+                Atom::CharClass(class) => {
+                    let node = self.nodes.len() as u32;
+                    self.nodes.push(TextNode::Class(*class as u32));
+                    Some(node)
+                }
+                Atom::CharSeq(classes) => {
+                    let node = self.nodes.len() as u32;
+                    self.nodes
+                        .push(TextNode::Classes(classes.iter().map(|&c| c as u32).collect()));
+                    Some(node)
+                }
+                Atom::Sequence(children) => {
+                    if children.is_empty() {
+                        None
+                    } else {
+                        let mut compiled = Vec::with_capacity(children.len());
+                        let mut ok = true;
+                        for &child in children {
+                            match self.compile_atom(child, atoms, char_classes, visiting) {
+                                Some(node) => compiled.push(node),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let node = self.nodes.len() as u32;
+                            self.nodes.push(TextNode::Seq(compiled));
+                            Some(node)
+                        } else {
+                            None
+                        }
+                    }
+                }
+                Atom::Alternative(children) => {
+                    if children.is_empty() {
+                        None
+                    } else {
+                        let mut compiled = Vec::with_capacity(children.len());
+                        let mut ok = true;
+                        for &child in children {
+                            match self.compile_atom(child, atoms, char_classes, visiting) {
+                                Some(node) => compiled.push(node),
+                                None => {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        if ok {
+                            let mut visiting_chars = Vec::new();
+                            let mut merged: Vec<(u32, u32)> = Vec::new();
+                            let mut all_single = true;
+                            for &child in &compiled {
+                                match single_char_ranges(
+                                    &self.nodes,
+                                    child,
+                                    char_classes,
+                                    &mut visiting_chars,
+                                ) {
+                                    Some(mut ranges) => merged.append(&mut ranges),
+                                    None => {
+                                        all_single = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            let node = self.nodes.len() as u32;
+                            if all_single {
+                                let ranges = merge_char_ranges(merged);
+                                let ascii = ascii_from_ranges(&ranges);
+                                self.nodes.push(TextNode::CharSet { ascii, ranges });
+                            } else {
+                                self.nodes.push(TextNode::Alt(compiled));
+                            }
+                            Some(node)
+                        } else {
+                            None
+                        }
+                    }
+                }
+                Atom::Repetition {
+                    atom: body,
+                    min,
+                    max,
+                    maybe,
+                } => {
+                    if *maybe && (*max != Some(1) || *min > 1) {
+                        None
+                    } else {
+                        match self.compile_atom(*body, atoms, char_classes, visiting) {
+                            Some(body_node) => {
+                                let node = self.nodes.len() as u32;
+                                self.nodes.push(TextNode::Rep {
+                                    body: body_node,
+                                    min: *min,
+                                    max: *max,
+                                    maybe: *maybe,
+                                });
+                                Some(node)
+                            }
+                            None => None,
+                        }
+                    }
+                }
+                _ => None,
+            };
+            visiting[id] = false;
+            self.done[id] = true;
+            self.roots[id] = compiled;
+            compiled
+        }
+    }
+}
+
+fn merge_char_ranges(mut ranges: Vec<(u32, u32)>) -> Vec<(u32, u32)> {
+    ranges.sort_unstable_by_key(|&(start, end)| (start, end));
+    let mut merged: Vec<(u32, u32)> = Vec::with_capacity(ranges.len());
+    for (start, end) in ranges {
+        if let Some(last) = merged.last_mut() {
+            if start <= last.1.saturating_add(1) {
+                if end > last.1 {
+                    last.1 = end;
+                }
+                continue;
+            }
+        }
+        merged.push((start, end));
+    }
+    merged
+}
+
+fn ascii_from_ranges(ranges: &[(u32, u32)]) -> [u64; 2] {
+    let mut bits = [0u64; 2];
+    for byte in 0u8..128 {
+        let code = byte as u32;
+        let index = ranges.partition_point(|&(_, end)| end < code);
+        if index < ranges.len() && ranges[index].0 <= code {
+            bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+        }
+    }
+    bits
+}
+
+fn single_char_ranges(
+    nodes: &[TextNode],
+    node: u32,
+    char_classes: &[Vec<(u32, u32)>],
+    visiting: &mut Vec<u32>,
+) -> Option<Vec<(u32, u32)>> {
+    if visiting.contains(&node) {
+        return None;
+    }
+    match nodes.get(node as usize)? {
+        TextNode::Class(class) => char_classes.get(*class as usize).cloned(),
+        TextNode::Classes(classes) => {
+            if classes.len() != 1 {
+                return None;
+            }
+            char_classes.get(classes[0] as usize).cloned()
+        }
+        TextNode::Str(pattern) => {
+            let mut chars = pattern.chars();
+            let ch = chars.next()?;
+            if chars.next().is_some() {
+                return None;
+            }
+            Some(vec![(ch as u32, ch as u32)])
+        }
+        TextNode::CharSet { ranges, .. } => Some(ranges.clone()),
+        TextNode::Entity(child) => {
+            visiting.push(node);
+            let result = single_char_ranges(nodes, *child, char_classes, visiting);
+            visiting.pop();
+            result
+        }
+        TextNode::Seq(children) if children.len() == 1 => {
+            visiting.push(node);
+            let result = single_char_ranges(nodes, children[0], char_classes, visiting);
+            visiting.pop();
+            result
+        }
+        TextNode::Alt(children) => {
+            visiting.push(node);
+            let mut ranges = Vec::new();
+            let mut ok = true;
+            for &child in children {
+                match single_char_ranges(nodes, child, char_classes, visiting) {
+                    Some(mut child_ranges) => ranges.append(&mut child_ranges),
+                    None => {
+                        ok = false;
+                        break;
+                    }
+                }
+            }
+            visiting.pop();
+            if ok {
+                Some(merge_char_ranges(ranges))
+            } else {
+                None
+            }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn charset_end_in(
+    input: &str,
+    ascii: &[u64; 2],
+    ranges: &[(u32, u32)],
+    pos: usize,
+) -> Option<usize> {
+    let bytes = input.as_bytes();
+    if let Some(&byte) = bytes.get(pos) {
+        if byte < 128 {
+            return if (ascii[(byte >> 6) as usize] >> (byte & 63)) & 1 != 0 {
+                Some(pos + 1)
+            } else {
+                None
+            };
+        }
+    }
+    let rest = input.get(pos..)?;
+    let character = rest.chars().next()?;
+    let code = character as u32;
+    let index = ranges.partition_point(|&(_, end)| end < code);
+    if index < ranges.len() && ranges[index].0 <= code {
+        Some(pos + character.len_utf8())
+    } else {
+        None
+    }
+}
+
+/// Precomputed per-atom dispatch for `Parser::match_atom`: avoids repeated
+/// slice lookups and variant checks on the parser's hottest function. `hops`
+/// folds mode-0 entity chains into the owning atom (preserving the original
+/// recursion-depth accounting) so entity references cost no extra dispatch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DispatchKind {
+    Text(u32),
+    Entity,
+    UncachedApplied,
+    Named,
+    Sequence,
+    Alternative,
+    Repetition,
+    Uncached,
+    DynMemo,
+    Memo,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AtomDispatch {
+    kind: DispatchKind,
+    target: u32,
+    hops: u16,
+}
+
+fn compute_dispatch(
+    atoms: &[Atom],
+    memo_modes: &[u8],
+    text_roots: &[Option<u32>],
+    need_memo: &[bool],
+) -> Vec<AtomDispatch> {
+    let skip_memo = memo_modes.is_empty();
+    let base: Vec<AtomDispatch> = atoms
+        .iter()
+        .enumerate()
+        .map(|(id, atom)| {
+            let kind = if let Some(root) = text_roots.get(id).copied().flatten() {
+                DispatchKind::Text(root)
+            } else {
+                let mode = memo_modes.get(id).copied().unwrap_or(0);
+                let trivial = mode == 0
+                    && matches!(
+                        atom,
+                        Atom::Str(_) | Atom::CharClass(_) | Atom::CharSeq(_) | Atom::Cut
+                    );
+                if trivial {
+                    DispatchKind::UncachedApplied
+                } else if mode == 0 {
+                    if let Atom::Entity { .. } = atom {
+                        DispatchKind::Entity
+                    } else if skip_memo && !need_memo.get(id).copied().unwrap_or(true) {
+                        match atom {
+                            Atom::Named { .. } => DispatchKind::Named,
+                            Atom::Sequence(_) => DispatchKind::Sequence,
+                            Atom::Alternative(_) => DispatchKind::Alternative,
+                            Atom::Repetition { .. } => DispatchKind::Repetition,
+                            _ => DispatchKind::UncachedApplied,
+                        }
+                    } else {
+                        DispatchKind::Memo
+                    }
+                } else {
+                    match mode {
+                        1 => DispatchKind::DynMemo,
+                        2 => DispatchKind::Uncached,
+                        _ => DispatchKind::Memo,
+                    }
+                }
+            };
+            AtomDispatch {
+                kind,
+                target: id as u32,
+                hops: 0,
+            }
+        })
+        .collect();
+    let mut resolved = base.clone();
+    for (id, atom) in atoms.iter().enumerate() {
+        if base[id].kind != DispatchKind::Entity {
+            continue;
+        }
+        let Atom::Entity {
+            atom: first_target,
+        } = atom
+        else {
+            continue;
+        };
+        let mut target = *first_target;
+        let mut hops = 1u16;
+        let mut seen = 0usize;
+        let mut settled = false;
+        while seen < 256 {
+            seen += 1;
+            let Some(next) = base.get(target) else {
+                break;
+            };
+            match next.kind {
+                DispatchKind::Entity => {
+                    let Some(Atom::Entity {
+                        atom: next_target,
+                    }) = atoms.get(target)
+                    else {
+                        break;
+                    };
+                    target = *next_target;
+                    hops = hops.saturating_add(1);
+                }
+                _ => {
+                    resolved[id] = AtomDispatch {
+                        kind: next.kind,
+                        target: target as u32,
+                        hops,
+                    };
+                    settled = true;
+                    break;
+                }
+            }
+        }
+        if !settled {
+            resolved[id] = AtomDispatch {
+                kind: DispatchKind::Entity,
+                target: *first_target as u32,
+                hops: 1,
+            };
+        }
+    }
+    resolved
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct FirstSet {
+    ascii: [u64; 2],
+    non_ascii: bool,
+    empty: bool,
+}
+
+impl FirstSet {
+    #[inline]
+    fn excludes(&self, byte: Option<u8>) -> bool {
+        if self.empty {
+            return false;
+        }
+        match byte {
+            Some(byte) if byte < 128 => {
+                self.ascii[(byte >> 6) as usize] & (1u64 << (byte & 63)) == 0
+            }
+            Some(_) => !self.non_ascii,
+            None => false,
+        }
+    }
+
+    fn add_class(&mut self, ranges: &[(u32, u32)], ascii_class: [u64; 2]) {
+        self.ascii[0] |= ascii_class[0];
+        self.ascii[1] |= ascii_class[1];
+        if ranges.iter().any(|&(_, end)| end >= 128) {
+            self.non_ascii = true;
+        }
+    }
+}
+
+fn compute_first_sets(
+    atoms: &[Atom],
+    char_classes: &[Vec<(u32, u32)>],
+    ascii_classes: &[[u64; 2]],
+) -> Vec<FirstSet> {
+    let count = atoms.len();
+    let mut sets = vec![FirstSet::default(); count];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for (id, atom) in atoms.iter().enumerate() {
+            let mut next = FirstSet::default();
+            match atom {
+                Atom::Str(pattern) => {
+                    if pattern.is_empty() {
+                        next.empty = true;
+                    } else {
+                        let byte = pattern.as_bytes()[0];
+                        if byte < 128 {
+                            next.ascii[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+                        } else {
+                            next.non_ascii = true;
+                        }
+                    }
+                }
+                Atom::CharClass(class) => {
+                    if let (Some(ranges), Some(ascii)) = (
+                        char_classes.get(*class),
+                        ascii_classes.get(*class),
+                    ) {
+                        next.add_class(ranges, *ascii);
+                    } else {
+                        next.empty = true;
+                    }
+                }
+                Atom::CharSeq(classes) => {
+                    if let Some(&first) = classes.first() {
+                        if let (Some(ranges), Some(ascii)) = (
+                            char_classes.get(first),
+                            ascii_classes.get(first),
+                        ) {
+                            next.add_class(ranges, *ascii);
+                        } else {
+                            next.empty = true;
+                        }
+                    } else {
+                        next.empty = true;
+                    }
+                }
+                Atom::Sequence(children) => {
+                    let mut all_empty = true;
+                    for &child in children {
+                        if let Some(set) = sets.get(child) {
+                            next.ascii[0] |= set.ascii[0];
+                            next.ascii[1] |= set.ascii[1];
+                            next.non_ascii |= set.non_ascii;
+                            if set.empty {
+                                continue;
+                            }
+                        }
+                        all_empty = false;
+                        break;
+                    }
+                    if children.is_empty() {
+                        all_empty = true;
+                    }
+                    next.empty = all_empty;
+                }
+                Atom::Alternative(children) => {
+                    for &child in children {
+                        if let Some(set) = sets.get(child) {
+                            next.ascii[0] |= set.ascii[0];
+                            next.ascii[1] |= set.ascii[1];
+                            next.non_ascii |= set.non_ascii;
+                            next.empty |= set.empty;
+                        }
+                    }
+                }
+                Atom::Repetition { atom, min, .. } | Atom::LazyRepetition { atom, min, .. } => {
+                    if let Some(set) = sets.get(*atom) {
+                        next.ascii = set.ascii;
+                        next.non_ascii = set.non_ascii;
+                        next.empty = *min == 0 || set.empty;
+                    }
+                }
+                Atom::Named { atom, .. }
+                | Atom::Entity { atom }
+                | Atom::Capture { atom, .. }
+                | Atom::Scope { atom }
+                | Atom::Ignore { atom }
+                | Atom::Trivia { atom } => {
+                    if let Some(set) = sets.get(*atom) {
+                        next = *set;
+                    }
+                }
+                Atom::Lookahead { .. }
+                | Atom::LookbehindLiteral { .. }
+                | Atom::LookbehindRegex { .. }
+                | Atom::WordBoundary { .. }
+                | Atom::Cut
+                | Atom::StatePop { .. }
+                | Atom::StatePeek { .. }
+                | Atom::StateShift { .. }
+                | Atom::StateInc { .. }
+                | Atom::StateDec { .. }
+                | Atom::StateCount { .. }
+                | Atom::StateCopy { .. }
+                | Atom::StateEq { .. }
+                | Atom::StateMatch { .. } => {
+                    next.empty = true;
+                }
+                Atom::StateSet { expr, .. } | Atom::StatePush { expr, .. } => match expr {
+                    Some(expr) => {
+                        if let Some(set) = sets.get(*expr) {
+                            next = *set;
+                        }
+                    }
+                    None => next.empty = true,
+                },
+                Atom::StateSwitch { arms, default, .. } => {
+                    for (_, arm) in arms {
+                        if let Some(set) = sets.get(*arm) {
+                            next.ascii[0] |= set.ascii[0];
+                            next.ascii[1] |= set.ascii[1];
+                            next.non_ascii |= set.non_ascii;
+                            next.empty |= set.empty;
+                        }
+                    }
+                    if let Some(arm) = default {
+                        if let Some(set) = sets.get(*arm) {
+                            next.ascii[0] |= set.ascii[0];
+                            next.ascii[1] |= set.ascii[1];
+                            next.non_ascii |= set.non_ascii;
+                            next.empty |= set.empty;
+                        }
+                    }
+                }
+            }
+            if next != sets[id] {
+                sets[id] = next;
+                changed = true;
+            }
+        }
+    }
+    sets
+}
+
+// Compact open-addressed memo table for `(atom_id, pos, consume_all)` keys.
+// Replaces a general-purpose HashMap in the parser's hottest lookup path.
+thread_local! {
+    static MEMO_POOL: RefCell<Vec<(Vec<u64>, Vec<u64>)>> = const { RefCell::new(Vec::new()) };
+}
+
 struct MemoTable {
     keys: Vec<u64>,
     values: Vec<u64>,
     mask: usize,
     len: usize,
+}
+
+impl Drop for MemoTable {
+    fn drop(&mut self) {
+        let keys = std::mem::take(&mut self.keys);
+        let values = std::mem::take(&mut self.values);
+        MEMO_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push((keys, values));
+            }
+        });
+    }
 }
 
 impl MemoTable {
@@ -461,6 +1146,23 @@ impl MemoTable {
             .saturating_mul(2)
             .next_power_of_two()
             .clamp(64, 1 << 22);
+        if let Some((mut keys, mut values)) = MEMO_POOL.with(|pool| pool.borrow_mut().pop()) {
+            if keys.len() < capacity {
+                keys.resize(capacity, 0);
+                values.resize(capacity, 0);
+            } else {
+                keys.truncate(capacity);
+                values.truncate(capacity);
+                keys.fill(0);
+                values.fill(0);
+            }
+            return Self {
+                keys,
+                values,
+                mask: capacity - 1,
+                len: 0,
+            };
+        }
         Self {
             keys: vec![0; capacity],
             values: vec![0; capacity],
@@ -567,21 +1269,62 @@ type NodeId = usize;
 #[derive(Clone, Debug)]
 enum NodeData {
     Nil,
-    InputRef { offset: usize, length: usize },
+    InputRef {
+        offset: usize,
+        length: usize,
+        ops_start: u32,
+        ops_len: u32,
+    },
     Str(String),
     Array { start: u32, len: u32 },
     Hash { start: u32, len: u32 },
 }
 
+struct ArenaBuffers {
+    nodes: Vec<NodeData>,
+    array_items: Vec<NodeId>,
+    hash_pairs: Vec<(Key, NodeId)>,
+    intern_ops: Vec<(u32, u32)>,
+}
+
+thread_local! {
+    static ARENA_POOL: RefCell<Vec<ArenaBuffers>> = const { RefCell::new(Vec::new()) };
+}
+
 /// Flat arena of parse-tree nodes: memo entries and transform results are
 /// `NodeId` handles, so cache hits and tree rewrites never deep-clone nodes.
 /// Array items and hash pairs live in contiguous side arenas, avoiding a heap
-/// allocation for every sequence and named capture node.
+/// allocation for every sequence and named capture node. Buffers are recycled
+/// per thread to avoid repeated large mmap/munmap churn.
 #[derive(Default)]
 struct AstArena {
     nodes: Vec<NodeData>,
     array_items: Vec<NodeId>,
     hash_pairs: Vec<(Key, NodeId)>,
+    /// Pending parslet-transform intern operations attached to collapsed
+    /// text-match nodes; replayed when the transform visits that node.
+    intern_ops: Vec<(u32, u32)>,
+}
+
+impl Drop for AstArena {
+    fn drop(&mut self) {
+        self.nodes.clear();
+        self.array_items.clear();
+        self.hash_pairs.clear();
+        self.intern_ops.clear();
+        let buffers = ArenaBuffers {
+            nodes: std::mem::take(&mut self.nodes),
+            array_items: std::mem::take(&mut self.array_items),
+            hash_pairs: std::mem::take(&mut self.hash_pairs),
+            intern_ops: std::mem::take(&mut self.intern_ops),
+        };
+        ARENA_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(buffers);
+            }
+        });
+    }
 }
 
 impl AstArena {
@@ -594,6 +1337,54 @@ impl AstArena {
             nodes: Vec::with_capacity(capacity),
             array_items: Vec::with_capacity(capacity),
             hash_pairs: Vec::with_capacity(capacity / 4),
+            intern_ops: Vec::with_capacity(capacity / 4),
+        }
+    }
+
+    fn for_input(input_len: usize) -> Self {
+        let nodes = input_len
+            .saturating_mul(5)
+            .saturating_div(2)
+            .clamp(256, 4_000_000);
+        let items = input_len.saturating_mul(2).clamp(256, 4_000_000);
+        let pairs = input_len
+            .saturating_mul(3)
+            .saturating_div(4)
+            .clamp(64, 2_000_000);
+        let ops = input_len
+            .saturating_mul(2)
+            .saturating_div(5)
+            .clamp(32, 1_000_000);
+        if let Some(buffers) = ARENA_POOL.with(|pool| pool.borrow_mut().pop()) {
+            let mut arena = Self {
+                nodes: buffers.nodes,
+                array_items: buffers.array_items,
+                hash_pairs: buffers.hash_pairs,
+                intern_ops: buffers.intern_ops,
+            };
+            arena.ensure_capacity(nodes, items, pairs, ops);
+            return arena;
+        }
+        Self {
+            nodes: Vec::with_capacity(nodes),
+            array_items: Vec::with_capacity(items),
+            hash_pairs: Vec::with_capacity(pairs),
+            intern_ops: Vec::with_capacity(ops),
+        }
+    }
+
+    fn ensure_capacity(&mut self, nodes: usize, items: usize, pairs: usize, ops: usize) {
+        if self.nodes.capacity() < nodes {
+            self.nodes.reserve(nodes - self.nodes.len());
+        }
+        if self.array_items.capacity() < items {
+            self.array_items.reserve(items - self.array_items.len());
+        }
+        if self.hash_pairs.capacity() < pairs {
+            self.hash_pairs.reserve(pairs - self.hash_pairs.len());
+        }
+        if self.intern_ops.capacity() < ops {
+            self.intern_ops.reserve(ops - self.intern_ops.len());
         }
     }
 
@@ -661,66 +1452,138 @@ impl AstArena {
 }
 
 /// Minimal model of parsanol's `AstArena` string pool for key identity.
-#[derive(Default)]
+/// Only [`TrackedTexts`] need their pool state recorded; other matched text
+/// never becomes a hash key, so recording it would only cost memory and time.
+struct InternEntry {
+    text: Rc<str>,
+    /// `Some((id, offset))` once the text is interned with a shared identity;
+    /// `None` for text only ever stored as a hash key.
+    id_state: Option<(usize, usize)>,
+}
+
 struct Interner {
     next_id: usize,
-    input_offsets: Vec<usize>,
-    texts: FastMap<String, (Option<usize>, Rc<str>)>,
+    entries: Vec<InternEntry>,
+    by_text: FastMap<String, u32>,
+    by_ptr: FastMap<usize, u32>,
+    tracked: Arc<TrackedTexts>,
+    key_text_interned: bool,
 }
 
 impl Interner {
-    fn new() -> Self {
+    fn new(tracked: Arc<TrackedTexts>, cache_enabled: bool) -> Self {
         Self {
             next_id: 0,
-            input_offsets: Vec::with_capacity(64),
-            texts: FastMap::with_capacity_and_hasher(64, FastBuild),
+            entries: Vec::with_capacity(16),
+            by_text: FastMap::with_capacity_and_hasher(16, FastBuild),
+            by_ptr: FastMap::with_capacity_and_hasher(16, FastBuild),
+            tracked,
+            key_text_interned: !cache_enabled,
         }
     }
 
-    fn allocate(&mut self, input_offset: usize) -> usize {
+    #[inline]
+    fn allocate(&mut self) -> usize {
         let id = self.next_id;
         self.next_id += 1;
-        self.input_offsets.push(input_offset);
         id
+    }
+
+    #[inline]
+    pub(crate) fn allocate_fresh(&mut self) -> usize {
+        self.allocate()
+    }
+
+    fn lookup_index(&mut self, text: &str, ptr_hint: bool) -> u32 {
+        let ptr = text.as_ptr() as usize;
+        if ptr_hint {
+            if let Some(&index) = self.by_ptr.get(&ptr) {
+                if self.entries[index as usize].text.as_ref() == text {
+                    return index;
+                }
+            }
+        }
+        if let Some(&index) = self.by_text.get(text) {
+            if ptr_hint {
+                self.by_ptr.insert(ptr, index);
+            }
+            return index;
+        }
+        let index = self.entries.len() as u32;
+        self.entries.push(InternEntry {
+            text: Rc::from(text),
+            id_state: None,
+        });
+        self.by_text.insert(text.to_string(), index);
+        if ptr_hint {
+            self.by_ptr.insert(ptr, index);
+        }
+        index
     }
 
     /// `string_pool` entry inserted by `store_hash`: not added to the intern
     /// lookup map.
     fn store_hash_key(&mut self, text: &str) -> Key {
-        let (existing_id, cached) = match self.texts.get(text) {
-            Some((id, cached)) => (*id, Some(cached.clone())),
-            None => (None, None),
-        };
-        if let Some(cached) = cached {
-            let id = match existing_id {
-                Some(id) => id,
-                None => self.allocate(0),
-            };
+        let index = self.lookup_index(text, true);
+        let cached = self.entries[index as usize].text.clone();
+        if let Some((id, _)) = self.entries[index as usize].id_state {
             return Key { id, text: cached };
         }
-        let id = self.allocate(0);
-        let cached: Rc<str> = Rc::from(text);
-        self.texts.insert(text.to_string(), (None, cached.clone()));
+        let id = self.allocate();
         Key { id, text: cached }
     }
 
+    fn key_state(&self, text: &str) -> Option<(Option<usize>, Rc<str>)> {
+        let index = *self.by_text.get(text)?;
+        let entry = &self.entries[index as usize];
+        Some((entry.id_state.map(|(id, _)| id), entry.text.clone()))
+    }
+
     fn intern_string_index(&mut self, text: &str) -> usize {
-        if let Some((Some(id), _)) = self.texts.get(text) {
-            return *id;
+        if !self.tracked.contains(text) {
+            return usize::MAX;
         }
-        let id = self.allocate(0);
-        if let Some((slot, _)) = self.texts.get_mut(text) {
-            *slot = Some(id);
-        } else {
-            self.texts
-                .insert(text.to_string(), (Some(id), Rc::from(text)));
+        self.intern_string_index_tracked(text)
+    }
+
+    fn intern_string_index_tracked(&mut self, text: &str) -> usize {
+        let index = self.lookup_index(text, false);
+        if let Some((id, _)) = self.entries[index as usize].id_state {
+            return id;
+        }
+        let id = self.allocate();
+        self.entries[index as usize].id_state = Some((id, 0));
+        if self.tracked.is_key_text(text) {
+            self.key_text_interned = true;
         }
         id
     }
 
     fn intern_string(&mut self, arena: &mut AstArena, text: &str) -> NodeId {
-        self.intern_string_index(text);
+        if self.tracked.contains(text) {
+            self.intern_string_index_tracked(text);
+        }
         arena.alloc(NodeData::Str(text.to_string()))
+    }
+
+    /// Applies exactly the interner-state update of `intern_string_with_offset`
+    /// without allocating the (unused) transformed input-reference node.
+    fn intern_with_offset(&mut self, text: &str, offset: usize) {
+        if !self.tracked.contains(text) {
+            return;
+        }
+        let index = self.lookup_index(text, false);
+        if let Some((id, existing_offset)) = self.entries[index as usize].id_state {
+            if existing_offset == offset {
+                let _ = id;
+                return;
+            }
+        }
+        let id = self.allocate();
+        self.entries[index as usize].id_state = Some((id, offset));
+        if self.tracked.is_key_text(text) {
+            self.key_text_interned = true;
+        }
     }
 
     fn intern_string_with_offset(
@@ -729,25 +1592,18 @@ impl Interner {
         text: &str,
         offset: usize,
     ) -> NodeId {
-        if let Some((Some(id), _)) = self.texts.get(text) {
-            if self.input_offsets[*id] == offset {
-                return arena.alloc(NodeData::InputRef {
-                    offset,
-                    length: text.len(),
-                });
-            }
-        }
-        let id = self.allocate(offset);
-        if let Some((slot, _)) = self.texts.get_mut(text) {
-            *slot = Some(id);
-        } else {
-            self.texts
-                .insert(text.to_string(), (Some(id), Rc::from(text)));
-        }
+        self.intern_with_offset(text, offset);
         arena.alloc(NodeData::InputRef {
             offset,
             length: text.len(),
+            ops_start: 0,
+            ops_len: 0,
         })
+    }
+
+    #[inline]
+    fn keys_unique(&self) -> bool {
+        !self.key_text_interned
     }
 }
 
@@ -923,7 +1779,15 @@ struct Parser<'a> {
     atoms: &'a [Atom],
     memo_modes: &'a [u8],
     char_classes: &'a [Vec<(u32, u32)>],
+    ascii_classes: &'a [[u64; 2]],
     lazy_spines: &'a [Option<LazySpine>],
+    text_nodes: &'a [TextNode],
+    dispatch: &'a [AtomDispatch],
+    first_sets: &'a [FirstSet],
+    named_slots: &'a [u32],
+    named_cache: Vec<Option<(Option<usize>, Rc<str>)>>,
+    named_cache_enabled: bool,
+    text_enabled: bool,
     memo: MemoTable,
     dyn_memo: FastMap<DynMemoKey, MemoResult>,
     depth: usize,
@@ -934,34 +1798,50 @@ struct Parser<'a> {
     maybe_tag: Option<NodeId>,
     state: StateStore,
     stateful: bool,
+    item_stack: Vec<NodeId>,
+    pending_ops: Vec<(u32, u32)>,
 }
 
 impl<'a> Parser<'a> {
+    #[allow(clippy::too_many_arguments)]
     fn new(
         input: &'a str,
         atoms: &'a [Atom],
         memo_modes: &'a [u8],
         char_classes: &'a [Vec<(u32, u32)>],
+        ascii_classes: &'a [[u64; 2]],
         lazy_spines: &'a [Option<LazySpine>],
+        text: &'a TextProgram,
+        dispatch: &'a [AtomDispatch],
+        first_sets: &'a [FirstSet],
     ) -> Self {
         let memo_capacity = (input.len() / 8).clamp(64, 16_384);
-        let arena_capacity = (input.len() * 2).clamp(256, 65_536);
         Self {
             input,
             atoms,
             memo_modes,
             char_classes,
+            ascii_classes,
             lazy_spines,
+            text_nodes: &text.nodes,
+            dispatch,
+            first_sets,
+            named_slots: &text.named_slots,
+            named_cache: vec![None; text.named_count],
+            named_cache_enabled: text.enabled,
+            text_enabled: text.enabled && input.len() <= u32::MAX as usize,
             memo: MemoTable::with_capacity(memo_capacity),
             dyn_memo: FastMap::with_capacity_and_hasher(16, FastBuild),
             depth: 0,
-            interner: Interner::new(),
-            arena: AstArena::with_capacity(arena_capacity),
+            interner: Interner::new(text.tracked.clone(), text.enabled),
+            arena: AstArena::for_input(input.len()),
             sequence_tag: None,
             repetition_tag: None,
             maybe_tag: None,
             state: StateStore::default(),
             stateful: !memo_modes.is_empty(),
+            item_stack: Vec::with_capacity(32),
+            pending_ops: Vec::new(),
         }
     }
 
@@ -989,6 +1869,7 @@ impl<'a> Parser<'a> {
         if let Some(id) = cached {
             return id;
         }
+        self.interner.intern_string_index(tag);
         let id = self.arena.alloc(NodeData::Str(tag.to_string()));
         match tag {
             ":sequence" => self.sequence_tag = Some(id),
@@ -1009,41 +1890,225 @@ impl<'a> Parser<'a> {
         }
     }
 
+    #[inline]
     fn match_atom(
         &mut self,
         atom_id: usize,
         pos: usize,
         consume_all: bool,
     ) -> Result<Option<(usize, NodeId)>, Error> {
-        let mode = self.memo_mode(atom_id);
-        let trivial = mode == 0
-            && matches!(
-                self.atoms.get(atom_id),
-                Some(Atom::Str(_) | Atom::CharClass(_) | Atom::CharSeq(_) | Atom::Cut)
-            );
-        if trivial {
-            let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
-            return Ok(self.apply_consume_all(raw, consume_all));
-        }
-        if mode == 0 {
-            if let Some(Atom::Entity { atom }) = self.atoms.get(atom_id) {
-                let target = *atom;
-                self.depth += 1;
-                if self.depth > MAX_RECURSION_DEPTH {
-                    self.depth -= 1;
-                    return Err(Error::unsupported(
-                        "recursion-limit",
-                        format!("parser recursion limit {MAX_RECURSION_DEPTH} exceeded"),
-                    ));
-                }
-                let result = self.match_atom(target, pos, consume_all);
-                self.depth -= 1;
-                return result;
+        let Some(&dispatch) = self.dispatch.get(atom_id) else {
+            return Err(Error::unsupported(
+                "atom-index",
+                format!("atom index {atom_id} is out of range"),
+            ));
+        };
+        if dispatch.hops > 0 {
+            let hops = dispatch.hops as usize;
+            if self.depth + hops > MAX_RECURSION_DEPTH {
+                return Err(Error::unsupported(
+                    "recursion-limit",
+                    format!("parser recursion limit {MAX_RECURSION_DEPTH} exceeded"),
+                ));
             }
+            self.depth += hops;
+            let result = self.dispatch_match(dispatch, pos, consume_all);
+            self.depth -= hops;
+            return result;
         }
-        match mode {
-            2 => self.match_atom_uncached(atom_id, pos, consume_all),
-            1 => {
+        self.dispatch_match(dispatch, pos, consume_all)
+    }
+
+    #[inline]
+    fn dispatch_match(
+        &mut self,
+        dispatch: AtomDispatch,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        let atom_id = dispatch.target as usize;
+        match dispatch.kind {
+            DispatchKind::Text(root) => {
+                if self.text_enabled {
+                    let nodes = self.text_nodes;
+                    if let Some(node) = nodes.get(root as usize) {
+                        let simple: Option<usize> = match node {
+                            TextNode::Class(class) => {
+                                match self.class_end(*class as usize, pos) {
+                                    Some(end)
+                                        if !(consume_all && end != self.input.len()) =>
+                                    {
+                                        Some(end)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            TextNode::Str(pattern) => {
+                                match self.match_text_str(pattern, pos) {
+                                    Some(end)
+                                        if !(consume_all && end != self.input.len()) =>
+                                    {
+                                        Some(end)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            TextNode::CharSet { ascii, ranges } => {
+                                match charset_end_in(self.input, ascii, ranges, pos) {
+                                    Some(end)
+                                        if !(consume_all && end != self.input.len()) =>
+                                    {
+                                        Some(end)
+                                    }
+                                    _ => None,
+                                }
+                            }
+                            TextNode::Classes(classes) => {
+                                let mut current = pos;
+                                let mut matched = true;
+                                for &class in classes {
+                                    match self.class_end(class as usize, current) {
+                                        Some(end) => current = end,
+                                        None => {
+                                            matched = false;
+                                            break;
+                                        }
+                                    }
+                                }
+                                if matched && !(consume_all && current != self.input.len()) {
+                                    Some(current)
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => {
+                                return self.match_text_root(root, pos, consume_all);
+                            }
+                        };
+                        if let Some(end) = simple {
+                            let node = self.arena.alloc(NodeData::InputRef {
+                                offset: pos,
+                                length: end - pos,
+                                ops_start: 0,
+                                ops_len: 0,
+                            });
+                            return Ok(Some((end, node)));
+                        }
+                        return Ok(None);
+                    }
+                    return self.match_text_root(root, pos, consume_all);
+                }
+                let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                Ok(self.apply_consume_all(raw, consume_all))
+            }
+            DispatchKind::Entity => {
+                let target = dispatch.target as usize;
+                self.match_atom(target, pos, consume_all)
+            }
+            DispatchKind::Named => {
+                let atoms = self.atoms;
+                let Some(Atom::Named { name, atom }) = atoms.get(atom_id) else {
+                    let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                    return Ok(self.apply_consume_all(raw, consume_all));
+                };
+                let child = *atom;
+                match self.match_atom(child, pos, consume_all)? {
+                    Some((end, value)) => {
+                        let key = self.named_hash_key(atom_id, name);
+                        let node = self.arena.alloc_single_hash(key, value);
+                        Ok(self.apply_consume_all(Some((end, node)), consume_all))
+                    }
+                    None => Ok(None),
+                }
+            }
+            DispatchKind::Sequence => {
+                let atoms = self.atoms;
+                let Some(Atom::Sequence(children)) = atoms.get(atom_id) else {
+                    let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                    return Ok(self.apply_consume_all(raw, consume_all));
+                };
+                if children.iter().any(|&child| self.lazy_spine(child).is_some()) {
+                    let raw = self.match_sequence_lazy(children, pos, consume_all)?;
+                    return Ok(self.apply_consume_all(raw, consume_all));
+                }
+                let stack_base = self.item_stack.len();
+                let mut current = pos;
+                let mut failed = false;
+                for (index, &child) in children.iter().enumerate() {
+                    let last = index + 1 == children.len();
+                    match self.match_atom(child, current, consume_all && last) {
+                        Ok(Some((end, node))) => {
+                            self.item_stack.push(node);
+                            current = end;
+                        }
+                        Ok(None) => {
+                            failed = true;
+                            break;
+                        }
+                        Err(error) => {
+                            self.item_stack.truncate(stack_base);
+                            return Err(error);
+                        }
+                    }
+                }
+                let result = if failed {
+                    None
+                } else {
+                    let tag = self.tag_node(":sequence");
+                    let items = &self.item_stack[stack_base..];
+                    let node = self.arena.alloc_array_with_prefix(tag, items);
+                    Some((current, node))
+                };
+                self.item_stack.truncate(stack_base);
+                Ok(self.apply_consume_all(result, consume_all))
+            }
+            DispatchKind::Alternative => {
+                let atoms = self.atoms;
+                let Some(Atom::Alternative(children)) = atoms.get(atom_id) else {
+                    let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                    return Ok(self.apply_consume_all(raw, consume_all));
+                };
+                let next_byte = self.input.as_bytes().get(pos).copied();
+                for &child in children {
+                    if let Some(first) = self.first_sets.get(child).copied() {
+                        if first.excludes(next_byte) {
+                            continue;
+                        }
+                    }
+                    if let Some(value) = self.match_atom(child, pos, consume_all)? {
+                        return Ok(self.apply_consume_all(Some(value), consume_all));
+                    }
+                }
+                Ok(None)
+            }
+            DispatchKind::Repetition => {
+                let atoms = self.atoms;
+                let Some(Atom::Repetition {
+                    atom,
+                    min,
+                    max,
+                    maybe,
+                }) = atoms.get(atom_id)
+                else {
+                    let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                    return Ok(self.apply_consume_all(raw, consume_all));
+                };
+                let tag = if *maybe {
+                    RepetitionTag::Maybe
+                } else {
+                    RepetitionTag::Repetition
+                };
+                let raw = self.match_repetition(*atom, *min, *max, tag, pos, consume_all)?;
+                Ok(self.apply_consume_all(raw, consume_all))
+            }
+            DispatchKind::UncachedApplied => {
+                let raw = self.match_atom_uncached(atom_id, pos, consume_all)?;
+                Ok(self.apply_consume_all(raw, consume_all))
+            }
+            DispatchKind::Uncached => {
+                self.match_atom_uncached(atom_id, pos, consume_all)
+            }
+            DispatchKind::DynMemo => {
                 let signature = self.state.signature();
                 let key = (atom_id, pos, consume_all, signature);
                 if let Some(cached) = self.dyn_memo.get(&key).copied() {
@@ -1053,7 +2118,7 @@ impl<'a> Parser<'a> {
                 self.dyn_memo.insert(key, raw);
                 Ok(self.apply_consume_all(raw, consume_all))
             }
-            _ => {
+            DispatchKind::Memo => {
                 let key = memo_key(atom_id, pos, consume_all);
                 if let Some(cached) = self.memo.get(key) {
                     return Ok(cached);
@@ -1064,6 +2129,318 @@ impl<'a> Parser<'a> {
                 Ok(result)
             }
         }
+    }
+
+    fn match_text_root(
+        &mut self,
+        root: u32,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<(usize, NodeId)>, Error> {
+        let base = self.pending_ops.len();
+        match self.match_text_node(root, pos, consume_all) {
+            Ok(Some(end)) => {
+                let ops_start = self.arena.intern_ops.len() as u32;
+                let ops_len = (self.pending_ops.len() - base) as u32;
+                let pending = &self.pending_ops[base..];
+                self.arena.intern_ops.extend_from_slice(pending);
+                self.pending_ops.truncate(base);
+                let node = self.arena.alloc(NodeData::InputRef {
+                    offset: pos,
+                    length: end - pos,
+                    ops_start,
+                    ops_len,
+                });
+                Ok(Some((end, node)))
+            }
+            Ok(None) => {
+                self.pending_ops.truncate(base);
+                Ok(None)
+            }
+            Err(error) => {
+                self.pending_ops.truncate(base);
+                Err(error)
+            }
+        }
+    }
+
+    fn match_text_node(
+        &mut self,
+        node_id: u32,
+        pos: usize,
+        consume_all: bool,
+    ) -> Result<Option<usize>, Error> {
+        let nodes = self.text_nodes;
+        let Some(node) = nodes.get(node_id as usize) else {
+            return Ok(None);
+        };
+        let input_len = self.input.len();
+        match node {
+            TextNode::Str(pattern) => {
+                let Some(end) = self.match_text_str(pattern, pos) else {
+                    return Ok(None);
+                };
+                if consume_all && end != input_len {
+                    return Ok(None);
+                }
+                Ok(Some(end))
+            }
+            TextNode::Class(class) => {
+                let Some(end) = self.class_end(*class as usize, pos) else {
+                    return Ok(None);
+                };
+                if consume_all && end != input_len {
+                    return Ok(None);
+                }
+                Ok(Some(end))
+            }
+            TextNode::Classes(classes) => {
+                let mut current = pos;
+                for &class in classes {
+                    let Some(end) = self.class_end(class as usize, current) else {
+                        return Ok(None);
+                    };
+                    current = end;
+                }
+                if consume_all && current != input_len {
+                    return Ok(None);
+                }
+                Ok(Some(current))
+            }
+            TextNode::CharSet { ascii, ranges } => {
+                let Some(end) = charset_end_in(self.input, ascii, ranges, pos) else {
+                    return Ok(None);
+                };
+                if consume_all && end != input_len {
+                    return Ok(None);
+                }
+                Ok(Some(end))
+            }
+            TextNode::Entity(child) => {
+                self.depth += 1;
+                if self.depth > MAX_RECURSION_DEPTH {
+                    self.depth -= 1;
+                    return Err(Error::unsupported(
+                        "recursion-limit",
+                        format!("parser recursion limit {MAX_RECURSION_DEPTH} exceeded"),
+                    ));
+                }
+                let result = self.match_text_node(*child, pos, consume_all);
+                self.depth -= 1;
+                result
+            }
+            TextNode::Seq(children) => {
+                let base = self.pending_ops.len();
+                let mut current = pos;
+                for (index, &child) in children.iter().enumerate() {
+                    let last = index + 1 == children.len();
+                    let child_consume_all = consume_all && last;
+                    let matched: Result<Option<usize>, Error> = match nodes.get(child as usize) {
+                        Some(TextNode::Class(class)) => {
+                            match self.class_end(*class as usize, current) {
+                                Some(end) if !(child_consume_all && end != input_len) => {
+                                    Ok(Some(end))
+                                }
+                                _ => Ok(None),
+                            }
+                        }
+                        Some(TextNode::Str(pattern)) => {
+                            match self.match_text_str(pattern, current) {
+                                Some(end) if !(child_consume_all && end != input_len) => {
+                                    Ok(Some(end))
+                                }
+                                _ => Ok(None),
+                            }
+                        }
+                        Some(TextNode::CharSet { ascii, ranges }) => {
+                            match charset_end_in(self.input, ascii, ranges, current) {
+                                Some(end) if !(child_consume_all && end != input_len) => {
+                                    Ok(Some(end))
+                                }
+                                _ => Ok(None),
+                            }
+                        }
+                        Some(TextNode::Classes(classes)) => {
+                            let mut local = current;
+                            let mut matched = true;
+                            for &class in classes {
+                                match self.class_end(class as usize, local) {
+                                    Some(end) => local = end,
+                                    None => {
+                                        matched = false;
+                                        break;
+                                    }
+                                }
+                            }
+                            if matched && !(child_consume_all && local != input_len) {
+                                Ok(Some(local))
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                        _ => self.match_text_node(child, current, child_consume_all),
+                    };
+                    match matched {
+                        Ok(Some(end)) => current = end,
+                        Ok(None) => {
+                            self.pending_ops.truncate(base);
+                            return Ok(None);
+                        }
+                        Err(error) => {
+                            self.pending_ops.truncate(base);
+                            return Err(error);
+                        }
+                    }
+                }
+                if children.len() > 1 {
+                    self.pending_ops.push((pos as u32, current as u32));
+                }
+                Ok(Some(current))
+            }
+            TextNode::Alt(branches) => {
+                for &branch in branches {
+                    let base = self.pending_ops.len();
+                    match self.match_text_node(branch, pos, consume_all) {
+                        Ok(Some(end)) => return Ok(Some(end)),
+                        Ok(None) => self.pending_ops.truncate(base),
+                        Err(error) => {
+                            self.pending_ops.truncate(base);
+                            return Err(error);
+                        }
+                    }
+                }
+                Ok(None)
+            }
+            TextNode::Rep {
+                body,
+                min,
+                max,
+                maybe,
+            } => {
+                let base = self.pending_ops.len();
+                let mut current = pos;
+                let mut count = 0usize;
+                let fast_body = match nodes.get(*body as usize) {
+                    Some(TextNode::Class(class)) => Some((Some(*class), None)),
+                    Some(TextNode::CharSet { ascii, ranges }) => {
+                        Some((None, Some((*ascii, ranges.as_slice()))))
+                    }
+                    _ => None,
+                };
+                if let Some((class, charset)) = fast_body {
+                    while max.is_none_or(|max_count| count < max_count) {
+                        let next = if let Some(class) = class {
+                            self.class_end(class as usize, current)
+                        } else if let Some((ascii, ranges)) = charset {
+                            charset_end_in(self.input, &ascii, ranges, current)
+                        } else {
+                            None
+                        };
+                        match next {
+                            Some(end) => {
+                                let progressed = end != current;
+                                current = end;
+                                count += 1;
+                                if !progressed {
+                                    break;
+                                }
+                            }
+                            None => break,
+                        }
+                    }
+                } else {
+                    while max.is_none_or(|max_count| count < max_count) {
+                        match self.match_text_node(*body, current, false) {
+                            Ok(Some(end)) => {
+                                let progressed = end != current;
+                                current = end;
+                                count += 1;
+                                if !progressed {
+                                    break;
+                                }
+                            }
+                            Ok(None) => break,
+                            Err(error) => {
+                                self.pending_ops.truncate(base);
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                if count < *min {
+                    self.pending_ops.truncate(base);
+                    return Ok(None);
+                }
+                if consume_all && current != input_len {
+                    self.pending_ops.truncate(base);
+                    return Ok(None);
+                }
+                if !*maybe && count > 0 && current > pos {
+                    self.pending_ops.push((pos as u32, current as u32));
+                }
+                Ok(Some(current))
+            }
+        }
+    }
+
+    fn match_text_str(&self, pattern: &str, pos: usize) -> Option<usize> {
+        let bytes = self.input.as_bytes();
+        let end = pos.checked_add(pattern.len())?;
+        if end > bytes.len() || &bytes[pos..end] != pattern.as_bytes() {
+            return None;
+        }
+        Some(end)
+    }
+
+    #[inline]
+    fn class_end(&self, class_id: usize, pos: usize) -> Option<usize> {
+        let ascii = self.ascii_classes.get(class_id)?;
+        let bytes = self.input.as_bytes();
+        if let Some(&byte) = bytes.get(pos) {
+            if byte < 128 {
+                return if (ascii[(byte >> 6) as usize] >> (byte & 63)) & 1 != 0 {
+                    Some(pos + 1)
+                } else {
+                    None
+                };
+            }
+        }
+        let rest = self.input.get(pos..)?;
+        let character = rest.chars().next()?;
+        let code = character as u32;
+        let ranges = self.char_classes.get(class_id)?;
+        if ranges
+            .iter()
+            .any(|&(start, end)| start <= code && code <= end)
+        {
+            Some(pos + character.len_utf8())
+        } else {
+            None
+        }
+    }
+
+    fn named_hash_key(&mut self, atom_id: usize, name: &str) -> Key {
+        if !self.named_cache_enabled {
+            return self.interner.store_hash_key(name);
+        }
+        let slot = self.named_slots.get(atom_id).copied().unwrap_or(u32::MAX);
+        if slot == u32::MAX {
+            return self.interner.store_hash_key(name);
+        }
+        let slot = slot as usize;
+        if let Some((existing_id, cached)) = self.named_cache.get(slot).and_then(|value| value.clone())
+        {
+            let id = match existing_id {
+                Some(id) => id,
+                None => self.interner.allocate_fresh(),
+            };
+            return Key { id, text: cached };
+        }
+        let key = self.interner.store_hash_key(name);
+        if let Some(state) = self.interner.key_state(name) {
+            self.named_cache[slot] = Some(state);
+        }
+        key
     }
 
     fn match_atom_uncached(
@@ -1090,24 +2467,25 @@ impl<'a> Parser<'a> {
                 if self.stateful {
                     self.state.push_scope()?;
                 }
+                let stack_base = self.item_stack.len();
                 let outcome = (|| -> Result<Option<(usize, NodeId)>, Error> {
                     let mut current = pos;
-                    let mut items = Vec::with_capacity(atoms.len() + 1);
                     for (index, &child) in atoms.iter().enumerate() {
                         let last = index + 1 == atoms.len();
                         match self.match_atom(child, current, consume_all && last)? {
                             Some((end, node)) => {
-                                items.push(node);
+                                self.item_stack.push(node);
                                 current = end;
                             }
                             None => return Ok(None),
                         }
                     }
-                    self.interner.intern_string_index(":sequence");
                     let tag = self.tag_node(":sequence");
-                    let node = self.arena.alloc_array_with_prefix(tag, &items);
+                    let items = &self.item_stack[stack_base..];
+                    let node = self.arena.alloc_array_with_prefix(tag, items);
                     Ok(Some((current, node)))
                 })();
+                self.item_stack.truncate(stack_base);
                 if self.stateful {
                     match &outcome {
                         Ok(Some(_)) => self.state.commit_scope(),
@@ -1117,7 +2495,13 @@ impl<'a> Parser<'a> {
                 outcome
             }
             Atom::Alternative(atoms) => {
+                let next_byte = self.input.as_bytes().get(pos).copied();
                 for &child in atoms {
+                    if let Some(first) = self.first_sets.get(child).copied() {
+                        if first.excludes(next_byte) {
+                            continue;
+                        }
+                    }
                     if self.stateful {
                         self.state.push_scope()?;
                     }
@@ -1168,7 +2552,7 @@ impl<'a> Parser<'a> {
             }
             Atom::Named { name, atom } => match self.match_atom(*atom, pos, consume_all)? {
                 Some((end, value)) => {
-                    let key = self.interner.store_hash_key(name);
+                    let key = self.named_hash_key(atom_id, name);
                     let node = self.arena.alloc_single_hash(key, value);
                     Ok(Some((end, node)))
                 }
@@ -1401,6 +2785,8 @@ impl<'a> Parser<'a> {
                     let node = self.arena.alloc(NodeData::InputRef {
                         offset: pos,
                         length,
+                        ops_start: 0,
+                        ops_len: 0,
                     });
                     Ok(Some((pos + length, node)))
                 } else {
@@ -1440,14 +2826,21 @@ impl<'a> Parser<'a> {
         let node = self.arena.alloc(NodeData::InputRef {
             offset: pos,
             length: pattern.len(),
+            ops_start: 0,
+            ops_len: 0,
         });
         Some((end, node))
     }
 
     fn match_class(&mut self, class_id: usize, pos: usize) -> Option<(usize, NodeId)> {
-        let char_classes = self.char_classes;
-        let ranges = char_classes.get(class_id)?;
-        self.match_ranges(ranges, pos)
+        let end = self.class_end(class_id, pos)?;
+        let node = self.arena.alloc(NodeData::InputRef {
+            offset: pos,
+            length: end - pos,
+            ops_start: 0,
+            ops_len: 0,
+        });
+        Some((end, node))
     }
 
     fn match_ranges(&mut self, ranges: &[(u32, u32)], pos: usize) -> Option<(usize, NodeId)> {
@@ -1464,21 +2857,22 @@ impl<'a> Parser<'a> {
         let node = self.arena.alloc(NodeData::InputRef {
             offset: pos,
             length,
+            ops_start: 0,
+            ops_len: 0,
         });
         Some((pos + length, node))
     }
 
     fn match_class_seq(&mut self, classes: &[usize], pos: usize) -> Option<(usize, NodeId)> {
         let mut current = pos;
-        let char_classes = self.char_classes;
         for &class_id in classes {
-            let ranges = char_classes.get(class_id)?;
-            let (end, _) = self.match_ranges(ranges, current)?;
-            current = end;
+            current = self.class_end(class_id, current)?;
         }
         let node = self.arena.alloc(NodeData::InputRef {
             offset: pos,
             length: current - pos,
+            ops_start: 0,
+            ops_len: 0,
         });
         Some((current, node))
     }
@@ -1541,6 +2935,8 @@ impl<'a> Parser<'a> {
         let node = self.arena.alloc(NodeData::InputRef {
             offset: pos,
             length,
+            ops_start: 0,
+            ops_len: 0,
         });
         Some((pos + length, node))
     }
@@ -1580,7 +2976,7 @@ impl<'a> Parser<'a> {
         }
         let mut current = pos;
         let mut count = 0usize;
-        let mut items: Vec<NodeId> = Vec::new();
+        let stack_base = self.item_stack.len();
         while max.is_none_or(|max_count| count < max_count) {
             if self.stateful {
                 if let Err(error) = self.state.push_scope() {
@@ -1594,7 +2990,7 @@ impl<'a> Parser<'a> {
                         self.state.commit_scope();
                     }
                     let progressed = end != current;
-                    items.push(node);
+                    self.item_stack.push(node);
                     current = end;
                     count += 1;
                     if !progressed {
@@ -1608,6 +3004,7 @@ impl<'a> Parser<'a> {
                     break;
                 }
                 Err(error) => {
+                    self.item_stack.truncate(stack_base);
                     if self.stateful {
                         self.state.pop_scope();
                         self.state.pop_scope();
@@ -1617,6 +3014,7 @@ impl<'a> Parser<'a> {
             }
         }
         if count < min {
+            self.item_stack.truncate(stack_base);
             if self.stateful {
                 self.state.pop_scope();
             }
@@ -1626,19 +3024,21 @@ impl<'a> Parser<'a> {
             self.state.commit_scope();
         }
         if consume_all && current != self.input.len() {
+            self.item_stack.truncate(stack_base);
             return Ok(None);
         }
-        if tag == RepetitionTag::Maybe && items.len() == 1 {
-            let value = items.pop().expect("one item");
+        if tag == RepetitionTag::Maybe && count == 1 {
+            let value = self.item_stack.pop().expect("one item");
             return Ok(Some((current, value)));
         }
         let tag_name = match tag {
             RepetitionTag::Repetition => ":repetition",
             RepetitionTag::Maybe => ":maybe",
         };
-        self.interner.intern_string_index(tag_name);
         let tag_node = self.tag_node(tag_name);
-        let node = self.arena.alloc_array_with_prefix(tag_node, &items);
+        let items = &self.item_stack[stack_base..];
+        let node = self.arena.alloc_array_with_prefix(tag_node, items);
+        self.item_stack.truncate(stack_base);
         Ok(Some((current, node)))
     }
 
@@ -1654,7 +3054,6 @@ impl<'a> Parser<'a> {
             RepetitionTag::Repetition => ":repetition",
             RepetitionTag::Maybe => ":maybe",
         };
-        self.interner.intern_string_index(tag_name);
         let tag_node = self.tag_node(tag_name);
         self.arena.alloc_array_with_prefix(tag_node, items)
     }
@@ -1680,7 +3079,6 @@ impl<'a> Parser<'a> {
             let Some((values, end_pos)) = self.match_lazy_range(atoms, 0, pos, consume_all)? else {
                 return Ok(None);
             };
-            self.interner.intern_string_index(":sequence");
             let tag = self.tag_node(":sequence");
             let node = self.arena.alloc_array_with_prefix(tag, &values);
             Ok(Some((end_pos, node)))
@@ -1853,7 +3251,7 @@ impl<'a> Parser<'a> {
 fn is_tag_node(arena: &AstArena, node: NodeId, input: &str) -> bool {
     match arena.get(node) {
         NodeData::Str(text) => text.starts_with(':'),
-        NodeData::InputRef { offset, length } => input
+        NodeData::InputRef { offset, length, .. } => input
             .get(*offset..*offset + *length)
             .is_some_and(|text| text.starts_with(':')),
         _ => false,
@@ -1863,7 +3261,7 @@ fn is_tag_node(arena: &AstArena, node: NodeId, input: &str) -> bool {
 fn tag_equals(arena: &AstArena, node: NodeId, input: &str, expected: &str) -> bool {
     match arena.get(node) {
         NodeData::Str(text) => text == expected,
-        NodeData::InputRef { offset, length } => input
+        NodeData::InputRef { offset, length, .. } => input
             .get(*offset..*offset + *length)
             .is_some_and(|text| text == expected),
         _ => false,
@@ -1936,6 +3334,24 @@ fn to_parslet_compatible(
     to_parslet_compatible_in(node, input, false, arena, interner)
 }
 
+fn execute_input_ops(
+    arena: &AstArena,
+    interner: &mut Interner,
+    input: &str,
+    ops_start: u32,
+    ops_len: u32,
+) {
+    let start = ops_start as usize;
+    let end = start + ops_len as usize;
+    for index in start..end {
+        let (span_start, span_end) = arena.intern_ops[index];
+        let (span_start, span_end) = (span_start as usize, span_end as usize);
+        if let Some(text) = input.get(span_start..span_end) {
+            interner.intern_with_offset(text, span_start);
+        }
+    }
+}
+
 fn to_parslet_compatible_in(
     node: NodeId,
     input: &str,
@@ -1947,10 +3363,22 @@ fn to_parslet_compatible_in(
         Array(u32, u32),
         Hash(u32, u32),
     }
-    let shape = match arena.get(node) {
-        NodeData::Array { start, len } => Shape::Array(*start, *len),
-        NodeData::Hash { start, len } => Shape::Hash(*start, *len),
+    let (shape, ops_start, ops_len) = match arena.get(node) {
+        NodeData::Array { start, len } => (Some(Shape::Array(*start, *len)), 0, 0),
+        NodeData::Hash { start, len } => (Some(Shape::Hash(*start, *len)), 0, 0),
+        NodeData::InputRef {
+            ops_start,
+            ops_len,
+            ..
+        } => (None, *ops_start, *ops_len),
         _ => return node,
+    };
+    if ops_len > 0 {
+        execute_input_ops(arena, interner, input, ops_start, ops_len);
+        return node;
+    }
+    let Some(shape) = shape else {
+        return node;
     };
     match shape {
         Shape::Array(start, len) => {
@@ -1978,6 +3406,20 @@ fn to_parslet_compatible_in(
                     }
                     return interner.intern_string(arena, "");
                 }
+                if content_len <= 8 {
+                    let mut transformed = [0usize; 8];
+                    for (slot, index) in (0..content_len).enumerate() {
+                        let item = arena.array_items[content_start + index];
+                        transformed[slot] =
+                            to_parslet_compatible_in(item, input, false, arena, interner);
+                    }
+                    return flatten_repetition(
+                        &transformed[..content_len],
+                        input,
+                        arena,
+                        interner,
+                    );
+                }
                 let mut transformed_items = Vec::with_capacity(content_len);
                 for index in 0..content_len {
                     let item = arena.array_items[content_start + index];
@@ -1989,6 +3431,15 @@ fn to_parslet_compatible_in(
             }
             if first_is_tag && content_len == 0 {
                 return interner.intern_string(arena, "");
+            }
+            if content_len <= 8 {
+                let mut transformed = [0usize; 8];
+                for (slot, index) in (0..content_len).enumerate() {
+                    let item = arena.array_items[content_start + index];
+                    transformed[slot] =
+                        to_parslet_compatible_in(item, input, false, arena, interner);
+                }
+                return flatten_sequence(&transformed[..content_len], input, arena, interner);
             }
             let mut transformed_items = Vec::with_capacity(content_len);
             for index in 0..content_len {
@@ -2002,6 +3453,36 @@ fn to_parslet_compatible_in(
         Shape::Hash(start, len) => {
             let start = start as usize;
             let len = len as usize;
+            // With unique key ids (no key text was interned), wrapping a
+            // hash of input-reference values creates an observably identical
+            // hash with fresh ids; reuse the original node after replaying
+            // the collapsed-text interner operations.
+            if interner.keys_unique() && len > 0 {
+                let mut all_refs = true;
+                for index in 0..len {
+                    if !matches!(
+                        arena.get(arena.hash_pairs[start + index].1),
+                        NodeData::InputRef { .. }
+                    ) {
+                        all_refs = false;
+                        break;
+                    }
+                }
+                if all_refs {
+                    for index in 0..len {
+                        if let NodeData::InputRef {
+                            ops_start, ops_len, ..
+                        } = arena.get(arena.hash_pairs[start + index].1)
+                        {
+                            let (ops_start, ops_len) = (*ops_start, *ops_len);
+                            if ops_len > 0 {
+                                execute_input_ops(arena, interner, input, ops_start, ops_len);
+                            }
+                        }
+                    }
+                    return node;
+                }
+            }
             if len == 1 {
                 let key_text = arena.hash_pairs[start].0.text.clone();
                 let value = arena.hash_pairs[start].1;
@@ -2020,6 +3501,40 @@ fn flatten_repetition(
     arena: &mut AstArena,
     interner: &mut Interner,
 ) -> NodeId {
+    if !items.is_empty() {
+        let mut all_refs = true;
+        let mut first_offset: Option<usize> = None;
+        let mut next_expected = 0usize;
+        let mut total_len = 0usize;
+        for &item in items {
+            match arena.get(item) {
+                NodeData::InputRef { offset, length, .. } => {
+                    let (offset, length) = (*offset, *length);
+                    if first_offset.is_none() {
+                        first_offset = Some(offset);
+                        next_expected = offset;
+                    }
+                    if offset != next_expected {
+                        all_refs = false;
+                        break;
+                    }
+                    next_expected = offset + length;
+                    total_len += length;
+                }
+                _ => {
+                    all_refs = false;
+                    break;
+                }
+            }
+        }
+        if all_refs {
+            if let Some(offset) = first_offset {
+                if let Some(text) = input.get(offset..offset + total_len) {
+                    return interner.intern_string_with_offset(arena, text, offset);
+                }
+            }
+        }
+    }
     let mut flat: Vec<NodeId> = Vec::with_capacity(items.len());
     for &item in items {
         if let Some(nested) = arena.array_items(item) {
@@ -2047,7 +3562,7 @@ fn flatten_repetition(
     let mut contiguous = true;
     for &item in &flat {
         match arena.get(item) {
-            NodeData::InputRef { offset, length } => {
+            NodeData::InputRef { offset, length, .. } => {
                 let (offset, length) = (*offset, *length);
                 if first_input_offset.is_none() {
                     first_input_offset = Some(offset);
@@ -2107,6 +3622,17 @@ fn transform_single_key_hash(
     arena: &mut AstArena,
     interner: &mut Interner,
 ) -> NodeId {
+    if let NodeData::InputRef {
+        ops_start, ops_len, ..
+    } = arena.get(value)
+    {
+        let (ops_start, ops_len) = (*ops_start, *ops_len);
+        if ops_len > 0 {
+            execute_input_ops(arena, interner, input, ops_start, ops_len);
+        }
+        let stored = interner.store_hash_key(key);
+        return arena.alloc_single_hash(stored, value);
+    }
     if raw_value_is_absent_maybe(arena, value, input) {
         let nil = arena.alloc(NodeData::Nil);
         return wrap_with_key(arena, interner, key, nil);
@@ -2241,6 +3767,10 @@ fn count_keys_in_item(arena: &AstArena, item: NodeId, counts: &mut Vec<(usize, u
     }
 }
 
+thread_local! {
+    static MERGE_SCRATCH: RefCell<Vec<(Key, NodeId)>> = const { RefCell::new(Vec::new()) };
+}
+
 fn flatten_sequence(
     items: &[NodeId],
     input: &str,
@@ -2263,11 +3793,83 @@ fn flatten_sequence(
         return items[0];
     }
 
-    let mut key_counts: Vec<(usize, usize)> = Vec::new();
-    for &item in items {
-        count_keys_in_item(arena, item, &mut key_counts);
+    {
+        let mut all_refs = true;
+        let mut first_offset: Option<usize> = None;
+        let mut next_expected = 0usize;
+        let mut total_len = 0usize;
+        for &item in items {
+            match arena.get(item) {
+                NodeData::InputRef { offset, length, .. } => {
+                    let (offset, length) = (*offset, *length);
+                    if first_offset.is_none() {
+                        first_offset = Some(offset);
+                        next_expected = offset;
+                    }
+                    if offset != next_expected {
+                        all_refs = false;
+                        break;
+                    }
+                    next_expected = offset + length;
+                    total_len += length;
+                }
+                _ => {
+                    all_refs = false;
+                    break;
+                }
+            }
+        }
+        if all_refs {
+            if let Some(offset) = first_offset {
+                if let Some(text) = input.get(offset..offset + total_len) {
+                    return interner.intern_string_with_offset(arena, text, offset);
+                }
+            }
+        }
     }
-    let has_repetition = key_counts.iter().any(|&(_, count)| count > 1);
+
+    let unique_keys = interner.keys_unique();
+    let mut hash_pairs_total = 0usize;
+    let mut text_parts_total = 0usize;
+    for &item in items {
+        match arena.get(item) {
+            NodeData::Hash { len, .. } => hash_pairs_total += *len as usize,
+            NodeData::InputRef { .. } | NodeData::Str(_) => text_parts_total += 1,
+            _ => {}
+        }
+    }
+    if unique_keys && hash_pairs_total > 0 {
+        // Hashes win over text parts below, so text is neither allocated nor
+        // converted when any hash pair is present.
+        let result = MERGE_SCRATCH.with(|scratch| {
+            let mut merged = scratch.borrow_mut();
+            merged.clear();
+            if merged.capacity() < hash_pairs_total {
+                merged.reserve(hash_pairs_total);
+            }
+            for &item in items {
+                if let NodeData::Hash { start, len } = arena.get(item) {
+                    let start = *start as usize;
+                    let len = *len as usize;
+                    for index in 0..len {
+                        let (key, value) = &arena.hash_pairs[start + index];
+                        merged.push((key.clone(), *value));
+                    }
+                }
+            }
+            arena.alloc_hash(&merged)
+        });
+        return result;
+    }
+    let has_repetition = if unique_keys {
+        false
+    } else {
+        let mut key_counts: Vec<(usize, usize)> = Vec::new();
+        for &item in items {
+            count_keys_in_item(arena, item, &mut key_counts);
+        }
+        key_counts.iter().any(|&(_, count)| count > 1)
+    };
     if has_repetition {
         let mut flat_items: Vec<NodeId> = Vec::new();
         for &item in items {
@@ -2280,13 +3882,13 @@ fn flatten_sequence(
         return store_array_node(arena, &flat_items);
     }
 
-    let mut merged_hash: Vec<(Key, NodeId)> = Vec::new();
-    let mut string_parts: Vec<String> = Vec::new();
+    let mut string_parts: Vec<String> = Vec::with_capacity(text_parts_total);
     let mut first_input_offset: Option<usize> = None;
     let mut next_expected: Option<usize> = None;
     let mut contiguous = true;
     let mut hash_count = 0usize;
     let mut total_items = 0usize;
+    let mut merged_hash: Vec<(Key, NodeId)> = Vec::new();
 
     for &item in items {
         match arena.get(item) {
@@ -2295,7 +3897,9 @@ fn flatten_sequence(
                 let len = *len as usize;
                 for index in 0..len {
                     let (key, value) = &arena.hash_pairs[start + index];
-                    if let Some(position) = merged_hash
+                    if unique_keys {
+                        merged_hash.push((key.clone(), *value));
+                    } else if let Some(position) = merged_hash
                         .iter()
                         .position(|(existing, _)| existing.id == key.id)
                     {
@@ -2307,7 +3911,7 @@ fn flatten_sequence(
                 hash_count += 1;
                 total_items += 1;
             }
-            NodeData::InputRef { offset, length } => {
+            NodeData::InputRef { offset, length, .. } => {
                 let (offset, length) = (*offset, *length);
                 if first_input_offset.is_none() {
                     first_input_offset = Some(offset);
@@ -2316,13 +3920,15 @@ fn flatten_sequence(
                     contiguous = false;
                 }
                 next_expected = Some(offset + length);
-                if let Some(text) = input.get(offset..offset + length) {
-                    string_parts.push(text.to_string());
+                if hash_pairs_total == 0 {
+                    if let Some(text) = input.get(offset..offset + length) {
+                        string_parts.push(text.to_string());
+                    }
                 }
                 total_items += 1;
             }
             NodeData::Str(text) => {
-                if !text.starts_with(':') {
+                if hash_pairs_total == 0 && !text.starts_with(':') {
                     string_parts.push(text.clone());
                 }
                 total_items += 1;
@@ -2332,7 +3938,7 @@ fn flatten_sequence(
         }
     }
 
-    if hash_count == total_items && hash_count > 1 {
+    if !unique_keys && hash_count == total_items && hash_count > 1 {
         if let Some(first_key) = get_single_key(arena, items[0]) {
             let all_same_key = items
                 .iter()
@@ -2406,7 +4012,7 @@ fn is_stringlike_data(data: &NodeData) -> bool {
 
 fn stringlike_data_text(data: &NodeData, input: &str) -> (String, Option<usize>) {
     match data {
-        NodeData::InputRef { offset, length } => {
+        NodeData::InputRef { offset, length, .. } => {
             let text = input
                 .get(*offset..*offset + *length)
                 .unwrap_or("")
@@ -2418,8 +4024,17 @@ fn stringlike_data_text(data: &NodeData, input: &str) -> (String, Option<usize>)
     }
 }
 
-fn merge_hash_pairs(left: &[(Key, NodeId)], right: &[(Key, NodeId)]) -> Vec<(Key, NodeId)> {
-    let mut merged: Vec<(Key, NodeId)> = left.to_vec();
+fn merge_hash_pairs(
+    left: &[(Key, NodeId)],
+    right: &[(Key, NodeId)],
+    unique_keys: bool,
+) -> Vec<(Key, NodeId)> {
+    let mut merged: Vec<(Key, NodeId)> = Vec::with_capacity(left.len() + right.len());
+    merged.extend_from_slice(left);
+    if unique_keys {
+        merged.extend_from_slice(right);
+        return merged;
+    }
     for (key, value) in right {
         if let Some(position) = merged
             .iter()
@@ -2455,7 +4070,8 @@ fn merge_fold_ruby(
         ) => {
             let left_pairs = arena.pairs(left_start, left_len).to_vec();
             let right_pairs = arena.pairs(right_start, right_len).to_vec();
-            let merged = merge_hash_pairs(&left_pairs, &right_pairs);
+            let unique_keys = interner.keys_unique();
+            let merged = merge_hash_pairs(&left_pairs, &right_pairs, unique_keys);
             arena.alloc_hash(&merged)
         }
         (
@@ -2468,7 +4084,9 @@ fn merge_fold_ruby(
                 len: right_len,
             },
         ) => {
-            let mut items = arena.array(left_start, left_len).to_vec();
+            let mut items =
+                Vec::with_capacity(left_len as usize + right_len as usize);
+            items.extend_from_slice(arena.array(left_start, left_len));
             items.extend_from_slice(arena.array(right_start, right_len));
             arena.alloc_array(&items)
         }
@@ -2498,7 +4116,8 @@ fn merge_fold_ruby(
                 len: right_len,
             },
         ) => {
-            let mut out = arena.array(left_start, left_len).to_vec();
+            let mut out = Vec::with_capacity(left_len as usize + 1);
+            out.extend_from_slice(arena.array(left_start, left_len));
             let right_pairs = arena.pairs(right_start, right_len).to_vec();
             out.push(arena.alloc_hash(&right_pairs));
             arena.alloc_array(&out)
@@ -2520,11 +4139,11 @@ fn merge_fold_ruby(
                 let (left_text, _) = stringlike_data_text(&left_data, input);
                 let (right_text, _) = stringlike_data_text(&right_data, input);
                 let left_ref = match &left_data {
-                    NodeData::InputRef { offset, length } => Some((*offset, *length)),
+                    NodeData::InputRef { offset, length, .. } => Some((*offset, *length)),
                     _ => None,
                 };
                 let right_ref = match &right_data {
-                    NodeData::InputRef { offset, length } => Some((*offset, *length)),
+                    NodeData::InputRef { offset, length, .. } => Some((*offset, *length)),
                     _ => None,
                 };
                 return match (left_ref, right_ref) {
@@ -2559,65 +4178,267 @@ fn merge_fold_ruby(
 // Leaf extraction and tokenization
 // ---------------------------------------------------------------------------
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 struct Leaf {
     offset: usize,
     length: usize,
-    path: Rc<str>,
-    capture: Rc<str>,
+    path: u32,
+    capture: u32,
 }
 
-#[derive(Default)]
-struct PathState {
-    buf: String,
-    lens: Vec<usize>,
-    segments: Vec<Rc<str>>,
-    paths: FastMap<String, Rc<str>>,
+thread_local! {
+    static LEAF_POOL: RefCell<Vec<Vec<Leaf>>> = const { RefCell::new(Vec::new()) };
 }
 
-impl PathState {
-    fn new() -> Self {
-        Self {
-            buf: String::with_capacity(64),
-            lens: Vec::with_capacity(8),
-            segments: Vec::with_capacity(8),
-            paths: FastMap::with_capacity_and_hasher(32, FastBuild),
+struct LeafVec(Vec<Leaf>);
+
+impl LeafVec {
+    fn with_capacity(capacity: usize) -> Self {
+        if let Some(mut vec) = LEAF_POOL.with(|pool| pool.borrow_mut().pop()) {
+            if vec.capacity() < capacity {
+                vec.reserve(capacity - vec.len());
+            }
+            return Self(vec);
         }
+        Self(Vec::with_capacity(capacity))
     }
 
-    fn push_rc(&mut self, segment: Rc<str>) {
-        self.lens.push(self.buf.len());
-        if !self.buf.is_empty() {
-            self.buf.push('.');
+    fn from_vec(vec: Vec<Leaf>) -> Self {
+        Self(vec)
+    }
+}
+
+impl std::ops::Deref for LeafVec {
+    type Target = Vec<Leaf>;
+    fn deref(&self) -> &Vec<Leaf> {
+        &self.0
+    }
+}
+
+impl std::ops::DerefMut for LeafVec {
+    fn deref_mut(&mut self) -> &mut Vec<Leaf> {
+        &mut self.0
+    }
+}
+
+impl Drop for LeafVec {
+    fn drop(&mut self) {
+        self.0.clear();
+        let vec = std::mem::take(&mut self.0);
+        LEAF_POOL.with(|pool| {
+            let mut pool = pool.borrow_mut();
+            if pool.len() < 4 {
+                pool.push(vec);
+            }
+        });
+    }
+}
+
+/// Interns capture paths once per unique (parent path, capture segment) pair
+/// instead of rebuilding and hashing the dotted path string for every leaf.
+/// Binding/embed lookup tables are resolved alongside path creation so leaf
+/// classification is a pair of array reads precomputed per grammar path.
+#[derive(Clone, Copy)]
+struct PathDirectEntry {
+    parent: u32,
+    ptr: usize,
+    segment: u32,
+    path: u32,
+}
+
+const PATH_DIRECT_SLOTS: usize = 64;
+
+struct PathState<'a> {
+    spec: &'a LanguageSpec,
+    direct: [PathDirectEntry; PATH_DIRECT_SLOTS],
+    path_texts: Vec<Rc<str>>,
+    path_ids: FastMap<String, u32>,
+    path_transitions: FastMap<(u32, u32), u32>,
+    path_binding: Vec<Option<usize>>,
+    path_embed: Vec<Option<usize>>,
+    segment_texts: Vec<Rc<str>>,
+    segment_ids: FastMap<String, u32>,
+    segment_ptr_ids: FastMap<usize, u32>,
+    segment_binding: Vec<Option<usize>>,
+    segment_embed: Vec<Option<usize>>,
+    stack: Vec<(u32, u32)>,
+}
+
+impl<'a> PathState<'a> {
+    fn new(spec: &'a LanguageSpec) -> Self {
+        let mut state = Self {
+            spec,
+            direct: [PathDirectEntry {
+                parent: u32::MAX,
+                ptr: 0,
+                segment: 0,
+                path: 0,
+            }; PATH_DIRECT_SLOTS],
+            path_texts: Vec::with_capacity(16),
+            path_ids: FastMap::with_capacity_and_hasher(16, FastBuild),
+            path_transitions: FastMap::with_capacity_and_hasher(32, FastBuild),
+            path_binding: Vec::with_capacity(16),
+            path_embed: Vec::with_capacity(16),
+            segment_texts: Vec::with_capacity(16),
+            segment_ids: FastMap::with_capacity_and_hasher(16, FastBuild),
+            segment_ptr_ids: FastMap::with_capacity_and_hasher(16, FastBuild),
+            segment_binding: Vec::with_capacity(16),
+            segment_embed: Vec::with_capacity(16),
+            stack: Vec::with_capacity(8),
+        };
+        // Root path/segment id 0 represents the empty path and empty capture.
+        state.path_texts.push(Rc::from(""));
+        state.path_ids.insert(String::new(), 0);
+        state.path_binding.push(spec.path_bindings.get("").copied());
+        state.path_embed.push(spec.path_embeds.get("").copied());
+        state.segment_texts.push(Rc::from(""));
+        state.segment_ids.insert(String::new(), 0);
+        state.segment_binding.push(spec.rule_bindings.get("").copied());
+        state.segment_embed.push(spec.rule_embeds.get("").copied());
+        state
+    }
+
+    fn intern_segment(&mut self, text: &str) -> u32 {
+        if let Some(&id) = self.segment_ids.get(text) {
+            return id;
         }
-        self.buf.push_str(&segment);
-        self.segments.push(segment);
+        let id = self.segment_texts.len() as u32;
+        self.segment_ids.insert(text.to_string(), id);
+        self.segment_binding
+            .push(self.spec.rule_bindings.get(text).copied());
+        self.segment_embed
+            .push(self.spec.rule_embeds.get(text).copied());
+        self.segment_texts.push(Rc::from(text));
+        id
+    }
+
+    fn push_inner(&mut self, text: &str, ptr: Option<usize>) {
+        let ptr = ptr.unwrap_or(text.as_ptr() as usize);
+        let parent_hint = self.stack.last().map(|&(_, path)| path).unwrap_or(0);
+        let slot = ((parent_hint as u64)
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ (ptr as u64).wrapping_mul(0xC2B2_AE3D_27D4_EB4F))
+            .wrapping_shr(58) as usize
+            & (PATH_DIRECT_SLOTS - 1);
+        let entry = self.direct[slot];
+        if entry.parent == parent_hint && entry.ptr == ptr {
+            self.stack.push((entry.segment, entry.path));
+            return;
+        }
+        let cached = self.segment_ptr_ids.get(&ptr).copied();
+        let seg_id = match cached {
+            Some(id) => id,
+            None => {
+                let id = self.intern_segment(text);
+                self.segment_ptr_ids.insert(ptr, id);
+                id
+            }
+        };
+        let parent = parent_hint;
+        let transition = (parent, seg_id);
+        let path_id = match self.path_transitions.get(&transition).copied() {
+            Some(id) => id,
+            None => {
+                let joined: Rc<str> = if self.path_texts[parent as usize].is_empty() {
+                    self.segment_texts[seg_id as usize].clone()
+                } else {
+                    let parent_text = &self.path_texts[parent as usize];
+                    let segment_text = &self.segment_texts[seg_id as usize];
+                    let mut joined =
+                        String::with_capacity(parent_text.len() + 1 + segment_text.len());
+                    joined.push_str(parent_text);
+                    joined.push('.');
+                    joined.push_str(segment_text);
+                    Rc::from(joined)
+                };
+                let id = match self.path_ids.get(joined.as_ref()).copied() {
+                    Some(id) => id,
+                    None => {
+                        let id = self.path_texts.len() as u32;
+                        self.path_ids.insert(joined.to_string(), id);
+                        self.path_binding
+                            .push(self.spec.path_bindings.get(joined.as_ref()).copied());
+                        self.path_embed
+                            .push(self.spec.path_embeds.get(joined.as_ref()).copied());
+                        self.path_texts.push(joined);
+                        id
+                    }
+                };
+                self.path_transitions.insert(transition, id);
+                id
+            }
+        };
+        self.direct[slot] = PathDirectEntry {
+            parent,
+            ptr,
+            segment: seg_id,
+            path: path_id,
+        };
+        self.stack.push((seg_id, path_id));
+    }
+
+    fn push_rc(&mut self, segment: &Rc<str>) {
+        let ptr = Rc::as_ptr(segment) as *const u8 as usize;
+        self.push_inner(segment.as_ref(), Some(ptr));
     }
 
     fn push_str(&mut self, segment: &str) {
-        self.push_rc(Rc::from(segment));
+        self.push_inner(segment, None);
     }
 
     fn pop(&mut self) {
-        let len = self.lens.pop().unwrap_or(0);
-        self.buf.truncate(len);
-        self.segments.pop();
+        self.stack.pop();
     }
 
-    fn capture(&self) -> Rc<str> {
-        self.segments
-            .last()
-            .cloned()
-            .unwrap_or_else(|| Rc::from(""))
+    fn current_path(&self) -> u32 {
+        self.stack.last().map(|&(_, path)| path).unwrap_or(0)
     }
 
-    fn intern_path(&mut self) -> Rc<str> {
-        if let Some(value) = self.paths.get(self.buf.as_str()) {
-            return value.clone();
+    fn current_capture(&self) -> u32 {
+        self.stack.last().map(|&(segment, _)| segment).unwrap_or(0)
+    }
+
+    /// Lexicographic rank per interned path/capture, equivalent to comparing
+    /// the string contents directly while sorting leaves.
+    fn ranks(&self) -> (Vec<u32>, Vec<u32>) {
+        fn rank_texts(texts: &[Rc<str>]) -> Vec<u32> {
+            let mut order: Vec<u32> = (0..texts.len() as u32).collect();
+            order.sort_by(|&left, &right| {
+                texts[left as usize].cmp(&texts[right as usize])
+            });
+            let mut rank = vec![0u32; texts.len()];
+            for (position, &id) in order.iter().enumerate() {
+                rank[id as usize] = position as u32;
+            }
+            rank
         }
-        let value: Rc<str> = Rc::from(self.buf.as_str());
-        self.paths.insert(self.buf.clone(), value.clone());
-        value
+        (rank_texts(&self.path_texts), rank_texts(&self.segment_texts))
+    }
+
+    fn binding_for(&self, path: u32, capture: u32) -> (&str, &[String]) {
+        let spec = self.spec;
+        if let Some(index) = self.path_binding[path as usize] {
+            let binding = &spec.bindings[index];
+            return (binding.role.as_str(), &binding.modifiers);
+        }
+        if let Some(index) = self.segment_binding[capture as usize] {
+            let binding = &spec.bindings[index];
+            return (binding.role.as_str(), &binding.modifiers);
+        }
+        (
+            spec.defaults.role.as_str(),
+            &spec.default_binding_modifiers,
+        )
+    }
+
+    fn embed_for(&self, path: u32, capture: u32) -> Option<&EmbedSpec> {
+        let path_index = self.path_embed[path as usize];
+        let rule_index = self.segment_embed[capture as usize];
+        match (path_index, rule_index) {
+            (None, None) => None,
+            (Some(index), None) | (None, Some(index)) => self.spec.embeds.get(index),
+            (Some(path_index), Some(rule_index)) => self.spec.embeds.get(path_index.min(rule_index)),
+        }
     }
 }
 
@@ -2629,7 +4450,7 @@ fn collect_captures(
     interner: &mut Interner,
     node: NodeId,
     input: &str,
-    path: &mut PathState,
+    path: &mut PathState<'_>,
     out: &mut Vec<Leaf>,
 ) {
     match arena.get(node) {
@@ -2640,8 +4461,13 @@ fn collect_captures(
                 let key = arena.hash_pairs[start + index].0.clone();
                 let value = arena.hash_pairs[start + index].1;
                 let shaped = to_parslet_compatible(value, input, arena, interner);
-                path.push_rc(key.text);
-                collect_leaves(arena, shaped, input, path, out);
+                path.push_rc(&key.text);
+                match arena.get(shaped) {
+                    NodeData::InputRef { offset, length, .. } => {
+                        push_leaf(out, path, *offset, *length, input);
+                    }
+                    _ => collect_leaves(arena, shaped, input, path, out),
+                }
                 path.pop();
             }
         }
@@ -2660,42 +4486,98 @@ fn collect_captures(
     }
 }
 
+fn push_leaf(
+    out: &mut Vec<Leaf>,
+    path: &PathState<'_>,
+    offset: usize,
+    length: usize,
+    input: &str,
+) {
+    let value_len = input.get(offset..offset + length).map_or(0, str::len);
+    out.push(Leaf {
+        offset,
+        length: value_len,
+        path: path.current_path(),
+        capture: path.current_capture(),
+    });
+}
+
 fn collect_leaves(
     arena: &AstArena,
     node: NodeId,
     input: &str,
-    path: &mut PathState,
+    path: &mut PathState<'_>,
     out: &mut Vec<Leaf>,
 ) {
     match arena.get(node) {
-        NodeData::InputRef { offset, length } => {
-            let value_len = input.get(*offset..*offset + *length).map_or(0, str::len);
-            let leaf_path = path.intern_path();
-            let capture = path.capture();
-            out.push(Leaf {
-                offset: *offset,
-                length: value_len,
-                path: leaf_path,
-                capture,
-            });
+        NodeData::InputRef { offset, length, .. } => {
+            push_leaf(out, path, *offset, *length, input);
         }
         NodeData::Array { start, len } => {
             let start = *start as usize;
             let len = *len as usize;
             for index in 0..len {
                 let item = arena.array_items[start + index];
-                collect_leaves(arena, item, input, path, out);
+                if let NodeData::InputRef { offset, length, .. } = arena.get(item) {
+                    push_leaf(out, path, *offset, *length, input);
+                } else {
+                    collect_leaves(arena, item, input, path, out);
+                }
             }
         }
         NodeData::Hash { start, len } => {
             let start = *start as usize;
             let len = *len as usize;
             if len == 1 {
-                let key = arena.hash_pairs[start].0.text.clone();
+                let key = arena.hash_pairs[start].0.clone();
                 let value = arena.hash_pairs[start].1;
-                path.push_rc(key);
-                collect_leaves(arena, value, input, path, out);
+                path.push_rc(&key.text);
+                if let NodeData::InputRef { offset, length, .. } = arena.get(value) {
+                    push_leaf(out, path, *offset, *length, input);
+                } else {
+                    collect_leaves(arena, value, input, path, out);
+                }
                 path.pop();
+                return;
+            }
+            if len <= 16 {
+                let mut entries: [Option<(&str, NodeId)>; 16] = [None; 16];
+                let mut count = 0usize;
+                for (key, value) in arena.pairs(start as u32, len as u32) {
+                    let text: &str = &key.text;
+                    if let Some(existing) = entries[..count]
+                        .iter_mut()
+                        .find(|slot| slot.is_some_and(|(name, _)| name == text))
+                    {
+                        *existing = Some((text, *value));
+                    } else {
+                        entries[count] = Some((text, *value));
+                        count += 1;
+                    }
+                }
+                for index in 1..count {
+                    let mut cursor = index;
+                    while cursor > 0 {
+                        let left = entries[cursor - 1].expect("filled").0;
+                        let right = entries[cursor].expect("filled").0;
+                        if left <= right {
+                            break;
+                        }
+                        entries.swap(cursor - 1, cursor);
+                        cursor -= 1;
+                    }
+                }
+                for slot in &entries[..count] {
+                    let (key, value) = slot.expect("filled");
+                    path.push_str(key);
+                    match arena.get(value) {
+                        NodeData::InputRef { offset, length, .. } => {
+                            push_leaf(out, path, *offset, *length, input);
+                        }
+                        _ => collect_leaves(arena, value, input, path, out),
+                    }
+                    path.pop();
+                }
                 return;
             }
             let mut map: std::collections::BTreeMap<&str, NodeId> =
@@ -2706,7 +4588,12 @@ fn collect_leaves(
             }
             for (key, value) in map {
                 path.push_str(key);
-                collect_leaves(arena, value, input, path, out);
+                match arena.get(value) {
+                    NodeData::InputRef { offset, length, .. } => {
+                        push_leaf(out, path, *offset, *length, input);
+                    }
+                    _ => collect_leaves(arena, value, input, path, out),
+                }
                 path.pop();
             }
         }
@@ -2763,22 +4650,179 @@ impl LineIndex {
     }
 }
 
+/// Hierarchical bit coverage over input offsets: level 0 holds one bit per
+/// byte, each higher level marks non-zero words of the level below. Range
+/// overlap checks and updates run in O(log_64(input)) with no per-interval
+/// allocation or shifting.
+struct CoverageBits {
+    levels: Vec<Vec<u64>>,
+}
+
+impl CoverageBits {
+    fn new(bit_len: usize) -> Self {
+        let mut levels = Vec::new();
+        if bit_len == 0 {
+            levels.push(Vec::new());
+            return Self { levels };
+        }
+        levels.push(vec![0u64; (bit_len + 63) / 64]);
+        while levels.last().map_or(0, Vec::len) > 1 {
+            let words = levels[levels.len() - 1].len();
+            levels.push(vec![0u64; (words + 63) / 64]);
+        }
+        Self { levels }
+    }
+
+    fn range_any(&self, start: usize, end: usize) -> bool {
+        if start >= end {
+            return false;
+        }
+        any_range(&self.levels, 0, start, end)
+    }
+
+    fn set_range(&mut self, start: usize, end: usize) {
+        if start < end {
+            set_range_levels(&mut self.levels, 0, start, end);
+        }
+    }
+}
+
+#[inline]
+fn span_mask(start: usize, end: usize) -> u64 {
+    let low = start & 63;
+    let high = ((end - 1) & 63) + 1;
+    if high >= 64 {
+        !0u64 << low
+    } else {
+        ((1u64 << high) - 1) & (!0u64 << low)
+    }
+}
+
+#[inline]
+fn end_mask(end: usize) -> u64 {
+    let high = end & 63;
+    if high == 0 {
+        !0u64
+    } else {
+        (1u64 << high) - 1
+    }
+}
+
+fn any_range(levels: &[Vec<u64>], level: usize, start: usize, end: usize) -> bool {
+    let words = &levels[level];
+    let first = start >> 6;
+    let last = (end - 1) >> 6;
+    if first == last {
+        return words[first] & span_mask(start, end) != 0;
+    }
+    if words[first] >> (start & 63) != 0 {
+        return true;
+    }
+    if words[last] & end_mask(end) != 0 {
+        return true;
+    }
+    let inner_start = first + 1;
+    let inner_end = last;
+    if inner_start >= inner_end {
+        return false;
+    }
+    if level + 1 < levels.len() {
+        any_range(levels, level + 1, inner_start, inner_end)
+    } else {
+        (inner_start..inner_end).any(|index| words[index] != 0)
+    }
+}
+
+/// Sets bits in `[start, end)`, which the caller guarantees are all clear.
+fn set_range_levels(levels: &mut [Vec<u64>], level: usize, start: usize, end: usize) {
+    let words = &mut levels[level];
+    let first = start >> 6;
+    let last = (end - 1) >> 6;
+    if first == last {
+        let old = words[first];
+        words[first] = old | span_mask(start, end);
+        if old == 0 && level + 1 < levels.len() {
+            set_range_levels(levels, level + 1, first, first + 1);
+        }
+        return;
+    }
+    let old_first = words[first];
+    words[first] = old_first | (!0u64 << (start & 63));
+    let old_last = words[last];
+    words[last] = old_last | end_mask(end);
+    let middle_start = first + 1;
+    let middle_end = last;
+    for index in middle_start..middle_end {
+        words[index] = !0u64;
+    }
+    if level + 1 < levels.len() {
+        if old_first == 0 {
+            set_range_levels(levels, level + 1, first, first + 1);
+        }
+        if old_last == 0 {
+            set_range_levels(levels, level + 1, last, last + 1);
+        }
+        if middle_start < middle_end {
+            set_range_levels(levels, level + 1, middle_start, middle_end);
+        }
+    }
+}
+
 fn resolve_overlaps(
-    mut leaves: Vec<Leaf>,
+    mut leaves: LeafVec,
     input: &str,
     diagnostics: &mut Vec<Diagnostic>,
     base_offset: usize,
-) -> Vec<Leaf> {
-    leaves.sort_by(|a, b| {
-        (a.offset, a.length, &a.path, &a.capture).cmp(&(b.offset, b.length, &b.path, &b.capture))
+    path_rank: &[u32],
+    segment_rank: &[u32],
+) -> LeafVec {
+    // Common case: the leaves are pairwise disjoint (no duplicate or nested
+    // spans). Ordering by offset and verifying disjointness in one pass
+    // returns the exact same result as the shortest-span greedy algorithm
+    // (nothing can be dropped), skipping the length ordering and coverage
+    // bitset. Any zero-length, out-of-bounds, or overlapping leaf falls
+    // through to the full algorithm.
+    leaves.sort_unstable_by_key(|leaf| leaf.offset);
+    {
+        let mut disjoint = true;
+        let mut max_end = 0usize;
+        for leaf in leaves.0.iter() {
+            if leaf.length == 0 || leaf.offset + leaf.length > input.len() {
+                disjoint = false;
+                break;
+            }
+            if leaf.offset < max_end {
+                disjoint = false;
+                break;
+            }
+            max_end = leaf.offset + leaf.length;
+        }
+        if disjoint {
+            return leaves;
+        }
+    }
+    leaves.sort_unstable_by(|a, b| {
+        (
+            a.offset,
+            a.length,
+            path_rank[a.path as usize],
+            segment_rank[a.capture as usize],
+        )
+            .cmp(&(
+                b.offset,
+                b.length,
+                path_rank[b.path as usize],
+                segment_rank[b.capture as usize],
+            ))
     });
     let mut deduped: Vec<Leaf> = Vec::with_capacity(leaves.len());
-    for leaf in leaves {
+    for index in 0..leaves.len() {
+        let leaf = leaves.0[index];
         if leaf.length == 0 {
             continue;
         }
         if leaf.offset + leaf.length > input.len() {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(new_diagnostic(
                 "invalid-span",
                 "warning",
                 "parser produced a span outside the input".to_string(),
@@ -2793,24 +4837,42 @@ fn resolve_overlaps(
             deduped.push(leaf);
         }
     }
-    let mut by_length = deduped;
-    by_length.sort_by(|a, b| (a.length, a.offset, &a.path).cmp(&(b.length, b.offset, &b.path)));
-    let mut accepted: Vec<Leaf> = Vec::with_capacity(by_length.len());
-    let mut intervals: Vec<(usize, usize)> = Vec::with_capacity(by_length.len());
-    for leaf in by_length {
-        let start = leaf.offset;
-        let end = leaf.offset + leaf.length;
-        let index = intervals.partition_point(|&(interval_start, _)| interval_start < start);
-        let overlaps_prev = index > 0 && intervals[index - 1].1 > start;
-        let overlaps_next = index < intervals.len() && intervals[index].0 < end;
-        if overlaps_prev || overlaps_next {
-            continue;
+    // `deduped` is ordered by offset (then length), and after dedup every
+    // `(offset, length)` pair is unique, so stable length bucketing yields
+    // the exact `(length, offset, path)` order of the original comparison sort
+    // without sorting: within a bucket offsets stay ascending.
+    let mut bucket_index: FastMap<usize, usize> =
+        FastMap::with_capacity_and_hasher(16, FastBuild);
+    let mut buckets: Vec<(usize, Vec<Leaf>)> = Vec::new();
+    for leaf in deduped {
+        match bucket_index.get(&leaf.length).copied() {
+            Some(index) => buckets[index].1.push(leaf),
+            None => {
+                bucket_index.insert(leaf.length, buckets.len());
+                buckets.push((leaf.length, vec![leaf]));
+            }
         }
-        intervals.insert(index, (start, end));
-        accepted.push(leaf);
     }
-    accepted.sort_by_key(|a| (a.offset, a.length));
-    accepted
+    buckets.sort_unstable_by_key(|(length, _)| *length);
+    let mut accepted: Vec<Leaf> = Vec::with_capacity(leaves_estimate(&buckets));
+    let mut coverage = CoverageBits::new(input.len());
+    for (_, bucket) in buckets {
+        for leaf in bucket {
+            let start = leaf.offset;
+            let end = leaf.offset + leaf.length;
+            if coverage.range_any(start, end) {
+                continue;
+            }
+            coverage.set_range(start, end);
+            accepted.push(leaf);
+        }
+    }
+    accepted.sort_unstable_by_key(|a| (a.offset, a.length));
+    LeafVec::from_vec(accepted)
+}
+
+fn leaves_estimate(buckets: &[(usize, Vec<Leaf>)]) -> usize {
+    buckets.iter().map(|(_, bucket)| bucket.len()).sum()
 }
 
 fn push_gap(
@@ -2829,35 +4891,17 @@ fn push_gap(
     let Some(text) = input.get(start..end) else {
         return;
     };
-    let mut runs: Vec<(usize, usize, bool)> = Vec::new();
+    let mut recovered_modifiers: Option<Vec<String>> = None;
     let mut run_start = 0usize;
     let mut run_whitespace: Option<bool> = None;
-    for (index, character) in text.char_indices() {
-        let whitespace = character.is_whitespace();
-        match run_whitespace {
-            None => run_whitespace = Some(whitespace),
-            Some(current) if current != whitespace => {
-                runs.push((run_start, index, current));
-                run_start = index;
-                run_whitespace = Some(whitespace);
-            }
-            _ => {}
-        }
-    }
-    runs.push((run_start, text.len(), run_whitespace.unwrap_or(false)));
-
-    let recovered_modifiers: Vec<String> = {
-        let mut modifiers = defaults.modifiers.clone();
-        if !modifiers.iter().any(|value| value == "recovered") {
-            modifiers.push("recovered".to_string());
-            modifiers.sort();
-        }
-        modifiers
-    };
-
-    for (run_start, run_end, whitespace) in runs {
+    let push_run = |out: &mut Vec<WorkToken>,
+                        diagnostics: &mut Vec<Diagnostic>,
+                        recovered_modifiers: &mut Option<Vec<String>>,
+                        run_start: usize,
+                        run_end: usize,
+                        whitespace: bool| {
         if run_end <= run_start {
-            continue;
+            return;
         }
         let (role, modifiers): (&str, Vec<String>) = if whitespace {
             (
@@ -2875,7 +4919,15 @@ fn push_gap(
             });
             (defaults.unparsed_role.as_str(), defaults.modifiers.clone())
         } else {
-            (defaults.invalid_role.as_str(), recovered_modifiers.clone())
+            let recovered = recovered_modifiers.get_or_insert_with(|| {
+                let mut modifiers = defaults.modifiers.clone();
+                if !modifiers.iter().any(|value| value == "recovered") {
+                    modifiers.push("recovered".to_string());
+                    modifiers.sort();
+                }
+                modifiers
+            });
+            (defaults.invalid_role.as_str(), recovered.clone())
         };
         out.push(WorkToken {
             offset: start + run_start + base_offset,
@@ -2884,7 +4936,34 @@ fn push_gap(
             modifiers,
             language: None,
         });
+    };
+    for (index, character) in text.char_indices() {
+        let whitespace = character.is_whitespace();
+        match run_whitespace {
+            None => run_whitespace = Some(whitespace),
+            Some(current) if current != whitespace => {
+                push_run(
+                    out,
+                    diagnostics,
+                    &mut recovered_modifiers,
+                    run_start,
+                    index,
+                    current,
+                );
+                run_start = index;
+                run_whitespace = Some(whitespace);
+            }
+            _ => {}
+        }
     }
+    push_run(
+        out,
+        diagnostics,
+        &mut recovered_modifiers,
+        run_start,
+        text.len(),
+        run_whitespace.unwrap_or(false),
+    );
 }
 
 fn resolve_and_order(
@@ -2893,12 +4972,37 @@ fn resolve_and_order(
     diagnostics: &mut Vec<Diagnostic>,
 ) -> Vec<WorkToken> {
     let _ = input;
-    work.sort_by(|a, b| (a.offset, a.length, &a.role).cmp(&(b.offset, b.length, &b.role)));
+    let mut ordered = true;
+    for pair in work.windows(2) {
+        if (pair[0].offset, pair[0].length, &pair[0].role)
+            > (pair[1].offset, pair[1].length, &pair[1].role)
+        {
+            ordered = false;
+            break;
+        }
+    }
+    if !ordered {
+        work.sort_by(|a, b| (a.offset, a.length, &a.role).cmp(&(b.offset, b.length, &b.role)));
+    }
+    {
+        let mut cursor = 0usize;
+        let mut contiguous = true;
+        for token in &work {
+            if token.offset != cursor {
+                contiguous = false;
+                break;
+            }
+            cursor = token.offset + token.length;
+        }
+        if contiguous {
+            return work;
+        }
+    }
     let mut cursor = 0usize;
     let mut ordered = Vec::with_capacity(work.len());
     for token in work {
         if token.offset < cursor {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(new_diagnostic(
                 "overlapping-token",
                 "warning",
                 "overlapping token dropped".to_string(),
@@ -2928,7 +5032,7 @@ fn delegate(
 ) -> Result<Option<Vec<WorkToken>>, Error> {
     let next_depth = depth + 1;
     if next_depth > embed.max_depth || stack.iter().any(|value| value == &embed.language) {
-        diagnostics.push(Diagnostic::new(
+        diagnostics.push(new_diagnostic(
             "embedded-depth-limit",
             "warning",
             format!(
@@ -2940,7 +5044,7 @@ fn delegate(
         return Ok(None);
     }
     if plan.language(&embed.language).is_none() {
-        diagnostics.push(Diagnostic::new(
+        diagnostics.push(new_diagnostic(
             "embedded-language-missing",
             "warning",
             format!("embedded language {} is not loaded", embed.language),
@@ -2975,7 +5079,7 @@ fn delegate(
         }
         Err(error) if error.is_parse_recovery() => Err(error),
         Err(error) => {
-            diagnostics.push(Diagnostic::new(
+            diagnostics.push(new_diagnostic(
                 "embedded-parse-failed",
                 "warning",
                 error.to_string(),
@@ -3003,7 +5107,11 @@ fn tokenize_region(
         &entry.atoms,
         &entry.memo_modes,
         &plan.char_classes,
+        &plan.ascii_classes,
         &entry.lazy_spines,
+        &entry.text,
+        &entry.dispatch,
+        &entry.first_sets,
     );
     let parse_timer = profile.is_some().then(PhaseTimer::start);
     let raw = parser.parse(entry.root)?;
@@ -3011,8 +5119,13 @@ fn tokenize_region(
         accum.parse_ns += timer.elapsed_ns();
     }
     let binding_timer = profile.is_some().then(PhaseTimer::start);
-    let mut arena = parser.arena;
-    let mut interner = parser.interner;
+    // Destructure to release the PEG memo tables and scratch state before the
+    // shape transform and leaf extraction run.
+    let Parser {
+        mut arena,
+        mut interner,
+        ..
+    } = parser;
     let Some(raw) = raw else {
         return Err(Error::unsupported(
             "parse-recovery",
@@ -3022,8 +5135,8 @@ fn tokenize_region(
             ),
         ));
     };
-    let mut leaves = Vec::new();
-    let mut path = PathState::new();
+    let mut leaves = LeafVec::with_capacity(input.len().saturating_mul(3) / 4 + 64);
+    let mut path = PathState::new(spec);
     collect_captures(
         &mut arena,
         &mut interner,
@@ -3032,12 +5145,22 @@ fn tokenize_region(
         &mut path,
         &mut leaves,
     );
-    let accepted = resolve_overlaps(leaves, input, diagnostics, base_offset);
+    let (path_rank, segment_rank) = path.ranks();
+    let accepted = resolve_overlaps(
+        leaves,
+        input,
+        diagnostics,
+        base_offset,
+        &path_rank,
+        &segment_rank,
+    );
 
-    let mut work: Vec<WorkToken> = Vec::new();
+    let mut work: Vec<WorkToken> =
+        Vec::with_capacity(accepted.len() + input.len() / 6 + 16);
     let mut covered_until = 0usize;
     let defaults = &spec.defaults;
-    for leaf in accepted {
+    for leaf_index in 0..accepted.len() {
+        let leaf = accepted[leaf_index];
         if leaf.offset > covered_until {
             push_gap(
                 &mut work,
@@ -3050,7 +5173,7 @@ fn tokenize_region(
                 diagnostics,
             );
         }
-        let (role, binding_modifiers) = spec.resolve_binding(&leaf.path, &leaf.capture);
+        let (role, binding_modifiers) = path.binding_for(leaf.path, leaf.capture);
         let token = WorkToken {
             offset: leaf.offset + base_offset,
             length: leaf.length,
@@ -3058,7 +5181,7 @@ fn tokenize_region(
             modifiers: binding_modifiers.to_vec(),
             language: None,
         };
-        if let Some(embed) = spec.resolve_embed(&leaf.path, &leaf.capture) {
+        if let Some(embed) = path.embed_for(leaf.path, leaf.capture) {
             if let Some(replacement) = delegate(
                 plan,
                 embed,
@@ -3090,6 +5213,9 @@ fn tokenize_region(
             diagnostics,
         );
     }
+    drop(path);
+    drop(arena);
+    drop(interner);
     if let (Some(accum), Some(timer)) = (profile.as_deref_mut(), binding_timer) {
         accum.binding_ns += timer.elapsed_ns();
     }
@@ -3159,6 +5285,8 @@ pub struct CompiledPlan {
     pub languages: Vec<LanguageSpec>,
     #[serde(skip)]
     language_index: FastMap<String, usize>,
+    #[serde(skip)]
+    ascii_classes: Vec<[u64; 2]>,
     pub checksum: String,
 }
 
@@ -3215,6 +5343,23 @@ impl CompiledPlan {
     }
 
     fn finalize(&mut self) -> Result<(), String> {
+        self.ascii_classes = self
+            .char_classes
+            .iter()
+            .map(|ranges| {
+                let mut bits = [0u64; 2];
+                for byte in 0u8..128 {
+                    let code = byte as u32;
+                    if ranges
+                        .iter()
+                        .any(|&(start, end)| start <= code && code <= end)
+                    {
+                        bits[(byte >> 6) as usize] |= 1u64 << (byte & 63);
+                    }
+                }
+                bits
+            })
+            .collect();
         if self.main_language.is_empty() {
             return Err("compiled plan main_language is empty".to_string());
         }
@@ -3283,6 +5428,18 @@ impl CompiledPlan {
                     .enumerate()
                     .map(|(id, _)| lazy_spine_for(&entry.atoms, id))
                     .collect();
+                entry.text = TextProgram::compile(&entry.atoms, &self.char_classes);
+                entry.dispatch = compute_dispatch(
+                    &entry.atoms,
+                    &entry.memo_modes,
+                    &entry.text.roots,
+                    &entry.text.need_memo,
+                );
+                entry.first_sets = compute_first_sets(
+                    &entry.atoms,
+                    &self.char_classes,
+                    &self.ascii_classes,
+                );
             }
             if !entry_names.contains(&language.default_entry) {
                 return Err(format!(
@@ -3499,25 +5656,50 @@ impl CompiledPlan {
             profile,
         )?;
         let ordered = resolve_and_order(work, input, &mut diagnostics);
-        let index = LineIndex::new(input);
+        let ascii = input.is_ascii();
         let mut tokens = Vec::with_capacity(ordered.len());
+        let mut scan = 0usize;
+        let mut line = 0usize;
+        let mut line_start = 0usize;
         for raw in ordered {
-            let position = index.position_of(input, raw.offset);
+            let mut offset = raw.offset.min(input.len());
+            while offset > 0 && !input.is_char_boundary(offset) {
+                offset -= 1;
+            }
+            if offset > scan {
+                for (index, byte) in input.as_bytes()[scan..offset].iter().enumerate() {
+                    if *byte == b'\n' {
+                        line += 1;
+                        line_start = scan + index + 1;
+                    }
+                }
+                scan = offset;
+            }
+            let column = if ascii {
+                offset - line_start
+            } else {
+                input
+                    .get(line_start..offset)
+                    .map_or(0, |text| text.chars().count())
+            };
             tokens.push(Token {
                 offset: raw.offset,
                 length: raw.length,
-                line: position.0 + 1,
-                column: position.1 + 1,
+                line: line + 1,
+                column: column + 1,
                 role: raw.role,
                 modifiers: raw.modifiers,
                 language: raw.language,
             });
         }
-        for diagnostic in &mut diagnostics {
-            if let Some(offset) = diagnostic.offset {
-                let position = index.position_of(input, offset);
-                diagnostic.line = Some(position.0 + 1);
-                diagnostic.column = Some(position.1 + 1);
+        if !diagnostics.is_empty() {
+            let index = LineIndex::new(input);
+            for diagnostic in &mut diagnostics {
+                if let Some(offset) = diagnostic.offset {
+                    let position = index.position_of(input, offset);
+                    diagnostic.line = Some(position.0 + 1);
+                    diagnostic.column = Some(position.1 + 1);
+                }
             }
         }
         Ok(TokenStream {
@@ -3828,6 +6010,12 @@ pub struct EntrySpec {
     pub memo_modes: Vec<u8>,
     #[serde(skip)]
     lazy_spines: Vec<Option<LazySpine>>,
+    #[serde(skip)]
+    text: TextProgram,
+    #[serde(skip)]
+    dispatch: Vec<AtomDispatch>,
+    #[serde(skip)]
+    first_sets: Vec<FirstSet>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
