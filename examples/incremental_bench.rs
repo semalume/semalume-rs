@@ -37,6 +37,25 @@ fn round4(value: f64) -> f64 {
     (value * 10000.0).round() / 10000.0
 }
 
+fn percentile(sorted: &[f64], fraction: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let rank = ((fraction * (sorted.len() - 1) as f64).round() as usize).min(sorted.len() - 1);
+    sorted[rank]
+}
+
+fn latency_percentiles(values: &mut [f64]) -> serde_json::Value {
+    let median_value = median(values);
+    json!({
+        "p50": round4(median_value),
+        "p95": round4(percentile(values, 0.95)),
+        "p99": round4(percentile(values, 0.99)),
+        "min": round4(values.first().copied().unwrap_or(0.0)),
+        "max": round4(values.last().copied().unwrap_or(0.0)),
+    })
+}
+
 fn load_lexicon(grammar: &str, classification: &str, language: &str) -> Lexicon {
     let mut lexicon = Lexicon::new();
     lexicon
@@ -196,6 +215,15 @@ fn main() {
     let full_tokenize_ms = median(&mut full_tokenize);
     let full_open_ms = median(&mut full_open);
     let incremental_change_ms = median(&mut incremental_change);
+    let incremental_cst_ms = median(&mut incremental_cst);
+    let semantic_delta_ms = median(&mut delta_times);
+    let latency_ms = json!({
+        "full_tokenize": latency_percentiles(&mut full_tokenize),
+        "full_open": latency_percentiles(&mut full_open),
+        "incremental_change": latency_percentiles(&mut incremental_change),
+        "incremental_cst": latency_percentiles(&mut incremental_cst),
+        "semantic_delta": latency_percentiles(&mut delta_times),
+    });
     let output = json!({
         "language": language,
         "input_bytes": text.len(),
@@ -204,12 +232,13 @@ fn main() {
         "full_tokenize_ms": round4(full_tokenize_ms),
         "full_open_ms": round4(full_open_ms),
         "incremental_change_ms": round4(incremental_change_ms),
-        "incremental_cst_ms": round4(median(&mut incremental_cst)),
+        "incremental_cst_ms": round4(incremental_cst_ms),
         "change_speedup_vs_full_tokenize": round2(full_tokenize_ms / incremental_change_ms.max(0.000001)),
         "change_speedup_vs_full_open": round2(full_open_ms / incremental_change_ms.max(0.000001)),
         "diagnostics_miss_ms": round4(diagnostics_miss_ms),
         "diagnostics_hit_ms": round4(diagnostics_hit_ms),
-        "semantic_delta_ms": round4(median(&mut delta_times)),
+        "semantic_delta_ms": round4(semantic_delta_ms),
+        "latency_ms": latency_ms,
         "engine_stats": stats,
         "tree_sitter_baseline": tree_sitter_baseline,
     });
