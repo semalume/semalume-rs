@@ -84,10 +84,10 @@ impl Selector {
 
     fn matches(&self, node: &CstNode) -> bool {
         let path = node.path.as_deref().unwrap_or("");
-        if !self.capture.is_empty() && !self.capture.iter().any(|value| value == &node.kind) {
+        if !self.capture.is_empty() && !self.capture.iter().any(|value| value.as_str() == node.kind.as_ref()) {
             return false;
         }
-        if !self.kind.is_empty() && !self.kind.iter().any(|value| value == &node.kind) {
+        if !self.kind.is_empty() && !self.kind.iter().any(|value| value.as_str() == node.kind.as_ref()) {
             return false;
         }
         if !self.role.is_empty()
@@ -408,7 +408,7 @@ impl<'a> Evaluator<'a> {
                 node.children.is_empty()
                     && !node.trivia
                     && !node.recovery
-                    && !matches!(node.kind.as_str(), "trivia" | "recovery" | "unparsed")
+                    && !matches!(node.kind.as_ref(), "trivia" | "recovery" | "unparsed")
                     && !matches!(
                         node.role.as_deref(),
                         Some("whitespace") | Some("unparsed") | Some("invalid")
@@ -477,7 +477,7 @@ impl<'a> Evaluator<'a> {
                 if index == exclude
                     || node.trivia
                     || node.recovery
-                    || matches!(node.kind.as_str(), "trivia" | "recovery" | "unparsed")
+                    || matches!(node.kind.as_ref(), "trivia" | "recovery" | "unparsed")
                     || matches!(
                         node.role.as_deref(),
                         Some("whitespace") | Some("unparsed") | Some("invalid")

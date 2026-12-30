@@ -574,7 +574,7 @@ impl McpServer {
                 })),
                 _ => {
                     let mut kinds: Vec<String> =
-                        tree.nodes.iter().map(|node| node.kind.clone()).collect();
+                        tree.nodes.iter().map(|node| node.kind.to_string()).collect();
                     kinds.sort();
                     kinds.dedup();
                     Ok(json!({
