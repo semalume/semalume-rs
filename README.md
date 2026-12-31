@@ -65,12 +65,23 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   and stored-ZIP `.docx`), editor semantic-token descriptor.
 - `semantic_index` — scope-aware workspace semantic index over `uri -> (language, text)`
   documents tokenized with the shared `Lexicon`: lexical scopes from delimiter pairs (default
-  `{}`, declarative `SemanticOverlay` JSON for scope pairs and extra definition/reference
-  roles), innermost-visible definition resolution (shadowing, sibling-scope isolation,
-  cross-document fallback), cross-document symbol identity for same-name/same-depth
-  definitions, scope-aware `definition`/`references`/`rename`/`rename_edits`, workspace
-  `symbols`, SCIP-style JSON export (distinct ids for shadowed symbols) and LSIF 0.4 producer
-  graph export (`export_lsif`; CLI `index --format scip|lsif`).
+  `{}`, declarative `SemanticOverlay` JSON for scope pairs, extra definition/reference/import/
+  export role prefixes, role-prefix symbol-kind overrides, and lossless-CST selector rules
+  with `capture`/`path`/`kind`/`role`/`exclude_paths`), innermost-visible definition resolution
+  (shadowing, sibling-scope isolation, cross-document fallback), cross-document symbol identity
+  for same-name/same-depth definitions, scope-aware `definition`/`references`/`rename`/
+  `rename_edits`, workspace `symbols`, SCIP-style JSON export (distinct ids for shadowed
+  symbols) and LSIF 0.4 producer graph export (`export_lsif`; CLI `index --format scip|lsif`).
+- `semantic_overlay` — sealed semantic-overlay artifacts (`*.smlo.json`, kind
+  `semalume.semantic-overlay`, schema `1.0.0`) carrying a `SemanticOverlay` paired with
+  `grammar_checksum` and `semantics_checksum`. `Lexicon::load_semantic_overlay` /
+  `load_semantic_overlay_from_json` verify the envelope checksum and artifact pairing;
+  `<id>.smlo.json` siblings next to the classification artifact are auto-discovered by
+  `Lexicon::load_language_with_embedded`, and `SemanticIndex::new` inherits every overlay
+  attached to the lexicon (LSP/SMP/MCP/index). Initial priority-language overlays live in
+  `examples/overlays/{json,javascript,python,ruby}.smlo.json`; `--overlay O` (CLI) and the
+  workspace manifest `overlay` field attach an overlay explicitly, and `validate --overlay O`
+  checks the artifact.
 - `lsp_bridge` — deterministic SMLS-role/modifier -> LSP semantic-token legend
   bridge (`LegendMapping`, `map_role`, `map_role_with_vocabulary`,
   `legend_metadata`, `unmapped_modifiers`): maps every SML/6 role to the
@@ -141,7 +152,7 @@ to resolve and verify artifacts from a shared bundle/cache instead of explicit p
 
 `lsp --workspace FILE` serves multiple languages from one JSON manifest
 (`kind: semalume.workspace`): each entry names `id`, `grammar`,
-`classification`, optional `entry`, `lint`, `extensions`, and `filenames`.
+`classification`, optional `entry`, `lint`, `overlay`, `extensions`, and `filenames`.
 Requests are routed by document URI/language across per-language engines, with
 workspace symbol aggregation and optional per-language semantic-index cache
 snapshots via the manifest's `index_cache` path. The workspace server scans
@@ -152,6 +163,8 @@ the same persistence for the single-language mode.
 
 `--lint L` loads a compiled `semalume.semantic-lint` profile (`*.smll.json`) and wires its rule
 diagnostics into `lint`, LSP push/pull diagnostics, and SMP `smp/diagnostics`/`smp/open` responses.
+`--overlay O` loads a sealed `semalume.semantic-overlay` artifact (`*.smlo.json`) paired with the
+loaded grammar/semantics checksums and attaches it to `Lexicon`, `SemanticIndex`, LSP/SMP/MCP.
 
 Embedded languages declared in a compiled semantics package are auto-loaded from sibling language
 directories next to `--classification` (the compiled `*.smls.json` semantics package).

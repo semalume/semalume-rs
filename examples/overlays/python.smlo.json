@@ -1,0 +1,33 @@
+{
+  "checksum": "sha256:2b78ecbbda33ae45a8305dc226b428858ed27edeea1248889a5c167780f97435",
+  "description": "Initial declarative scope and symbol-kind overlay for python.",
+  "grammar_checksum": "sha256:cbe3604393aa64df01c1200d284c918462bf7bacef1b8f1fa4b743b643d5136f",
+  "kind": "semalume.semantic-overlay",
+  "language": "python",
+  "overlay": {
+    "scopes": [
+      {
+        "close": "}",
+        "open": "{"
+      },
+      {
+        "close": "]",
+        "open": "["
+      },
+      {
+        "close": ")",
+        "open": "("
+      }
+    ],
+    "symbol_kinds": {
+      "entity.name.builtin": "variable",
+      "entity.name.class": "class",
+      "entity.name.function": "function",
+      "entity.name.namespace": "namespace",
+      "entity.name.other": "variable"
+    }
+  },
+  "schema_version": "1.0.0",
+  "semantics_checksum": "sha256:96e08dd795a7cfc3eeba1f43001de4214b6f9a3771de6846ea38c6da038fcc51",
+  "title": "python semantic overlay"
+}

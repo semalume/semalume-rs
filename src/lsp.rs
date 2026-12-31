@@ -2375,6 +2375,13 @@ impl WorkspaceState {
                         io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
                     })?;
             }
+            if let Some(overlay) = &language.overlay {
+                lexicon
+                    .load_semantic_overlay(&language.id, overlay)
+                    .map_err(|error| {
+                        io::Error::new(io::ErrorKind::InvalidInput, error.to_string())
+                    })?;
+            }
             let cache = manifest.index_cache_for(&language.id);
             states.push(LspState::new(
                 lexicon,
@@ -2977,6 +2984,7 @@ mod tests {
                     compiled: None,
                     entry: None,
                     lint: None,
+                    overlay: None,
                     extensions: vec![".json".to_string()],
                     filenames: Vec::new(),
                 },
@@ -2987,6 +2995,7 @@ mod tests {
                     compiled: None,
                     entry: None,
                     lint: None,
+                    overlay: None,
                     extensions: vec![".rb".to_string()],
                     filenames: Vec::new(),
                 },
@@ -3152,6 +3161,7 @@ mod tests {
                 compiled: None,
                 entry: None,
                 lint: None,
+                overlay: None,
                 extensions: vec![".json".to_string()],
                 filenames: Vec::new(),
             }],

@@ -1,0 +1,36 @@
+{
+  "checksum": "sha256:521a38e78b282174c47c5b2d628f9b1e6af1ac85d6f0d8b4cccd9d2995501fe6",
+  "description": "Initial declarative scope and symbol-kind overlay for ruby.",
+  "grammar_checksum": "sha256:779c7e98b378888272bc522d98a20d4d67518b9aebc4a1cab08a87452b14c91a",
+  "kind": "semalume.semantic-overlay",
+  "language": "ruby",
+  "overlay": {
+    "scopes": [
+      {
+        "close": "}",
+        "open": "{"
+      },
+      {
+        "close": "]",
+        "open": "["
+      },
+      {
+        "close": ")",
+        "open": "("
+      }
+    ],
+    "symbol_kinds": {
+      "entity.name": "variable",
+      "entity.name.class": "class",
+      "entity.name.constant": "constant",
+      "entity.name.function": "function",
+      "entity.name.namespace": "namespace",
+      "entity.name.variable.class": "variable",
+      "entity.name.variable.global": "variable",
+      "entity.name.variable.instance": "variable"
+    }
+  },
+  "schema_version": "1.0.0",
+  "semantics_checksum": "sha256:bf958059ff4359756a68ea00af13b9d2a8253afda1c210c77428a858101763cd",
+  "title": "ruby semantic overlay"
+}

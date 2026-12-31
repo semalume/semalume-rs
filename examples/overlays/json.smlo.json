@@ -1,0 +1,25 @@
+{
+  "checksum": "sha256:a1ba7a644bb204478bf54d33fd594f2252007df933943c70ecc39de893ce959f",
+  "description": "Initial declarative scope and symbol-kind overlay for json.",
+  "grammar_checksum": "sha256:8f94414ebc24ae244a2402e653255afed8f3f12356bb3ad62f0bf946cadef97a",
+  "kind": "semalume.semantic-overlay",
+  "language": "json",
+  "overlay": {
+    "scopes": [
+      {
+        "close": "}",
+        "open": "{"
+      },
+      {
+        "close": "]",
+        "open": "["
+      }
+    ],
+    "symbol_kinds": {
+      "entity.name.label": "property"
+    }
+  },
+  "schema_version": "1.0.0",
+  "semantics_checksum": "sha256:2f88fedea931503cf0cb403d6a6db8fd8bca7a0424871015fd808257aae85785",
+  "title": "json semantic overlay"
+}

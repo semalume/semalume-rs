@@ -24,6 +24,8 @@ struct RawWorkspaceLanguage {
     #[serde(default)]
     lint: Option<PathBuf>,
     #[serde(default)]
+    overlay: Option<PathBuf>,
+    #[serde(default)]
     extensions: Vec<String>,
     #[serde(default)]
     filenames: Vec<String>,
@@ -46,6 +48,7 @@ pub struct WorkspaceLanguage {
     pub compiled: Option<PathBuf>,
     pub entry: Option<String>,
     pub lint: Option<PathBuf>,
+    pub overlay: Option<PathBuf>,
     pub extensions: Vec<String>,
     pub filenames: Vec<String>,
 }
@@ -113,6 +116,7 @@ impl WorkspaceManifest {
                 compiled: language.compiled.map(|path| resolve_from(&root, &path)),
                 entry: language.entry,
                 lint: language.lint.map(|path| resolve_from(&root, &path)),
+                overlay: language.overlay.map(|path| resolve_from(&root, &path)),
                 extensions: language
                     .extensions
                     .into_iter()

@@ -1296,3 +1296,214 @@ fn semantic_index_snapshot_roundtrip_preserves_queries() {
     malformed["occurrences"] = json!([]);
     assert!(SemanticIndex::from_snapshot(&lexicon, &malformed).is_err());
 }
+
+#[test]
+fn semantic_overlay_artifact_round_trip_pairing_and_auto_discovery() {
+    let Some(base_lexicon) = lexicon("json") else {
+        return;
+    };
+    let language = base_lexicon.language("json").expect("json loaded");
+    let grammar_checksum = language.classification.grammar.checksum.clone();
+    let semantics_checksum = language.classification.checksum.clone();
+    let overlay = semalume::SemanticOverlay::from_json(&json!({
+        "scopes": [{"open": "[", "close": "]"}],
+        "definition_roles": ["keyword.constant"],
+        "symbol_kinds": {"entity.name.label": "property"},
+    }))
+    .expect("overlay parses");
+    let artifact = semalume::SemanticOverlayArtifact::new(
+        "json",
+        grammar_checksum.clone(),
+        semantics_checksum.clone(),
+        overlay,
+    )
+    .seal()
+    .expect("seal artifact");
+    assert_eq!(artifact.kind, "semalume.semantic-overlay");
+    assert_eq!(artifact.schema_version, "1.0.0");
+    assert!(artifact.checksum.starts_with("sha256:"));
+
+    let canonical = artifact.to_canonical_json().expect("canonical artifact JSON");
+    let reloaded = semalume::SemanticOverlayArtifact::from_json(&canonical).expect("reload");
+    assert_eq!(reloaded.checksum, artifact.checksum);
+    artifact
+        .verify_pairing("json", &grammar_checksum, &semantics_checksum)
+        .expect("pairing matches");
+    assert!(artifact
+        .verify_pairing("json", "sha256:other", &semantics_checksum)
+        .is_err());
+    assert!(artifact
+        .verify_pairing("json", &grammar_checksum, "sha256:other")
+        .is_err());
+
+    // Tampering with the overlay payload without resealing is rejected.
+    let mut value: Value = serde_json::from_str(&canonical).unwrap();
+    value["overlay"]["definition_roles"] = json!(["keyword.other"]);
+    let error = semalume::SemanticOverlayArtifact::from_json(&value.to_string())
+        .expect_err("tampered artifact rejected");
+    assert_eq!(error.code(), "checksum_mismatch");
+
+    // A resealed artifact with a mismatched grammar checksum fails pairing.
+    let mut wrong = artifact.clone();
+    wrong.grammar_checksum = "sha256:wrong".to_string();
+    let wrong = wrong.seal().expect("seal wrong pairing");
+    let mut lexicon_json = base_lexicon;
+    let error = lexicon_json
+        .load_semantic_overlay_from_json("json", &wrong.to_canonical_json().unwrap())
+        .expect_err("pairing mismatch rejected");
+    assert_eq!(error.code(), "invalid_manifest");
+
+    // Rule-shape validation.
+    assert!(semalume::SemanticOverlay::from_json(&json!({
+        "selectors": [{"classification": "definition"}]
+    }))
+    .is_err());
+    assert!(semalume::SemanticOverlay::from_json(&json!({
+        "selectors": [{"role": ["x"], "classification": "bogus"}]
+    }))
+    .is_err());
+    assert!(semalume::SemanticOverlay::from_json(&json!({
+        "symbol_kinds": {"entity.name": "not-a-kind"}
+    }))
+    .is_err());
+
+    // Sibling auto-discovery: `<id>.smlo.json` beside the classification
+    // artifact is attached by `load_language_with_embedded`.
+    let Some((grammar, classification)) = language_paths("json") else {
+        return;
+    };
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let dir = std::env::temp_dir().join(format!(
+        "semalume-overlay-{}-{stamp}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp overlay dir");
+    let grammar_copy = dir.join("json.parg.json");
+    let classification_copy = dir.join("json.smls.json");
+    let overlay_path = dir.join("json.smlo.json");
+    std::fs::copy(&grammar, &grammar_copy).expect("copy grammar");
+    std::fs::copy(&classification, &classification_copy).expect("copy classification");
+    std::fs::write(&overlay_path, &canonical).expect("write overlay");
+    let mut discovered = Lexicon::new();
+    discovered
+        .load_language_with_embedded("json", &grammar_copy, &classification_copy)
+        .expect("load with sibling overlay");
+    assert!(discovered.semantic_overlay("json").is_some());
+    assert_eq!(
+        discovered
+            .semantic_overlay_artifact("json")
+            .map(|artifact| artifact.checksum.as_str()),
+        Some(artifact.checksum.as_str())
+    );
+    assert_eq!(discovered.semantic_overlays().len(), 1);
+    let _ = std::fs::remove_file(&overlay_path);
+    let _ = std::fs::remove_file(&classification_copy);
+    let _ = std::fs::remove_file(&grammar_copy);
+    let _ = std::fs::remove_dir(&dir);
+}
+
+#[test]
+fn semantic_overlay_selectors_roles_and_kinds_shape_index() {
+    const JSON_O: &str = "{\"alpha\": \"beta\", \"flag\": true}\n";
+    let Some(mut lexicon) = lexicon("json") else {
+        return;
+    };
+    let language = lexicon.language("json").expect("json loaded");
+    let grammar_checksum = language.classification.grammar.checksum.clone();
+    let semantics_checksum = language.classification.checksum.clone();
+    let overlay = semalume::SemanticOverlay::from_json(&json!({
+        "export_roles": ["keyword.constant"],
+        "symbol_kinds": {"entity.name.label": "property"},
+        "selectors": [{
+            "capture": ["string_content"],
+            "path": ["**.string_content"],
+            "role": ["string.quoted.double"],
+            "classification": "definition",
+            "symbol_kind": "property",
+        }],
+    }))
+    .expect("overlay parses");
+    let artifact = semalume::SemanticOverlayArtifact::new(
+        "json",
+        grammar_checksum,
+        semantics_checksum,
+        overlay,
+    )
+    .seal()
+    .expect("seal");
+    lexicon
+        .load_semantic_overlay_from_json("json", &artifact.to_canonical_json().unwrap())
+        .expect("attach overlay");
+
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///overlay-selector.json".to_string(),
+        ("json".to_string(), JSON_O.to_string()),
+    );
+    // SemanticIndex::new inherits overlays attached to the lexicon.
+    let mut index = SemanticIndex::new(&lexicon);
+    index.rebuild(&docs).expect("rebuild index");
+    let symbols = index.document_symbols("file:///overlay-selector.json");
+    assert!(
+        symbols
+            .iter()
+            .any(|(name, kind, _)| name.as_str() == "alpha" && kind.as_str() == "property"),
+        "role-prefix symbol kind override: {symbols:?}"
+    );
+    assert!(
+        symbols
+            .iter()
+            .any(|(name, kind, _)| name.as_str() == "beta" && kind.as_str() == "property"),
+        "CST selector marks string content as a definition: {symbols:?}"
+    );
+    assert!(
+        symbols
+            .iter()
+            .any(|(name, kind, _)| name.as_str() == "true" && kind.as_str() == "constant"),
+        "export role marks keyword constant as a definition: {symbols:?}"
+    );
+    let beta = JSON_O.find("beta").unwrap();
+    let edits = index.rename_edits("file:///overlay-selector.json", beta, "gamma");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].1.new_text, "gamma");
+
+    // Import roles admit reference occurrences that are not definitions.
+    let Some(mut import_lexicon) = lexicon("json") else {
+        return;
+    };
+    let language = import_lexicon.language("json").expect("json loaded");
+    let import_overlay = semalume::SemanticOverlay::from_json(&json!({
+        "import_roles": ["string.quoted.double"],
+    }))
+    .expect("import overlay parses");
+    let import_artifact = semalume::SemanticOverlayArtifact::new(
+        "json",
+        language.classification.grammar.checksum.clone(),
+        language.classification.checksum.clone(),
+        import_overlay,
+    )
+    .seal()
+    .expect("seal import overlay");
+    import_lexicon
+        .load_semantic_overlay_from_json("json", &import_artifact.to_canonical_json().unwrap())
+        .expect("attach import overlay");
+    let mut docs = BTreeMap::new();
+    docs.insert(
+        "file:///import-role.json".to_string(),
+        ("json".to_string(), "{\"alpha\": \"beta\"}\n".to_string()),
+    );
+    let mut index = SemanticIndex::new(&import_lexicon);
+    index.rebuild(&docs).expect("rebuild import index");
+    let symbols = index.document_symbols("file:///import-role.json");
+    assert!(
+        !symbols.iter().any(|(name, _, _)| name.as_str() == "beta"),
+        "import role is a reference, not a definition: {symbols:?}"
+    );
+    let beta = "{\"alpha\": \"beta\"}\n".find("beta").unwrap();
+    let edits = index.rename_edits("file:///import-role.json", beta, "gamma");
+    assert_eq!(edits.len(), 1);
+    assert_eq!(edits[0].1.new_text, "gamma");
+}

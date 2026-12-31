@@ -21,6 +21,7 @@ pub mod position;
 pub mod present;
 pub mod semantic_index;
 pub mod semantic_lint;
+pub mod semantic_overlay;
 pub mod semstream;
 pub mod semtokens;
 pub mod serialize;
@@ -45,13 +46,17 @@ pub use error::{Result, SemalumeError, ERROR_SCHEMA_VERSION};
 pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChange};
 pub use position::{LineIndex, Position, PositionEncoding, Range};
 pub use semantic_index::{
-    IndexStats, Location, ScopePair, SemanticIndex, SemanticOverlay, TextEdit, LSIF_SCHEMA_VERSION,
+    IndexStats, Location, OverlaySelector, ScopePair, SemanticIndex, SemanticOverlay, TextEdit, LSIF_SCHEMA_VERSION,
 };
 pub use lsp_bridge::{
     legend_metadata, map_role, map_role_with_vocabulary, unmapped_modifiers, LegendMapping,
     LSP_STANDARD_TOKEN_MODIFIERS, LSP_STANDARD_TOKEN_TYPES,
 };
 pub use semantic_lint::{LintDiagnostic, SemanticLintArtifact};
+pub use semantic_overlay::{
+    SemanticOverlayArtifact, OVERLAY_CLASSIFICATIONS, OVERLAY_SYMBOL_KINDS,
+    SEMANTIC_OVERLAY_KIND, SEMANTIC_OVERLAY_SCHEMA_VERSION,
+};
 pub use streaming::{
     StreamUpdate, StreamerCheckpoint, StreamingTokenizer, STREAMING_CHECKPOINT_KIND,
     STREAMING_SCHEMA_VERSION, STREAMING_UPDATE_KIND,

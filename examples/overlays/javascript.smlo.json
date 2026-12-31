@@ -1,0 +1,29 @@
+{
+  "checksum": "sha256:79d49913812b655e1bac7382779a9c33b48bd39318af0b5426cf685ae8dd5888",
+  "description": "Initial declarative scope and symbol-kind overlay for javascript.",
+  "grammar_checksum": "sha256:fb1a10c62efc36edeafb030b90846c046aa2b3379136b450114c49489f6b05d8",
+  "kind": "semalume.semantic-overlay",
+  "language": "javascript",
+  "overlay": {
+    "scopes": [
+      {
+        "close": "}",
+        "open": "{"
+      },
+      {
+        "close": "]",
+        "open": "["
+      },
+      {
+        "close": ")",
+        "open": "("
+      }
+    ],
+    "symbol_kinds": {
+      "entity.name.other": "variable"
+    }
+  },
+  "schema_version": "1.0.0",
+  "semantics_checksum": "sha256:c4e6dd7cf333dc7730a24b628ff842ef83ab0584a33ac4fc061c8a03f64d25c7",
+  "title": "javascript semantic overlay"
+}
