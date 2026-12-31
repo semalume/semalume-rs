@@ -5707,6 +5707,15 @@ impl CompiledPlan {
                 return Ok(stream);
             }
         }
+        #[cfg(feature = "compiled")]
+        if language_id == "markdown"
+            && entry.map_or(true, |value| value == "main")
+            && crate::compiled::is_canonical_markdown_plan(self)
+        {
+            if let Some(stream) = crate::compiled::fast_markdown::tokenize(input) {
+                return Ok(stream);
+            }
+        }
         let spec = self.language(language_id).ok_or_else(|| {
             Error::unsupported(
                 "unknown-language",
