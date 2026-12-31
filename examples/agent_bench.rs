@@ -150,7 +150,7 @@ fn main() {
     let alpha_json = serde_json::to_string(&alpha_symbols).expect("serialize symbols");
     let alpha_correct = alpha_uris.iter().any(|uri| uri.ends_with("/a.json"))
         && alpha_uris.iter().any(|uri| uri.ends_with("/b.json"));
-    let (base_calls, base_bytes, base_matches) = baseline_grep(&files, "alpha");
+    let (_base_calls, _base_bytes, base_matches) = baseline_grep(&files, "alpha");
     let (read_calls, read_bytes) = baseline_read(&files);
     let base_alpha_correct = base_matches.iter().any(|(name, _)| name == "a.json")
         && base_matches.iter().any(|(name, _)| name == "b.json");
@@ -316,7 +316,7 @@ fn main() {
         "tasks": tasks.iter().map(task_value).collect::<Vec<_>>(),
         "totals": {
             "semalume": {
-                "correct": totals("semalume", "correct"),
+                "correct": totals_semalume_correct(&tasks),
                 "tool_calls": totals_semalume_calls(&tasks),
                 "context_bytes": totals_semalume_bytes(&tasks),
                 "estimated_tokens": totals_semalume_tokens(&tasks),
@@ -355,6 +355,13 @@ fn total_u64(tasks: &[TaskResult], section: &str, field: &str) -> u64 {
                 .unwrap_or(0)
         })
         .sum()
+}
+
+fn totals_semalume_correct(tasks: &[TaskResult]) -> u64 {
+    tasks
+        .iter()
+        .filter(|task| task.semalume["correct"].as_bool() == Some(true))
+        .count() as u64
 }
 
 fn totals_semalume_calls(tasks: &[TaskResult]) -> u64 {
