@@ -18,7 +18,7 @@
 use serde_json::{json, Value};
 
 use crate::artifact::{AppearanceProfile, ResolvedStyle, ThemeArtifact};
-use crate::position::{LineIndex, PositionEncoding};
+use crate::position::{LineIndex, PositionCursor, PositionEncoding};
 use crate::semtokens;
 use crate::tokenize::TokenStream;
 use crate::vocabulary::Vocabulary;
@@ -482,37 +482,41 @@ struct PdfSegment {
 
 fn pdf_segments(stream: &TokenStream, input: &str, context: &StyleContext) -> Vec<PdfSegment> {
     let index = LineIndex::new(input);
+    let mut position_cursor = PositionCursor::new();
     let mut out = Vec::new();
     for token in &stream.tokens {
         if input.get(token.offset..token.offset + token.length).is_none() {
             continue;
         }
         let style = context.resolve(&token.role, &token.modifiers);
-        let start_line = index.line_of_offset(token.offset);
+        let start_position = position_cursor.position_at(
+            &index,
+            input,
+            token.offset,
+            PositionEncoding::Utf32,
+        );
         let mut cursor = token.offset;
         let end = token.offset + token.length;
         let mut segment = String::new();
-        let mut segment_line = start_line;
-        let mut segment_start = cursor;
-        let flush = |out: &mut Vec<PdfSegment>, segment: &mut String, line: usize, start: usize, style: &ResolvedStyle| {
+        let mut segment_line = start_position.line as usize;
+        let mut segment_column = start_position.character as usize;
+        let flush = |out: &mut Vec<PdfSegment>, segment: &mut String, line: usize, column: usize, style: &ResolvedStyle| {
             if !segment.is_empty() {
                 out.push(PdfSegment {
                     text: std::mem::take(segment),
                     style: style.clone(),
                     line,
-                    start_column: index
-                        .position_of(input, start, PositionEncoding::Utf32)
-                        .character as usize,
+                    start_column: column,
                 });
             }
         };
         while cursor < end {
             let byte = input.as_bytes()[cursor];
             if byte == b'\n' {
-                flush(&mut out, &mut segment, segment_line, segment_start, &style);
+                flush(&mut out, &mut segment, segment_line, segment_column, &style);
                 segment_line += 1;
+                segment_column = 0;
                 cursor += 1;
-                segment_start = cursor;
                 continue;
             }
             let character = input[cursor..].chars().next().unwrap();
@@ -521,7 +525,7 @@ fn pdf_segments(stream: &TokenStream, input: &str, context: &StyleContext) -> Ve
             }
             cursor += character.len_utf8();
         }
-        flush(&mut out, &mut segment, segment_line, segment_start, &style);
+        flush(&mut out, &mut segment, segment_line, segment_column, &style);
     }
     out
 }

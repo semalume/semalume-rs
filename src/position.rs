@@ -158,6 +158,55 @@ fn clamp_to_char_boundary(text: &str, mut offset: usize) -> usize {
     offset
 }
 
+/// Monotone byte-offset cursor for converting sorted token/segment offsets to
+/// line/character positions without rescanning from the start of the line for
+/// every token (which is quadratic on single-line documents).
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct PositionCursor {
+    offset: usize,
+    line: u32,
+    character: u32,
+}
+
+impl PositionCursor {
+    pub(crate) fn new() -> Self {
+        Self {
+            offset: 0,
+            line: 0,
+            character: 0,
+        }
+    }
+
+    /// Returns the position at `target`, advancing once through `text` from
+    /// the previous target. Non-monotone or non-boundary targets fall back to
+    /// `LineIndex::position_of` without disturbing the cursor.
+    pub(crate) fn position_at(
+        &mut self,
+        index: &LineIndex,
+        text: &str,
+        target: usize,
+        encoding: PositionEncoding,
+    ) -> Position {
+        if target < self.offset || target > text.len() || !text.is_char_boundary(target) {
+            return index.position_of(text, target, encoding);
+        }
+        let mut line = self.line;
+        let mut character = self.character;
+        for ch in text[self.offset..target].chars() {
+            if ch == '\n' {
+                line += 1;
+                character = 0;
+            } else {
+                character += encoding.units(ch) as u32;
+            }
+        }
+        self.offset = target;
+        self.line = line;
+        self.character = character;
+        Position { line, character }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -207,5 +256,39 @@ mod tests {
         assert_eq!(index.position_of(text, offset, PositionEncoding::Utf16), Position { line: 0, character: 2 });
         assert_eq!(index.position_of(text, offset, PositionEncoding::Utf32), Position { line: 0, character: 2 });
         assert_eq!(index.position_of(text, offset, PositionEncoding::Utf8), Position { line: 0, character: 3 });
+    }
+
+    #[test]
+    fn monotone_cursor_matches_index_in_every_encoding() {
+        let text = "a😀b c\nnext\r\n最後 😀\n";
+        let index = LineIndex::new(text);
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf16,
+            PositionEncoding::Utf32,
+        ] {
+            let mut cursor = PositionCursor::new();
+            let mut last = 0usize;
+            let mut targets: Vec<usize> = text.char_indices().map(|(i, _)| i).collect();
+            targets.push(text.len());
+            for target in targets {
+                assert_eq!(
+                    cursor.position_at(&index, text, target, encoding),
+                    index.position_of(text, target, encoding),
+                    "encoding {:?} target {}",
+                    encoding,
+                    target
+                );
+                assert!(target >= last);
+                last = target;
+            }
+            // Out-of-order target falls back without breaking the next target.
+            let backward = cursor.position_at(&index, text, 0, encoding);
+            assert_eq!(backward, index.position_of(text, 0, encoding));
+            assert_eq!(
+                cursor.position_at(&index, text, text.len(), encoding),
+                index.position_of(text, text.len(), encoding)
+            );
+        }
     }
 }

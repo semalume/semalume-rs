@@ -5902,16 +5902,33 @@ impl CompiledPlan {
         let index = LineIndex::new(input);
         let mut tokens = Vec::with_capacity(composed.len());
         let mut offset = 0usize;
+        let mut cursor = 0usize;
+        let mut line = 0usize;
+        let mut column = 0usize;
         for role_token in composed {
             if role_token.length == 0 {
                 continue;
             }
-            let position = index.position_of(input, offset);
+            let (start_line, start_column) =
+                if offset >= cursor && offset <= input.len() && input.is_char_boundary(offset) {
+                    for ch in input[cursor..offset].chars() {
+                        if ch == '\n' {
+                            line += 1;
+                            column = 0;
+                        } else {
+                            column += 1;
+                        }
+                    }
+                    cursor = offset;
+                    (line, column)
+                } else {
+                    index.position_of(input, offset)
+                };
             tokens.push(Token {
                 offset,
                 length: role_token.length,
-                line: position.0 + 1,
-                column: position.1 + 1,
+                line: start_line + 1,
+                column: start_column + 1,
                 role: Arc::from(role_token.role),
                 modifiers: Vec::new(),
                 language: None,
