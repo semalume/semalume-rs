@@ -14,7 +14,7 @@ use serde_json::{json, Value};
 
 use crate::format::{format_document, format_on_type, format_range, FormattingModel};
 use crate::incremental::{IncrementalEngine, TextChange};
-use crate::position::{LineIndex, Position, PositionEncoding};
+use crate::position::{LineIndex, Position, PositionCursor, PositionEncoding};
 use crate::semtokens;
 use crate::vocabulary::Vocabulary;
 use crate::workspace::WorkspaceManifest;
@@ -1096,17 +1096,21 @@ impl LspState {
                     return out;
                 };
                 let index = LineIndex::new(&document.text);
+                let encoding = self.encoding;
+                let text = &document.text;
+                let mut cursor = PositionCursor::new();
                 let tokens: Vec<Value> = document
                     .stream
                     .tokens
                     .iter()
                     .map(|token| {
                         let position =
-                            index.position_of(&document.text, token.offset, self.encoding);
-                        let end = index.position_of(
-                            &document.text,
+                            cursor.position_at(&index, text, token.offset, encoding);
+                        let end = cursor.position_at(
+                            &index,
+                            text,
                             token.offset + token.length,
-                            self.encoding,
+                            encoding,
                         );
                         json!({
                             "line": position.line,

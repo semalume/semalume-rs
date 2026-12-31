@@ -3,7 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::position::{LineIndex, PositionEncoding};
+use crate::position::{LineIndex, PositionCursor, PositionEncoding};
 use crate::tokenize::Token;
 
 pub const TOKEN_TYPES: &[&str] = &[
@@ -85,52 +85,6 @@ pub struct SemanticTokenSegment {
     pub byte_length: usize,
 }
 
-struct PositionCursor {
-    offset: usize,
-    line: u32,
-    character: u32,
-}
-
-impl PositionCursor {
-    fn new() -> Self {
-        Self {
-            offset: 0,
-            line: 0,
-            character: 0,
-        }
-    }
-
-    fn position_at(
-        &mut self,
-        index: &LineIndex,
-        text: &str,
-        target: usize,
-        encoding: PositionEncoding,
-    ) -> (u32, u32) {
-        if target < self.offset
-            || target > text.len()
-            || !text.is_char_boundary(target)
-        {
-            let position = index.position_of(text, target, encoding);
-            return (position.line, position.character);
-        }
-        let mut line = self.line;
-        let mut character = self.character;
-        for ch in text[self.offset..target].chars() {
-            if ch == '\n' {
-                line += 1;
-                character = 0;
-            } else {
-                character += encoding.units(ch) as u32;
-            }
-        }
-        self.offset = target;
-        self.line = line;
-        self.character = character;
-        (line, character)
-    }
-}
-
 /// Splits the token stream into line-local segments under the given encoding.
 pub fn segments(
     tokens: &[Token],
@@ -161,14 +115,14 @@ pub fn segments(
             let segment_start = start.max(line_start);
             let segment_end = end.min(content_end);
             if segment_end > segment_start {
-                let (start_line_number, start_character) =
+                let start_position =
                     cursor.position_at(&index, text, segment_start, encoding);
                 let slice = text.get(segment_start..segment_end).unwrap_or("");
                 let length = encoded_length(slice, encoding);
                 if length > 0 {
                     out.push(SemanticTokenSegment {
-                        line: start_line_number,
-                        start_character,
+                        line: start_position.line,
+                        start_character: start_position.character,
                         length,
                         token_type: token_type_name(&token.role).to_string(),
                         modifiers: token.modifiers.clone(),
@@ -231,11 +185,13 @@ fn encode_filtered(
             let segment_start = start.max(line_start);
             let segment_end = end.min(content_end);
             if segment_end > segment_start {
-                let (line_number, start_character) =
+                let start_position =
                     cursor.position_at(&index, text, segment_start, encoding);
                 let slice = text.get(segment_start..segment_end).unwrap_or("");
                 let length = encoded_length(slice, encoding);
                 if length > 0 {
+                    let line_number = start_position.line;
+                    let start_character = start_position.character;
                     let delta_line = line_number - prev_line;
                     let delta_start = if delta_line == 0 {
                         start_character.saturating_sub(prev_start)
