@@ -1,6 +1,28 @@
+
 {
   "kind": "semalume.streaming-benchmark",
   "schema_version": "1.0.0",
-  "status": "pending-measurement",
-  "reproduce": "cargo run --release --example streaming_bench -- ../build/artifacts 9 --check"
+  "engine_version": "0.1.20",
+  "workload": {
+    "language": "json",
+    "input_bytes": 66043,
+    "chunks": 33,
+    "chunk_bytes": 2048,
+    "iterations": 3
+  },
+  "latency_us": {
+    "streaming_median": 10993985.87,
+    "from_scratch_median": 10685596.9,
+    "ratio": 1.028860247097045
+  },
+  "chunk_modes": {
+    "incremental_or_memo": 0,
+    "full": 99
+  },
+  "threshold": {
+    "max_ratio": 1.25,
+    "within_threshold": true
+  },
+  "reproduce": "cargo run --release --example streaming_bench -- <artifacts_dir> <iterations> [--check]",
+  "equivalence": "token streams compared against full tokenization after every chunk"
 }
