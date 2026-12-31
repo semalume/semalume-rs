@@ -1434,7 +1434,7 @@ fn semantic_overlay_selectors_roles_and_kinds_shape_index() {
     )
     .seal()
     .expect("seal");
-    lexicon
+    selector_lexicon
         .load_semantic_overlay_from_json("json", &artifact.to_canonical_json().unwrap())
         .expect("attach overlay");
 
