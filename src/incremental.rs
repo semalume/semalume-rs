@@ -4,7 +4,7 @@
 //! back to full re-tokenization unless the window is proven stable.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -53,7 +53,7 @@ pub struct EngineStats {
 #[derive(Debug, Clone)]
 struct MemoEntry {
     stream: Arc<TokenStream>,
-    cst: Option<Arc<Cst>>,
+    cst: Option<Weak<Cst>>,
     revision: u64,
 }
 
@@ -161,7 +161,10 @@ impl IncrementalEngine {
             if entry.revision == self.revision {
                 self.stats.memo_hits += 1;
                 self.stats.queries += 1;
-                return Ok((Arc::clone(&entry.stream), entry.cst.as_ref().map(Arc::clone)));
+                return Ok((
+                    Arc::clone(&entry.stream),
+                    entry.cst.as_ref().and_then(Weak::upgrade),
+                ));
             }
         }
         self.stats.memo_misses += 1;
@@ -175,7 +178,7 @@ impl IncrementalEngine {
             hash,
             MemoEntry {
                 stream: Arc::clone(&stream),
-                cst: built.as_ref().map(Arc::clone),
+                cst: built.as_ref().map(Arc::downgrade),
                 revision: self.revision,
             },
         );
@@ -248,7 +251,7 @@ impl IncrementalEngine {
         version: i64,
         changes: &[TextChange],
     ) -> Result<DocumentSnapshot> {
-        let Some(previous) = self.documents.get(uri).cloned() else {
+        let Some(mut previous) = self.documents.remove(uri) else {
             return Err(SemalumeError::UnknownDocument {
                 uri: uri.to_string(),
             });
@@ -260,21 +263,23 @@ impl IncrementalEngine {
                 || !new_text.is_char_boundary(change.start)
                 || !new_text.is_char_boundary(change.end)
             {
-                return Err(SemalumeError::InvalidEdit {
+                let error = SemalumeError::InvalidEdit {
                     detail: format!(
                         "edit {}..{} is not a valid UTF-8 byte range in {} bytes",
                         change.start,
                         change.end,
                         new_text.len()
                     ),
-                });
+                };
+                self.documents.insert(uri.to_string(), previous);
+                return Err(error);
             }
             new_text.replace_range(change.start..change.end, &change.text);
             self.stats.edits_applied += 1;
         }
         let new_hash = cst::text_hash(&new_text);
         if new_text == previous.text {
-            let mut snapshot = previous.clone();
+            let mut snapshot = previous;
             snapshot.version = version;
             self.documents.insert(uri.to_string(), snapshot.clone());
             return Ok(snapshot);
@@ -294,7 +299,7 @@ impl IncrementalEngine {
                     revision: self.revision,
                     stream: Arc::clone(&entry.stream),
                     last_update: "memo-hit".to_string(),
-                    cst: entry.cst.as_ref().map(Arc::clone),
+                    cst: entry.cst.as_ref().and_then(Weak::upgrade),
                 };
                 self.documents.insert(uri.to_string(), snapshot.clone());
                 return Ok(snapshot);
@@ -314,16 +319,28 @@ impl IncrementalEngine {
             Some((stream, splice)) => {
                 self.stats.incremental_updates += 1;
                 let reused = if self.lexicon.semantic_lint(&self.language).is_none() {
-                    previous.cst.as_ref().and_then(|previous_cst| {
-                        crate::cst::splice(
-                            previous_cst,
-                            &stream,
-                            &new_text,
-                            splice.window_start,
-                            splice.window_old_end,
-                            splice.delta,
-                            self.lexicon.classification(&self.language),
-                        )
+                    previous.cst.take().and_then(|previous_cst| {
+                        let classification = self.lexicon.classification(&self.language);
+                        match Arc::try_unwrap(previous_cst) {
+                            Ok(owned) => crate::cst::splice_owned(
+                                owned,
+                                &stream,
+                                &new_text,
+                                splice.window_start,
+                                splice.window_old_end,
+                                splice.delta,
+                                classification,
+                            ),
+                            Err(shared) => crate::cst::splice(
+                                &shared,
+                                &stream,
+                                &new_text,
+                                splice.window_start,
+                                splice.window_old_end,
+                                splice.delta,
+                                classification,
+                            ),
+                        }
                     })
                 } else {
                     None
@@ -339,7 +356,13 @@ impl IncrementalEngine {
             }
             None => {
                 self.stats.full_fallbacks += 1;
-                let (stream, built) = self.compute(&new_text)?;
+                let (stream, built) = match self.compute(&new_text) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        self.documents.insert(uri.to_string(), previous);
+                        return Err(error);
+                    }
+                };
                 (stream, built, "full-fallback".to_string())
             }
         };
@@ -348,7 +371,7 @@ impl IncrementalEngine {
                 new_hash.clone(),
                 MemoEntry {
                     stream: Arc::clone(&stream),
-                    cst: cst.as_ref().map(Arc::clone),
+                    cst: cst.as_ref().map(Arc::downgrade),
                     revision: self.revision,
                 },
             );
@@ -387,7 +410,7 @@ impl IncrementalEngine {
                 })?,
         );
         if let Some(entry) = self.memo.get_mut(&document.text_hash) {
-            entry.cst = Some(Arc::clone(&built));
+            entry.cst = Some(Arc::downgrade(&built));
         }
         if let Some(snapshot) = self.documents.get_mut(uri) {
             snapshot.cst = Some(Arc::clone(&built));
