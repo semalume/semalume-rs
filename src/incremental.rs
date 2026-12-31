@@ -624,6 +624,14 @@ impl IncrementalEngine {
             return None;
         }
         let delta: isize = new_text.len() as isize - old_text.len() as isize;
+        // Pure suffix append: standalone line/delimiter window proofs are
+        // usually invalid for a partial top-level construct and their
+        // verification tokenization can cost more than one direct full
+        // tokenize, so fall back immediately (streaming stays linear in the
+        // number of chunks rather than attempting doomed window proofs).
+        if changed_start == old_text.len() && changed_old_end == old_text.len() {
+            return None;
+        }
         let anchor = changed_start.min(old_text.len());
         let line_start = old_text[..anchor]
             .rfind('\n')
