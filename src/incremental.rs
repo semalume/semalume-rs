@@ -133,6 +133,12 @@ impl IncrementalEngine {
         &self.lexicon
     }
 
+    /// Consumes the engine and returns its lexicon (used by adapters that
+    /// temporarily hand the lexicon to a streaming session).
+    pub fn into_lexicon(self) -> Lexicon {
+        self.lexicon
+    }
+
     pub fn entry(&self) -> Option<&str> {
         self.entry.as_deref()
     }

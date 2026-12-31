@@ -38,6 +38,17 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   node-id reuse (`cst::splice`), memoized diagnostics, semantic-token full/range/delta.
   `examples/incremental_bench.rs` measures full vs incremental edit/CST/diagnostics/delta
   latency with a tree-sitter-json baseline (receipt: `grammars/receipts/incremental-benchmark.json`).
+- `streaming` — chunk-oriented streaming semantic-token sessions
+  (`StreamingTokenizer`): `append`, `replace`, and editor-style `replace_range`
+  updates reuse the windowed incremental engine and are token-identical to
+  full tokenization after every chunk; cooperative cancellation (`cancel`,
+  `append_with_cancel`), resumable serializable checkpoints
+  (`StreamerCheckpoint`, `checkpoint`, `resume`/`resume_json`), recovery for
+  incomplete strings/comments/fences, and UTF-8/UTF-16/UTF-32 semantic-token
+  encoding. Exposed through CLI `stream --input FILE [--chunk-size N]`, MCP
+  `stream` tool (`chunks`), SMP `smp/stream`, and LSP `semalume/stream`
+  (capability under `experimental.semalume.streamingSemanticTokens`); example:
+  `examples/streaming_fences.rs` for LLM fences and editor edits.
 - `semantic_lint` — declarative semantic-lint profiles (`*.smll.json`, kind
   `semalume.semantic-lint`): data-driven rules over CST capture/path selectors with generic
   analysis kinds (`duplicate-declaration`, `unresolved-reference`, `cycle`, `label-pattern`,
@@ -102,6 +113,7 @@ latex | pdf | docx ... [--profile P]
 editor-tokens --grammar G --classification C --input FILE [--encoding utf-16]
 format    --grammar G --classification C --input FILE [--model FILE] [--range A:B] [--on-type CH --offset N]
 incremental --grammar G --classification C --input FILE --edits FILE
+stream    --grammar G --classification C --input FILE [--entry E] [--chunk-size N]
 index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE]
 lint      --grammar G --classification C --lint L [--entry E] --input FILE
 lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE] [--index-cache FILE]

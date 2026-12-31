@@ -24,6 +24,7 @@ pub mod semstream;
 pub mod semtokens;
 pub mod serialize;
 pub mod smp;
+pub mod streaming;
 pub mod tailor;
 pub mod tokenize;
 pub mod validate;
@@ -46,6 +47,10 @@ pub use semantic_index::{
     IndexStats, Location, ScopePair, SemanticIndex, SemanticOverlay, TextEdit, LSIF_SCHEMA_VERSION,
 };
 pub use semantic_lint::{LintDiagnostic, SemanticLintArtifact};
+pub use streaming::{
+    StreamUpdate, StreamerCheckpoint, StreamingTokenizer, STREAMING_CHECKPOINT_KIND,
+    STREAMING_SCHEMA_VERSION, STREAMING_UPDATE_KIND,
+};
 pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream, TokenizeBackend};
 pub use vocabulary::Vocabulary;
 pub use workspace::{WorkspaceLanguage, WorkspaceManifest};

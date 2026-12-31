@@ -864,6 +864,12 @@ impl LspState {
                 if self.lsp319 {
                     capabilities["experimental"] = json!({
                         "semalume": {
+                            "streamingSemanticTokens": {
+                                "chunks": true,
+                                "replace": true,
+                                "cancel": true,
+                                "checkpoints": true,
+                            },
                             "lsp319": {
                                 "semanticTokensLanguageMetadata": true,
                                 "augmentedSemanticTokens": true,
@@ -1084,6 +1090,102 @@ impl LspState {
                 {
                     Ok(data) => respond(&mut out, json!({"data": data})),
                     Err(error) => respond_error(&mut out, -32602, &error.to_string()),
+                }
+            }
+            "semalume/stream" => {
+                let uri = params
+                    .pointer("/textDocument/uri")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let chunks: Vec<String> =
+                    if let Some(values) = params.get("chunks").and_then(Value::as_array) {
+                        let mut parsed = Vec::new();
+                        let mut valid = true;
+                        for value in values {
+                            if let Some(text) = value.as_str() {
+                                parsed.push(text.to_string());
+                            } else {
+                                valid = false;
+                                break;
+                            }
+                        }
+                        if !valid {
+                            respond_error(&mut out, -32602, "`chunks` entries must be strings");
+                            return out;
+                        }
+                        parsed
+                    } else if let Some(text) = params.get("text").and_then(Value::as_str) {
+                        vec![text.to_string()]
+                    } else {
+                        respond_error(&mut out, -32602, "missing chunks");
+                        return out;
+                    };
+                let entry = self.engine.entry().map(str::to_string);
+                let placeholder = IncrementalEngine::new(
+                    crate::Lexicon::new(),
+                    &self.language,
+                    entry.as_deref(),
+                );
+                let engine = std::mem::replace(&mut self.engine, placeholder);
+                let mut session = crate::StreamingTokenizer::from_engine(engine, uri.clone());
+                let outcome = (|| -> Result<Vec<Value>, (i64, String)> {
+                    let mut updates = Vec::new();
+                    for chunk in &chunks {
+                        updates.push(
+                            session
+                                .append(chunk)
+                                .map_err(|error| (-32602, error.to_string()))?
+                                .to_value(),
+                        );
+                    }
+                    Ok(updates)
+                })();
+                let state = session.state_value();
+                let checkpoint = session.checkpoint();
+                self.engine = session.into_engine();
+                match outcome {
+                    Ok(updates) => {
+                        if let Some(document) = self.engine.document(&uri).cloned() {
+                            if !self.open_docs.contains(&uri) {
+                                self.open_docs.push(uri.clone());
+                            }
+                            self.persist_index_cache();
+                            let data = self
+                                .engine
+                                .semantic_tokens_full(&uri, self.encoding)
+                                .unwrap_or_default();
+                            let result_id =
+                                semtokens::result_id(&document.text_hash, self.encoding);
+                            self.semantic_cache
+                                .insert(uri.clone(), (result_id.clone(), data.clone()));
+                            respond(
+                                &mut out,
+                                json!({
+                                    "kind": "semalume.stream-result",
+                                    "schema_version": "1.0.0",
+                                    "uri": uri,
+                                    "version": document.version,
+                                    "updates": updates,
+                                    "state": state,
+                                    "checkpoint": checkpoint,
+                                    "semanticTokens": {
+                                        "encoding": self.encoding.name(),
+                                        "resultId": result_id,
+                                        "data": data,
+                                    },
+                                }),
+                            );
+                            out.push(json!({
+                                "jsonrpc": "2.0",
+                                "method": "textDocument/publishDiagnostics",
+                                "params": {"uri": uri, "diagnostics": self.diagnostics(&uri)}
+                            }));
+                        } else {
+                            respond_error(&mut out, -32602, "unknown document");
+                        }
+                    }
+                    Err((code, message)) => respond_error(&mut out, code, &message),
                 }
             }
             "semalume/experimental/augmentedSemanticTokens" if self.lsp319 => {

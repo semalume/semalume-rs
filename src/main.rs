@@ -34,6 +34,7 @@ fn usage() -> ! {
            explain   --grammar G --classification C --input FILE --offset N [--entry E] [--theme T --vocabulary V [--profile P]]\n\
            format    --grammar G --classification C --input FILE [--model FILE] [--range START:END] [--on-type CHAR --offset N]\n\
            incremental --grammar G --classification C --input FILE --edits FILE [--entry E]\n\
+           stream    --grammar G --classification C --input FILE [--entry E] [--chunk-size N]\n\
            index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
            validate  --language-dir DIR --vocabulary V [--build-dir D]\n\
                      | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L]\n\
@@ -68,6 +69,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "changes",
     "classification",
     "collection",
+    "chunk-size",
     "compiled-plan",
     "deep-grammar",
     "dir",
@@ -583,6 +585,7 @@ fn main() {
         "explain" => cmd_explain(&args),
         "format" => cmd_format(&args),
         "incremental" => cmd_incremental(&args),
+        "stream" => cmd_stream(&args),
         "index" => cmd_index(&args),
         "validate" => cmd_validate(&args),
         "lint" => cmd_lint(&args),
@@ -634,6 +637,68 @@ fn cmd_semantic_stream(args: &Args) -> Result<(), String> {
             &loaded.classification,
             &loaded.grammar,
         )
+    );
+    Ok(())
+}
+
+fn cmd_stream(args: &Args) -> Result<(), String> {
+    let lexicon = load_language(args)?;
+    let language = language_id(args);
+    let input = read_input(args)?;
+    let chunk_size: usize = match args.get("chunk-size") {
+        Some(value) => value
+            .parse()
+            .map_err(|_| format!("invalid --chunk-size: {value}"))?,
+        None => 64,
+    };
+    if chunk_size == 0 {
+        return Err("--chunk-size must be greater than zero".to_string());
+    }
+    let mut session =
+        semalume::StreamingTokenizer::new(lexicon, &language, args.get("entry"));
+    let mut updates = Vec::new();
+    let mut start = 0usize;
+    let mut chunks = 0usize;
+    for (offset, character) in input.char_indices() {
+        if offset > start && offset - start >= chunk_size {
+            updates.push(
+                session
+                    .append(&input[start..offset])
+                    .map_err(|error| error.to_string())?
+                    .to_value(),
+            );
+            chunks += 1;
+            start = offset;
+        }
+        let _ = character;
+    }
+    if start < input.len() || chunks == 0 {
+        updates.push(
+            session
+                .append(&input[start..])
+                .map_err(|error| error.to_string())?
+                .to_value(),
+        );
+        chunks += 1;
+    }
+    let tokens = session
+        .tokens()
+        .map(|stream| stream.to_value())
+        .unwrap_or(serde_json::Value::Null);
+    let output = serde_json::json!({
+        "kind": "semalume.stream-result",
+        "schema_version": "1.0.0",
+        "language": language,
+        "entry": args.get("entry"),
+        "chunks": chunks,
+        "updates": updates,
+        "state": session.state_value(),
+        "checkpoint": session.checkpoint(),
+        "tokens": tokens,
+    });
+    println!(
+        "{}",
+        serde_json::to_string(&output).map_err(|error| error.to_string())?
     );
     Ok(())
 }

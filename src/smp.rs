@@ -214,6 +214,12 @@ impl SmpServer {
                     "hover": true,
                     "symbols": true,
                     "semanticIndex": true,
+                    "streaming": {
+                        "chunks": true,
+                        "replace": true,
+                        "cancel": true,
+                        "checkpoints": true,
+                    },
                     "workspaceSymbols": true,
                     "definition": true,
                     "references": true,
@@ -490,6 +496,79 @@ impl SmpServer {
                         }))
                     }
                 }
+            }
+            "smp/stream" => {
+                let uri =
+                    params_str(params, "uri").ok_or_else(|| (-32602, "missing uri".to_string()))?;
+                let chunks: Vec<String> =
+                    if let Some(values) = params.get("chunks").and_then(Value::as_array) {
+                        values
+                            .iter()
+                            .map(|value| {
+                                value.as_str().map(str::to_string).ok_or_else(|| {
+                                    (-32602, "`chunks` entries must be strings".to_string())
+                                })
+                            })
+                            .collect::<Result<_, _>>()?
+                    } else if let Some(text) = params_str(params, "text") {
+                        vec![text.to_string()]
+                    } else {
+                        return Err((-32602, "missing chunks".to_string()));
+                    };
+                let encoding = Self::encoding(params)?;
+                let entry = self.engine.entry().map(str::to_string);
+                let placeholder = IncrementalEngine::new(
+                    crate::Lexicon::new(),
+                    &self.language,
+                    entry.as_deref(),
+                );
+                let engine = std::mem::replace(&mut self.engine, placeholder);
+                let mut session = crate::StreamingTokenizer::from_engine(engine, uri);
+                let outcome = (|| -> Result<(Vec<Value>, crate::streaming::StreamerCheckpoint), (i32, String)> {
+                    let mut updates = Vec::new();
+                    for chunk in &chunks {
+                        updates.push(
+                            session
+                                .append(chunk)
+                                .map_err(|error| (-32000, error.to_string()))?
+                                .to_value(),
+                        );
+                    }
+                    Ok((updates, session.checkpoint()))
+                })();
+                let state = session.state_value();
+                self.engine = session.into_engine();
+                let (updates, checkpoint) = outcome?;
+                if let Some(document) = self.engine.document(uri) {
+                    let version = document.version;
+                    let text = document.text.clone();
+                    self.record_history(uri, version, &text);
+                }
+                self.record_events(params);
+                let document = self.document(params)?;
+                let diagnostics = self.diagnostics_for(uri);
+                let data = self
+                    .engine
+                    .semantic_tokens_full(uri, encoding)
+                    .map_err(|error| (-32000, error.to_string()))?;
+                Ok(json!({
+                    "kind": "semalume.stream-result",
+                    "schema_version": "1.0.0",
+                    "uri": uri,
+                    "language": self.language,
+                    "version": document.version,
+                    "mode": document.last_update,
+                    "updates": updates,
+                    "state": state,
+                    "checkpoint": checkpoint,
+                    "tokens": document.stream.tokens.len(),
+                    "diagnostics": diagnostics,
+                    "semanticTokens": {
+                        "encoding": encoding.name(),
+                        "resultId": semtokens::result_id(&document.text_hash, encoding),
+                        "data": data,
+                    },
+                }))
             }
             "smp/cst" => {
                 let uri =
