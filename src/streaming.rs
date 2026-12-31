@@ -123,8 +123,10 @@ impl StreamingTokenizer {
         entry: Option<&str>,
         uri: impl Into<String>,
     ) -> Self {
+        let mut engine = IncrementalEngine::new(lexicon, language, entry);
+        engine.defer_cst();
         Self {
-            engine: IncrementalEngine::new(lexicon, language, entry),
+            engine,
             uri: uri.into(),
             started: false,
             cancelled: false,
@@ -133,7 +135,8 @@ impl StreamingTokenizer {
 
     /// Wraps an existing incremental engine over `uri` (used by adapters that
     /// own an engine, such as SMP).
-    pub fn from_engine(engine: IncrementalEngine, uri: impl Into<String>) -> Self {
+    pub fn from_engine(mut engine: IncrementalEngine, uri: impl Into<String>) -> Self {
+        engine.defer_cst();
         let uri = uri.into();
         let started = engine.document(&uri).is_some();
         Self {

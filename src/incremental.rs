@@ -99,6 +99,7 @@ pub struct IncrementalEngine {
     diagnostic_memo: HashMap<String, Vec<Diagnostic>>,
     revision: u64,
     stats: EngineStats,
+    defer_cst: bool,
 }
 
 impl IncrementalEngine {
@@ -114,7 +115,14 @@ impl IncrementalEngine {
             diagnostic_memo: HashMap::new(),
             revision: 1,
             stats: EngineStats::default(),
+            defer_cst: false,
         }
+    }
+
+    /// Defers CST construction to [`Self::ensure_cst`] (used by streaming
+    /// sessions that only consume tokens on every chunk).
+    pub(crate) fn defer_cst(&mut self) {
+        self.defer_cst = true;
     }
 
     pub fn language(&self) -> &str {
@@ -255,7 +263,11 @@ impl IncrementalEngine {
                 .tokenize(&self.language, self.entry.as_deref(), text)?,
         );
         let has_recovery = stream_has_recovery(&stream);
-        let built = self.build_cst(&stream, text).map(Arc::new);
+        let built = if self.defer_cst {
+            None
+        } else {
+            self.build_cst(&stream, text).map(Arc::new)
+        };
         self.memo_insert(
             hash,
             Arc::clone(&stream),
