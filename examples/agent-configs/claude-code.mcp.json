@@ -1,0 +1,16 @@
+{
+  "mcpServers": {
+    "semalume": {
+      "command": "semalume-rs",
+      "args": [
+        "mcp",
+        "--grammar",
+        "<artifacts>/languages/json/json.parg.json",
+        "--classification",
+        "<artifacts>/languages/json/json.smls.json",
+        "--language",
+        "json"
+      ]
+    }
+  }
+}

@@ -1,0 +1,7 @@
+{
+  "alpha": 1,
+  "alpha_nested": {
+    "gamma": 2
+  },
+  "beta": true
+}

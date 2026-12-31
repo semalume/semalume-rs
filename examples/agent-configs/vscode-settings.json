@@ -1,0 +1,26 @@
+{
+  "semalume.lsp.command": "semalume-rs",
+  "semalume.lsp.args": [
+    "lsp",
+    "--workspace",
+    "<workspace>/semalume.workspace.json"
+  ],
+  "semalume.workspaceManifest": {
+    "kind": "semalume.workspace",
+    "schema_version": "1.0.0",
+    "languages": [
+      {
+        "id": "json",
+        "grammar": "build/artifacts/languages/json/json.parg.json",
+        "classification": "build/artifacts/languages/json/json.smls.json",
+        "extensions": [".json"]
+      },
+      {
+        "id": "javascript",
+        "grammar": "build/artifacts/languages/javascript/javascript.parg.json",
+        "classification": "build/artifacts/languages/javascript/javascript.smls.json",
+        "extensions": [".js"]
+      }
+    ]
+  }
+}
