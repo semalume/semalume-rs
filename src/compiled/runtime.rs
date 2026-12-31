@@ -4478,9 +4478,23 @@ fn collect_captures(
             let start = *start as usize;
             let len = *len as usize;
             for index in 0..len {
+                let value = arena.hash_pairs[start + index].1;
+                if let NodeData::InputRef {
+                    offset,
+                    length,
+                    ops_len: 0,
+                    ..
+                } = arena.get(value)
+                {
+                    let offset = *offset;
+                    let length = *length;
+                    path.push_rc(&arena.hash_pairs[start + index].0.text);
+                    push_leaf(out, path, offset, length, input);
+                    path.pop();
+                    continue;
+                }
                 let mark = arena.mark();
                 let key = arena.hash_pairs[start + index].0.clone();
-                let value = arena.hash_pairs[start + index].1;
                 let shaped = to_parslet_compatible(value, input, arena, interner);
                 path.push_rc(&key.text);
                 match arena.get(shaped) {
@@ -4551,9 +4565,8 @@ fn collect_leaves(
             let start = *start as usize;
             let len = *len as usize;
             if len == 1 {
-                let key = arena.hash_pairs[start].0.clone();
                 let value = arena.hash_pairs[start].1;
-                path.push_rc(&key.text);
+                path.push_rc(&arena.hash_pairs[start].0.text);
                 if let NodeData::InputRef { offset, length, .. } = arena.get(value) {
                     push_leaf(out, path, *offset, *length, input);
                 } else {
@@ -5200,7 +5213,6 @@ fn tokenize_region(
         &path_rank,
         &segment_rank,
     );
-
     let mut work: Vec<Token> =
         Vec::with_capacity(accepted.len() + input.len() / 6 + 16);
     let mut covered_until = 0usize;
