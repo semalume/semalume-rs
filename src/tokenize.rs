@@ -1,6 +1,7 @@
 //! Tokenization: PARG parse tree -> total-coverage semantic token stream.
 
 use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
 
 use serde_json::Value;
 
@@ -28,7 +29,7 @@ pub struct Token {
     pub length: usize,
     pub line: usize,
     pub column: usize,
-    pub role: String,
+    pub role: Arc<str>,
     pub modifiers: Vec<String>,
     pub language: Option<String>,
 }
@@ -113,7 +114,7 @@ impl TokenStream {
                 map.insert("length".to_string(), Value::from(token.length as u64));
                 map.insert("line".to_string(), Value::from(token.line as u64));
                 map.insert("column".to_string(), Value::from(token.column as u64));
-                map.insert("role".to_string(), Value::String(token.role.clone()));
+                map.insert("role".to_string(), Value::String(token.role.to_string()));
                 map.insert(
                     "modifiers".to_string(),
                     Value::Array(token.modifiers.iter().cloned().map(Value::String).collect()),
@@ -908,7 +909,7 @@ impl Lexicon {
                 length: raw.length,
                 line: line + 1,
                 column: character + 1,
-                role: raw.role,
+                role: Arc::from(raw.role),
                 modifiers: raw.modifiers,
                 language: raw.language,
             });
@@ -948,7 +949,7 @@ impl Lexicon {
             .iter()
             .map(|token| RoleToken {
                 length: token.length,
-                role: token.role.clone(),
+                role: token.role.to_string(),
             })
             .collect();
         let (insertions, buffered) = delegating_buffers(input, &language_tokens, needle)?;
@@ -963,7 +964,7 @@ impl Lexicon {
             .iter()
             .map(|token| RoleToken {
                 length: token.length,
-                role: token.role.clone(),
+                role: token.role.to_string(),
             })
             .collect();
         let merged = do_insertions(&insertions, &root_tokens);
@@ -999,7 +1000,7 @@ impl Lexicon {
                     .iter()
                     .map(|token| RoleToken {
                         length: token.length,
-                        role: token.role.clone(),
+                        role: token.role.to_string(),
                     })
                     .collect())
             };
@@ -1018,7 +1019,7 @@ impl Lexicon {
             .iter()
             .map(|token| RoleToken {
                 length: token.length,
-                role: token.role.clone(),
+                role: token.role.to_string(),
             })
             .collect();
         let merged = do_insertions(&insertions, &base_tokens);
@@ -1048,7 +1049,7 @@ impl Lexicon {
                 length: role_token.length,
                 line: position.line as usize + 1,
                 column: position.character as usize + 1,
-                role: role_token.role,
+                role: Arc::from(role_token.role),
                 modifiers: Vec::new(),
                 language: None,
             });
@@ -2032,9 +2033,9 @@ mod tests {
             &mut diagnostics,
         );
         assert_eq!(tokens.len(), 2);
-        assert_eq!(tokens[0].role, "unparsed");
+        assert_eq!(&*tokens[0].role, "unparsed");
         assert_eq!(tokens[0].offset, 10);
-        assert_eq!(tokens[1].role, "whitespace");
+        assert_eq!(&*tokens[1].role, "whitespace");
         assert_eq!(diagnostics.len(), 1);
         assert_eq!(diagnostics[0].code, "unparsed-region");
         assert_eq!(diagnostics[0].severity, "warning");
@@ -2054,7 +2055,7 @@ mod tests {
             &mut failed_diagnostics,
         );
         assert!(failed_diagnostics.is_empty());
-        assert_eq!(failed_tokens[0].role, "invalid");
+        assert_eq!(&*failed_tokens[0].role, "invalid");
 
         let mut whitespace_tokens = Vec::new();
         let mut whitespace_diagnostics = Vec::new();

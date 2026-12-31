@@ -37,10 +37,10 @@ fn semantic_signature(stream: &semalume::TokenStream, text: &str) -> Vec<(String
     stream
         .tokens
         .iter()
-        .filter(|token| token.role != "whitespace")
+        .filter(|token| &*token.role != "whitespace")
         .map(|token| {
             (
-                token.role.clone(),
+                token.role.to_string(),
                 text[token.offset..token.offset + token.length].to_string(),
             )
         })
@@ -234,7 +234,7 @@ fn markdown_malformed_input_is_left_untouched() {
     let model = block_model("markdown");
     let input = "#   Title  \n\n`unclosed code\n\n[a](x\n\n**unclosed bold\n";
     let stream = lexicon.tokenize("markdown", None, input).unwrap();
-    assert!(stream.tokens.iter().any(|token| token.role == "invalid"));
+    assert!(stream.tokens.iter().any(|token| &*token.role == "invalid"));
     let edits = format_document(&stream, input, &model).unwrap();
     assert!(edits.is_empty(), "malformed markdown was rewritten: {edits:?}");
 }
@@ -384,7 +384,7 @@ fn whitespace_only_tokens_of_text_role_are_trivia() {
     let stream = lexicon.tokenize("javascript", None, input).unwrap();
     assert!(
         stream.tokens.iter().any(|token| {
-            (token.role == "text" || token.role == "whitespace")
+            (&*token.role == "text" || &*token.role == "whitespace")
                 && token.length > 0
                 && input[token.offset..token.offset + token.length]
                     .chars()

@@ -437,7 +437,7 @@ fn significant<'a>(stream: &'a TokenStream, input: &'a str) -> Vec<SigToken<'a>>
         let Some(text) = input.get(token.offset..token.offset + token.length) else {
             continue;
         };
-        if token.role == "whitespace" || text.chars().all(char::is_whitespace) {
+        if &*token.role == "whitespace" || text.chars().all(char::is_whitespace) {
             continue;
         }
         let blank_before = previous_end
@@ -471,7 +471,7 @@ fn is_comment(role: &str) -> bool {
 /// Malformed input safety: recovery regions are never rewritten.
 fn has_recovery(stream: &TokenStream) -> bool {
     stream.tokens.iter().any(|token| {
-        matches!(token.role.as_str(), "invalid" | "unparsed")
+        matches!(&*token.role, "invalid" | "unparsed")
             || token.modifiers.iter().any(|modifier| modifier == "recovered")
     })
 }
@@ -661,7 +661,7 @@ fn build_docs(
                 Some(open),
                 Some(close),
                 Some(&open_role),
-                Some(token.role),
+                Some(&*token.role),
                 ctx,
                 open_space_before,
             );
@@ -669,7 +669,7 @@ fn build_docs(
         }
         let pending_blank = token.blank_before;
         let frame = &mut frames.last_mut().unwrap().1;
-        if is_comment(token.role) {
+        if is_comment(&token.role) {
             if pending_blank && ctx.model.options.max_blank_lines > 0 {
                 frame.push_blank_line();
             }
@@ -680,7 +680,7 @@ fn build_docs(
             continue;
         }
         if ctx.is_separator(text) {
-            frame.push(Doc::Text(text.to_string()), Some(text), ctx, token.space_before, Some(token.role));
+            frame.push(Doc::Text(text.to_string()), Some(text), ctx, token.space_before, Some(&*token.role));
             frame.push_break(Doc::Line);
             continue;
         }
@@ -690,7 +690,7 @@ fn build_docs(
                 None,
                 ctx,
                 token.space_before,
-                Some(token.role),
+                Some(&*token.role),
             );
             continue;
         }
@@ -702,7 +702,7 @@ fn build_docs(
             Some(text),
             ctx,
             token.space_before,
-            Some(token.role),
+            Some(&*token.role),
         );
     }
     if frames.len() != 1 {
@@ -751,7 +751,7 @@ fn finish(mut text: String, input: &str, options: &FormattingOptions) -> String 
 /// because the block grammars leave block markers unparsed.
 fn has_block_recovery(stream: &TokenStream) -> bool {
     stream.tokens.iter().any(|token| {
-        token.role == "invalid"
+        &*token.role == "invalid"
             || token.modifiers.iter().any(|modifier| modifier == "recovered")
     })
 }

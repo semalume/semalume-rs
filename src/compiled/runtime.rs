@@ -4435,18 +4435,18 @@ impl<'a> PathState<'a> {
         (rank_texts(&self.path_texts), rank_texts(&self.segment_texts))
     }
 
-    fn binding_for(&self, path: u32, capture: u32) -> (&str, &[String]) {
+    fn binding_for(&self, path: u32, capture: u32) -> (Arc<str>, &[String]) {
         let spec = self.spec;
         if let Some(index) = self.path_binding[path as usize] {
             let binding = &spec.bindings[index];
-            return (binding.role.as_str(), &binding.modifiers);
+            return (Arc::clone(&spec.binding_roles[index]), &binding.modifiers);
         }
         if let Some(index) = self.segment_binding[capture as usize] {
             let binding = &spec.bindings[index];
-            return (binding.role.as_str(), &binding.modifiers);
+            return (Arc::clone(&spec.binding_roles[index]), &binding.modifiers);
         }
         (
-            spec.defaults.role.as_str(),
+            Arc::clone(&spec.role_pool.default),
             &spec.default_binding_modifiers,
         )
     }
@@ -4924,6 +4924,7 @@ fn push_gap(
     end: usize,
     input: &str,
     parsed_ok: bool,
+    roles: &RolePool,
     defaults: &DefaultsSpec,
     base_offset: usize,
     diagnostics: &mut Vec<Diagnostic>,
@@ -4946,9 +4947,9 @@ fn push_gap(
         if run_end <= run_start {
             return;
         }
-        let (role, modifiers): (&str, Vec<String>) = if whitespace {
+        let (role, modifiers): (Arc<str>, Vec<String>) = if whitespace {
             (
-                defaults.whitespace_role.as_str(),
+                Arc::clone(&roles.whitespace),
                 defaults.modifiers.clone(),
             )
         } else if parsed_ok {
@@ -4960,7 +4961,7 @@ fn push_gap(
                 end_offset: Some(start + run_end + base_offset),
                 ..Diagnostic::default()
             });
-            (defaults.unparsed_role.as_str(), defaults.modifiers.clone())
+            (Arc::clone(&roles.unparsed), defaults.modifiers.clone())
         } else {
             let recovered = recovered_modifiers.get_or_insert_with(|| {
                 let mut modifiers = defaults.modifiers.clone();
@@ -4970,14 +4971,14 @@ fn push_gap(
                 }
                 modifiers
             });
-            (defaults.invalid_role.as_str(), recovered.clone())
+            (Arc::clone(&roles.invalid), recovered.clone())
         };
         out.push(Token {
             offset: start + run_start + base_offset,
             length: run_end - run_start,
             line: 0,
             column: 0,
-            role: role.to_string(),
+            role,
             modifiers,
             language: None,
         });
@@ -5213,6 +5214,7 @@ fn tokenize_region(
                 leaf.offset,
                 input,
                 true,
+                &spec.role_pool,
                 defaults,
                 base_offset,
                 diagnostics,
@@ -5224,7 +5226,7 @@ fn tokenize_region(
             length: leaf.length,
             line: 0,
             column: 0,
-            role: role.to_string(),
+            role,
             modifiers: binding_modifiers.to_vec(),
             language: None,
         };
@@ -5255,6 +5257,7 @@ fn tokenize_region(
             input.len(),
             input,
             true,
+            &spec.role_pool,
             defaults,
             base_offset,
             diagnostics,
@@ -5444,6 +5447,17 @@ impl CompiledPlan {
                 modifiers.dedup();
                 modifiers
             };
+            language.role_pool = RolePool {
+                default: Arc::from(language.defaults.role.as_str()),
+                whitespace: Arc::from(language.defaults.whitespace_role.as_str()),
+                unparsed: Arc::from(language.defaults.unparsed_role.as_str()),
+                invalid: Arc::from(language.defaults.invalid_role.as_str()),
+            };
+            language.binding_roles = language
+                .bindings
+                .iter()
+                .map(|binding| Arc::from(binding.role.as_str()))
+                .collect();
             let mut entry_names = std::collections::BTreeSet::new();
             for entry in &mut language.entries {
                 if entry.name.is_empty() || !entry_names.insert(entry.name.clone()) {
@@ -5784,7 +5798,7 @@ impl CompiledPlan {
                     .iter()
                     .map(|token| crate::tokenize::RoleToken {
                         length: token.length,
-                        role: token.role.clone(),
+                        role: token.role.to_string(),
                     })
                     .collect();
                 let (insertions, buffered) =
@@ -5808,7 +5822,7 @@ impl CompiledPlan {
                     .iter()
                     .map(|token| crate::tokenize::RoleToken {
                         length: token.length,
-                        role: token.role.clone(),
+                        role: token.role.to_string(),
                     })
                     .collect();
                 let merged = crate::tokenize::do_insertions(&insertions, &root_tokens);
@@ -5839,7 +5853,7 @@ impl CompiledPlan {
                                 .iter()
                                 .map(|token| crate::tokenize::RoleToken {
                                     length: token.length,
-                                    role: token.role.clone(),
+                                    role: token.role.to_string(),
                                 })
                                 .collect())
                         };
@@ -5865,7 +5879,7 @@ impl CompiledPlan {
                     .iter()
                     .map(|token| crate::tokenize::RoleToken {
                         length: token.length,
-                        role: token.role.clone(),
+                        role: token.role.to_string(),
                     })
                     .collect();
                 let merged = crate::tokenize::do_insertions(&insertions, &base_tokens);
@@ -5886,7 +5900,7 @@ impl CompiledPlan {
                 length: role_token.length,
                 line: position.0 + 1,
                 column: position.1 + 1,
-                role: role_token.role,
+                role: Arc::from(role_token.role),
                 modifiers: Vec::new(),
                 language: None,
             });
@@ -6103,6 +6117,25 @@ pub enum DelegateSpec {
     },
 }
 
+#[derive(Debug, Clone)]
+struct RolePool {
+    default: Arc<str>,
+    whitespace: Arc<str>,
+    unparsed: Arc<str>,
+    invalid: Arc<str>,
+}
+
+impl Default for RolePool {
+    fn default() -> Self {
+        Self {
+            default: Arc::from(""),
+            whitespace: Arc::from(""),
+            unparsed: Arc::from(""),
+            invalid: Arc::from(""),
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct LanguageSpec {
     pub id: String,
@@ -6117,6 +6150,10 @@ pub struct LanguageSpec {
     pub delegate: Option<DelegateSpec>,
     #[serde(skip)]
     default_binding_modifiers: Vec<String>,
+    #[serde(skip)]
+    role_pool: RolePool,
+    #[serde(skip)]
+    binding_roles: Vec<Arc<str>>,
     #[serde(skip)]
     path_bindings: FastMap<String, usize>,
     #[serde(skip)]
@@ -6300,7 +6337,7 @@ mod tests {
         let tokens: Vec<(&str, usize)> = stream
             .tokens
             .iter()
-            .map(|token| (token.role.as_str(), token.length))
+            .map(|token| ((&*token.role), token.length))
             .collect();
         assert_eq!(tokens, vec![("text", 1)]);
     }
@@ -6323,7 +6360,7 @@ mod tests {
         let tokens: Vec<(&str, usize, usize)> = stream
             .tokens
             .iter()
-            .map(|token| (token.role.as_str(), token.offset, token.length))
+            .map(|token| ((&*token.role), token.offset, token.length))
             .collect();
         assert_eq!(tokens, vec![("entity.name", 0, 1), ("entity.name", 1, 1)]);
     }
@@ -6374,7 +6411,7 @@ mod tests {
         let tokens: Vec<(&str, usize, usize)> = stream
             .tokens
             .iter()
-            .map(|token| (token.role.as_str(), token.offset, token.length))
+            .map(|token| ((&*token.role), token.offset, token.length))
             .collect();
         assert_eq!(tokens, vec![("keyword", 0, 1)]);
     }

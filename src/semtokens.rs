@@ -248,7 +248,7 @@ mod tests {
             length,
             line: 1,
             column: 1,
-            role: role.to_string(),
+            role: std::sync::Arc::from(role),
             modifiers: modifiers.iter().map(|m| m.to_string()).collect(),
             language: None,
         }
