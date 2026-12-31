@@ -184,6 +184,10 @@ fn common_properties() -> serde_json::Map<String, Value> {
         "lint".to_string(),
         json!({"type": "string", "description": "Semantic-lint artifact path used when grammar/classification are overridden."}),
     );
+    properties.insert(
+        "overlay".to_string(),
+        json!({"type": "string", "description": "Semantic-overlay artifact path (paired with the loaded grammar and semantics checksums)."}),
+    );
     properties
 }
 
@@ -392,6 +396,11 @@ impl McpServer {
             if let Some(lint) = params_str(args, "lint") {
                 lexicon
                     .load_semantic_lint(&language, Path::new(lint))
+                    .map_err(|error| (-32602, error.to_string()))?;
+            }
+            if let Some(overlay) = params_str(args, "overlay") {
+                lexicon
+                    .load_semantic_overlay(&language, Path::new(overlay))
                     .map_err(|error| (-32602, error.to_string()))?;
             }
             let entry = params_str(args, "entry").map(str::to_string);

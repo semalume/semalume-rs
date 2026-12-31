@@ -37,13 +37,13 @@ fn usage() -> ! {
            stream    --grammar G --classification C --input FILE [--entry E] [--chunk-size N]\n\
            index     --grammar G --classification C [--language L] (--file URI=FILE ... | --input FILE ... | --dir DIR) [--output FILE] [--format scip|lsif]\n\
            validate  --language-dir DIR --vocabulary V [--build-dir D]\n\
-                     | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L]\n\
+                     | --classification C --grammar G [--vocabulary V] [--theme T] [--lint L] [--overlay O]\n\
                      [--format text|json|sarif]  (json: semalume.validation-report; sarif: SARIF 2.1.0)\n\
            lint      --grammar G --classification C --lint L [--entry E] --input FILE\n\
-           lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--model FILE] [--index-cache FILE]\n\
+           lsp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--overlay O] [--vocabulary V] [--model FILE] [--index-cache FILE]\n\
                      | --workspace FILE [--vocabulary V] [--model FILE]\n\
-           mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--model FILE]\n\
-           smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
+           mcp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--overlay O] [--model FILE]\n\
+           smp       --grammar G --classification C [--language L] [--entry E] [--lint L] [--overlay O] [--vocabulary V] [--theme T] [--profile P] [--model FILE]\n\
            tailor    --language ID --deep-grammar FILE --smls FILE [--out-dir DIR] [--grammar-name NAME]\n\
            version\n\
          artifact resolution (instead of explicit --grammar/--classification):\n\
@@ -91,6 +91,7 @@ const KNOWN_OPTIONS: &[&str] = &[
     "offset",
     "on-type",
     "out-dir",
+    "overlay",
     "output",
     "profile",
     "range",
@@ -203,12 +204,14 @@ fn load_language(args: &Args) -> Result<Lexicon, String> {
             .map_err(|error| error.to_string())?;
         apply_compiled_plan(args, &mut lexicon)?;
         apply_semantic_lint(args, &mut lexicon, &language_id)?;
+        apply_semantic_overlay(args, &mut lexicon, &language_id)?;
         return Ok(lexicon);
     }
     if args.get("bundle").is_some() {
         let mut lexicon = load_language_from_bundle(args)?;
         apply_compiled_plan(args, &mut lexicon)?;
         apply_semantic_lint(args, &mut lexicon, &required_language(args))?;
+        apply_semantic_overlay(args, &mut lexicon, &required_language(args))?;
         return Ok(lexicon);
     }
     if args.get("cache").is_some()
@@ -218,6 +221,7 @@ fn load_language(args: &Args) -> Result<Lexicon, String> {
         let mut lexicon = load_language_from_cache(args)?;
         apply_compiled_plan(args, &mut lexicon)?;
         apply_semantic_lint(args, &mut lexicon, &required_language(args))?;
+        apply_semantic_overlay(args, &mut lexicon, &required_language(args))?;
         return Ok(lexicon);
     }
     eprintln!("missing --grammar");
@@ -228,6 +232,19 @@ fn apply_semantic_lint(args: &Args, lexicon: &mut Lexicon, language: &str) -> Re
     if let Some(lint_path) = args.get("lint") {
         lexicon
             .load_semantic_lint(language, &PathBuf::from(lint_path))
+            .map_err(|error| error.to_string())?;
+    }
+    Ok(())
+}
+
+fn apply_semantic_overlay(
+    args: &Args,
+    lexicon: &mut Lexicon,
+    language: &str,
+) -> Result<(), String> {
+    if let Some(overlay_path) = args.get("overlay") {
+        lexicon
+            .load_semantic_overlay(language, &PathBuf::from(overlay_path))
             .map_err(|error| error.to_string())?;
     }
     Ok(())
@@ -1355,6 +1372,19 @@ fn cmd_validate(args: &Args) -> Result<(), String> {
                     code: "lint-artifact".to_string(),
                     message: error.to_string(),
                     file: Some(lint_path.to_string()),
+                });
+            report.ok = false;
+        }
+    }
+    if let Some(overlay_path) = args.get("overlay") {
+        if let Err(error) = semalume::SemanticOverlayArtifact::load(&PathBuf::from(overlay_path)) {
+            report
+                .diagnostics
+                .push(semalume::validate::ValidationDiagnostic {
+                    severity: "error".to_string(),
+                    code: "overlay-artifact".to_string(),
+                    message: error.to_string(),
+                    file: Some(overlay_path.to_string()),
                 });
             report.ok = false;
         }

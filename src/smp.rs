@@ -211,6 +211,7 @@ impl SmpServer {
                     "semanticTokens": ["full", "range", "delta"],
                     "diagnostics": true,
                     "semanticLint": self.engine.lexicon().semantic_lint(&self.language).is_some(),
+                    "semanticOverlay": self.engine.lexicon().semantic_overlay(&self.language).is_some(),
                     "hover": true,
                     "symbols": true,
                     "semanticIndex": true,

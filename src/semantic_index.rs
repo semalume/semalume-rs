@@ -40,9 +40,83 @@ pub struct ScopePair {
     pub close: String,
 }
 
+/// A lossless-CST selector rule: leaf nodes matching the selector
+/// (`capture`/`path`/`role`/`kind`) are classified as a definition, reference,
+/// import, or export, and/or receive a symbol-kind override.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OverlaySelector {
+    #[serde(default)]
+    pub capture: Vec<String>,
+    #[serde(default)]
+    pub path: Vec<String>,
+    #[serde(default)]
+    pub role: Vec<String>,
+    #[serde(default)]
+    pub kind: Vec<String>,
+    #[serde(default)]
+    pub exclude_paths: Vec<String>,
+    /// `definition`, `reference`, `import`, or `export`.
+    #[serde(default)]
+    pub classification: Option<String>,
+    /// Symbol kind override (`function`, `class`, ...).
+    #[serde(default)]
+    pub symbol_kind: Option<String>,
+}
+
+impl OverlaySelector {
+    /// Whether the selector constrains at least one CST attribute.
+    pub fn constrained(&self) -> bool {
+        !(self.capture.is_empty()
+            && self.path.is_empty()
+            && self.role.is_empty()
+            && self.kind.is_empty())
+    }
+
+    /// Matches a lossless-CST node by capture kind, grammar kind, role, and
+    /// dot-separated path (*, ** allowed in `path`/`exclude_paths`).
+    pub fn matches_node(&self, node: &crate::cst::CstNode) -> bool {
+        let path = node.path.as_deref().unwrap_or("");
+        if !self.capture.is_empty()
+            && !self.capture.iter().any(|value| value.as_str() == node.kind.as_ref())
+        {
+            return false;
+        }
+        if !self.kind.is_empty()
+            && !self.kind.iter().any(|value| value.as_str() == node.kind.as_ref())
+        {
+            return false;
+        }
+        if !self.role.is_empty()
+            && !self
+                .role
+                .iter()
+                .any(|value| node.role.as_deref() == Some(value.as_str()))
+        {
+            return false;
+        }
+        if !self.path.is_empty()
+            && !self
+                .path
+                .iter()
+                .any(|pattern| crate::semantic_lint::path_matches(pattern, path))
+        {
+            return false;
+        }
+        if self
+            .exclude_paths
+            .iter()
+            .any(|pattern| crate::semantic_lint::path_matches(pattern, path))
+        {
+            return false;
+        }
+        true
+    }
+}
+
 /// Optional declarative per-language symbol/scope overlay: which delimiter
-/// pairs introduce lexical scopes, and extra role prefixes that count as
-/// symbol definitions or identifier references.
+/// pairs introduce lexical scopes, role prefixes that count as definitions,
+/// references, imports, or exports, role-prefix symbol-kind overrides, and
+/// CST-selector rules.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SemanticOverlay {
     #[serde(default)]
@@ -51,6 +125,14 @@ pub struct SemanticOverlay {
     pub definition_roles: Vec<String>,
     #[serde(default)]
     pub reference_roles: Vec<String>,
+    #[serde(default)]
+    pub import_roles: Vec<String>,
+    #[serde(default)]
+    pub export_roles: Vec<String>,
+    #[serde(default)]
+    pub symbol_kinds: BTreeMap<String, String>,
+    #[serde(default)]
+    pub selectors: Vec<OverlaySelector>,
 }
 
 impl SemanticOverlay {
@@ -63,12 +145,43 @@ impl SemanticOverlay {
             }],
             definition_roles: Vec::new(),
             reference_roles: Vec::new(),
+            import_roles: Vec::new(),
+            export_roles: Vec::new(),
+            symbol_kinds: BTreeMap::new(),
+            selectors: Vec::new(),
         }
     }
 
+    /// Validates overlay rule shapes (role prefixes, symbol kinds, selector
+    /// constraints and classifications).
+    pub fn validate(&self) -> std::result::Result<(), String> {
+        crate::semantic_overlay::validate_overlay(self)
+    }
+
+    fn matches_role(prefixes: &[String], role: &str) -> bool {
+        prefixes
+            .iter()
+            .any(|prefix| role.starts_with(prefix.as_str()))
+    }
+
+    fn symbol_kind_for(&self, role: &str) -> Option<&str> {
+        self.symbol_kinds
+            .iter()
+            .filter(|(prefix, _)| role.starts_with(prefix.as_str()))
+            .max_by_key(|(prefix, _)| prefix.len())
+            .map(|(_, kind)| kind.as_str())
+    }
+
     pub fn from_json(value: &Value) -> Result<Self> {
-        serde_json::from_value(value.clone())
-            .map_err(|error| crate::error::SemalumeError::Json(error.to_string()))
+        let overlay: Self = serde_json::from_value(value.clone())
+            .map_err(|error| crate::error::SemalumeError::Json(error.to_string()))?;
+        overlay
+            .validate()
+            .map_err(|detail| crate::error::SemalumeError::InvalidManifest {
+                kind: crate::semantic_overlay::SEMANTIC_OVERLAY_KIND.to_string(),
+                detail,
+            })?;
+        Ok(overlay)
     }
 }
 
@@ -288,13 +401,18 @@ pub struct SemanticIndex<'a> {
 
 impl<'a> SemanticIndex<'a> {
     pub fn new(lexicon: &'a Lexicon) -> Self {
+        let overlays = lexicon
+            .semantic_overlays()
+            .into_iter()
+            .map(|(language, overlay)| (language.to_string(), overlay.clone()))
+            .collect();
         Self {
             lexicon,
             documents: BTreeMap::new(),
             occurrences: Vec::new(),
             vacant: Vec::new(),
             by_name: BTreeMap::new(),
-            overlays: BTreeMap::new(),
+            overlays,
             resolved: Vec::new(),
             symbol_roots: Vec::new(),
             parent: Vec::new(),
@@ -397,13 +515,17 @@ impl<'a> SemanticIndex<'a> {
                 detail: "document indices are out of range".to_string(),
             });
         }
+        let mut overlays = snapshot.overlays;
+        for (language, overlay) in lexicon.semantic_overlays() {
+            overlays.insert(language.to_string(), overlay.clone());
+        }
         Ok(Self {
             lexicon,
             documents: snapshot.documents,
             occurrences: snapshot.occurrences,
             vacant: snapshot.vacant,
             by_name: snapshot.by_name,
-            overlays: snapshot.overlays,
+            overlays,
             resolved: snapshot.resolved,
             symbol_roots: snapshot.symbol_roots,
             parent: snapshot.parent,
@@ -537,6 +659,56 @@ impl<'a> SemanticIndex<'a> {
         };
         let (token_scopes, scope_closes) = compute_token_scopes(&stream.tokens, text, scope_pairs);
 
+        // Selector rules match lossless-CST leaves (capture/path/role/kind)
+        // and classify the token occupying the same span.
+        let token_count = stream.tokens.len();
+        let mut selector_identifier = vec![false; token_count];
+        let mut selector_definition = vec![false; token_count];
+        let mut selector_reference = vec![false; token_count];
+        let mut selector_kind: Vec<Option<String>> = vec![None; token_count];
+        if let Some(overlay) = overlay.filter(|overlay| !overlay.selectors.is_empty()) {
+            if let Some(cst) = document_cst(self.lexicon, language, &stream, text) {
+                let leaves = cst.leaves();
+                let mut cursor = 0usize;
+                for rule in &overlay.selectors {
+                    for &leaf in &leaves {
+                        let node = &cst.nodes[leaf];
+                        if !rule.matches_node(node) {
+                            continue;
+                        }
+                        while cursor < token_count
+                            && stream.tokens[cursor].offset + stream.tokens[cursor].length
+                                <= node.start
+                        {
+                            cursor += 1;
+                        }
+                        let mut probe = cursor;
+                        while probe < token_count && stream.tokens[probe].offset < node.end {
+                            let token = &stream.tokens[probe];
+                            if token.offset == node.start
+                                && token.offset + token.length == node.end
+                            {
+                                selector_identifier[probe] = true;
+                                match rule.classification.as_deref() {
+                                    Some("definition" | "export") => {
+                                        selector_definition[probe] = true;
+                                    }
+                                    Some("reference" | "import") => {
+                                        selector_reference[probe] = true;
+                                    }
+                                    _ => {}
+                                }
+                                if let Some(kind) = &rule.symbol_kind {
+                                    selector_kind[probe] = Some(kind.clone());
+                                }
+                            }
+                            probe += 1;
+                        }
+                    }
+                }
+            }
+        }
+
         // `keyword.declaration` (and declaration keywords emitted as plain
         // `keyword`) declare the following identifier token.
         let mut paired_definitions = vec![false; stream.tokens.len()];
@@ -568,37 +740,40 @@ impl<'a> SemanticIndex<'a> {
             let paired = paired_definitions[index];
             let overlay_reference = overlay
                 .map(|overlay| {
-                    overlay
-                        .reference_roles
-                        .iter()
-                        .any(|prefix| token.role.starts_with(prefix.as_str()))
+                    SemanticOverlay::matches_role(&overlay.reference_roles, &token.role)
+                        || SemanticOverlay::matches_role(&overlay.import_roles, &token.role)
                 })
                 .unwrap_or(false);
-            let role_identifier = is_identifier_role(&token.role) || overlay_reference;
+            let overlay_definition = overlay
+                .map(|overlay| {
+                    SemanticOverlay::matches_role(&overlay.definition_roles, &token.role)
+                        || SemanticOverlay::matches_role(&overlay.export_roles, &token.role)
+                })
+                .unwrap_or(false);
+            let role_identifier = is_identifier_role(&token.role)
+                || overlay_reference
+                || overlay_definition
+                || selector_identifier[index];
             if !role_identifier && !paired && !declaration_modifier {
                 continue;
             }
             let start = token.offset + span.relative_start;
             let end = token.offset + span.relative_end;
             let range = line_index.range_of(text, start, end, INDEX_POSITION_ENCODING);
-            let overlay_definition = overlay
-                .map(|overlay| {
-                    overlay
-                        .definition_roles
-                        .iter()
-                        .any(|prefix| token.role.starts_with(prefix.as_str()))
-                })
-                .unwrap_or(false);
             let is_definition = declaration_modifier
                 || paired
                 || is_definition_role(&token.role)
-                || overlay_definition;
+                || overlay_definition
+                || selector_definition[index];
+            let role_kind = selector_kind[index]
+                .as_deref()
+                .or_else(|| overlay.and_then(|overlay| overlay.symbol_kind_for(&token.role)))
+                .unwrap_or_else(|| symbol_kind(&token.role));
             let weak_definition = is_definition
                 && !declaration_modifier
                 && !paired
-                && matches!(symbol_kind(&token.role), "function" | "method")
+                && matches!(role_kind, "function" | "method")
                 && next_significant_is_open_paren(&stream.tokens, index, text);
-            let role_kind = symbol_kind(&token.role);
             let kind = if paired && role_kind == "variable" {
                 paired_declaration_kinds[index].unwrap_or(role_kind)
             } else {
@@ -1675,6 +1850,46 @@ pub fn is_definition_role(role: &str) -> bool {
 }
 
 /// Coarse symbol kind derived from a token role.
+fn document_cst(
+    lexicon: &Lexicon,
+    language_id: &str,
+    stream: &crate::tokenize::TokenStream,
+    text: &str,
+) -> Option<crate::cst::Cst> {
+    let language = lexicon.language(language_id)?;
+    let entry = stream.entry.clone();
+    let (shape, complete) = if language.classification.delegate.is_some() {
+        (None, true)
+    } else {
+        match language.grammar.artifact.parse_shape(&entry, text) {
+            Ok(shape) => (Some(shape), true),
+            Err(_) => match language.grammar.artifact.parse_shape_recovering(&entry, text) {
+                Ok(envelope) => {
+                    if envelope.get("ok").and_then(Value::as_bool) == Some(true) {
+                        (envelope.get("shape").cloned(), true)
+                    } else {
+                        (
+                            envelope
+                                .get("shape")
+                                .cloned()
+                                .or_else(|| envelope.get("partial").cloned()),
+                            false,
+                        )
+                    }
+                }
+                Err(_) => (None, false),
+            },
+        }
+    };
+    Some(crate::cst::build(
+        stream,
+        text,
+        shape.as_ref(),
+        complete,
+        Some(&language.classification),
+    ))
+}
+
 pub fn symbol_kind(role: &str) -> &'static str {
     let lower = role.to_ascii_lowercase();
     if lower.contains("function") || lower.contains("method") {

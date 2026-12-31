@@ -10,6 +10,8 @@ use crate::artifact::{
 };
 use crate::error::{Result, SemalumeError};
 use crate::semantic_lint::SemanticLintArtifact;
+use crate::semantic_overlay::SemanticOverlayArtifact;
+use crate::semantic_index::SemanticOverlay;
 
 /// Maximum nesting depth for delegate composition (guards against cycles).
 pub(crate) const MAX_DELEGATE_DEPTH: usize = 8;
@@ -415,6 +417,7 @@ pub struct LoadedLanguage {
     pub classification: ClassificationArtifact,
     pub grammar: LoadedGrammar,
     pub semantic_lint: Option<SemanticLintArtifact>,
+    pub semantic_overlay: Option<SemanticOverlayArtifact>,
 }
 
 #[derive(Default)]
@@ -449,6 +452,7 @@ impl Lexicon {
                 classification,
                 grammar,
                 semantic_lint: None,
+                semantic_overlay: None,
             },
         );
         Ok(())
@@ -466,6 +470,7 @@ impl Lexicon {
     ) -> Result<()> {
         self.load_language(language_id, grammar_path, classification_path)?;
         self.load_sibling_compiled_plan(language_id, classification_path)?;
+        self.load_sibling_semantic_overlay(language_id, classification_path)?;
         let mut visited = std::collections::HashSet::new();
         let mut queue: Vec<(String, std::path::PathBuf)> =
             vec![(language_id.to_string(), classification_path.to_path_buf())];
@@ -511,6 +516,7 @@ impl Lexicon {
                         .is_ok()
                     {
                         self.load_sibling_compiled_plan(&dependency, &class_candidate)?;
+                        self.load_sibling_semantic_overlay(&dependency, &class_candidate)?;
                         queue.push((dependency.clone(), class_candidate));
                         break;
                     }
@@ -541,6 +547,7 @@ impl Lexicon {
                 classification,
                 grammar,
                 semantic_lint: None,
+                semantic_overlay: None,
             },
         );
         Ok(())
@@ -586,6 +593,82 @@ impl Lexicon {
         self.languages
             .get(language_id)
             .and_then(|language| language.semantic_lint.as_ref())
+    }
+
+    /// Loads a semantic-overlay artifact (`*.smlo.json`) and attaches it to
+    /// an already-loaded language. The artifact must be sealed and paired
+    /// with the loaded grammar and semantics checksums.
+    pub fn load_semantic_overlay(
+        &mut self,
+        language_id: &str,
+        path: &std::path::Path,
+    ) -> Result<()> {
+        let artifact = SemanticOverlayArtifact::load(path)?;
+        self.attach_semantic_overlay(language_id, artifact)
+    }
+
+    pub fn load_semantic_overlay_from_json(
+        &mut self,
+        language_id: &str,
+        json: &str,
+    ) -> Result<()> {
+        let artifact = SemanticOverlayArtifact::from_json(json)?;
+        self.attach_semantic_overlay(language_id, artifact)
+    }
+
+    pub fn attach_semantic_overlay(
+        &mut self,
+        language_id: &str,
+        artifact: SemanticOverlayArtifact,
+    ) -> Result<()> {
+        artifact.validate()?;
+        let language =
+            self.languages
+                .get_mut(language_id)
+                .ok_or_else(|| SemalumeError::UnknownLanguage {
+                    language: language_id.to_string(),
+                })?;
+        artifact.verify_pairing(
+            language_id,
+            &language.classification.grammar.checksum,
+            &language.classification.checksum,
+        )?;
+        language.semantic_overlay = Some(artifact);
+        Ok(())
+    }
+
+    pub fn semantic_overlay(&self, language_id: &str) -> Option<&SemanticOverlay> {
+        self.languages
+            .get(language_id)
+            .and_then(|language| language.semantic_overlay.as_ref())
+            .map(|artifact| &artifact.overlay)
+    }
+
+    pub fn semantic_overlay_artifact(
+        &self,
+        language_id: &str,
+    ) -> Option<&SemanticOverlayArtifact> {
+        self.languages
+            .get(language_id)
+            .and_then(|language| language.semantic_overlay.as_ref())
+    }
+
+    /// Iterates `(language_id, overlay)` for every loaded language that has a
+    /// semantic overlay attached, in deterministic language-id order.
+    pub fn semantic_overlays(&self) -> Vec<(&str, &SemanticOverlay)> {
+        let mut ids: Vec<&str> = self
+            .languages
+            .iter()
+            .filter(|(_, language)| language.semantic_overlay.is_some())
+            .map(|(id, _)| id.as_str())
+            .collect();
+        ids.sort_unstable();
+        ids.into_iter()
+            .filter_map(|id| {
+                self.semantic_overlay(id)
+                    .map(|overlay| (id, overlay))
+            })
+            .collect()
     }
 
     /// Registers a verified compiled plan for this lexicon. Plans loaded here
@@ -658,6 +741,23 @@ impl Lexicon {
     ) -> bool {
         plan.language(language_id).is_some()
             && self.compiled_plan_mismatch(plan, language_id).is_none()
+    }
+
+    /// Auto-discovers `<language_id>.smlo.json` beside the classification
+    /// artifact and attaches it when present.
+    fn load_sibling_semantic_overlay(
+        &mut self,
+        language_id: &str,
+        classification_path: &std::path::Path,
+    ) -> Result<()> {
+        let Some(parent) = classification_path.parent() else {
+            return Ok(());
+        };
+        let overlay_path = parent.join(format!("{language_id}.smlo.json"));
+        if overlay_path.is_file() {
+            self.load_semantic_overlay(language_id, &overlay_path)?;
+        }
+        Ok(())
     }
 
     fn registered_compiled_plan(
