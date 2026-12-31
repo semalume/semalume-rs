@@ -55,6 +55,20 @@ struct MemoEntry {
     stream: Arc<TokenStream>,
     cst: Option<Weak<Cst>>,
     revision: u64,
+    last_used: u64,
+    has_recovery: bool,
+}
+
+const MEMO_MAX_ENTRIES: usize = 16;
+const MEMO_MAX_TOKENS: usize = 128 * 1024;
+
+fn stream_has_recovery(stream: &TokenStream) -> bool {
+    stream.tokens.iter().any(|token| {
+        matches!(&*token.role, "invalid" | "unparsed")
+            || token.modifiers.iter().any(|modifier| modifier == "recovered")
+    }) || stream.diagnostics.iter().any(|diagnostic| {
+        matches!(diagnostic.code.as_str(), "parse-recovery" | "parse-failed")
+    })
 }
 
 #[derive(Debug, Clone)]
@@ -68,6 +82,7 @@ pub struct DocumentSnapshot {
     pub stream: Arc<TokenStream>,
     pub last_update: String,
     pub cst: Option<Arc<Cst>>,
+    has_recovery: bool,
 }
 
 /// Content-addressed incremental engine for one language pair.
@@ -79,6 +94,8 @@ pub struct IncrementalEngine {
     entry: Option<String>,
     documents: HashMap<String, DocumentSnapshot>,
     memo: HashMap<String, MemoEntry>,
+    memo_clock: u64,
+    memo_tokens: usize,
     diagnostic_memo: HashMap<String, Vec<Diagnostic>>,
     revision: u64,
     stats: EngineStats,
@@ -92,6 +109,8 @@ impl IncrementalEngine {
             entry: entry.map(str::to_string),
             documents: HashMap::new(),
             memo: HashMap::new(),
+            memo_clock: 0,
+            memo_tokens: 0,
             diagnostic_memo: HashMap::new(),
             revision: 1,
             stats: EngineStats::default(),
@@ -142,6 +161,58 @@ impl IncrementalEngine {
         self.memo.len()
     }
 
+    fn memo_insert(
+        &mut self,
+        hash: String,
+        stream: Arc<TokenStream>,
+        cst: Option<Weak<Cst>>,
+        has_recovery: bool,
+    ) {
+        let tokens = stream.tokens.len();
+        if let Some(existing) = self.memo.get_mut(&hash) {
+            if existing.revision == self.revision {
+                self.memo_tokens = self
+                    .memo_tokens
+                    .saturating_sub(existing.stream.tokens.len());
+                existing.stream = stream;
+                existing.cst = cst;
+                existing.has_recovery = has_recovery;
+                self.memo_clock = self.memo_clock.wrapping_add(1);
+                existing.last_used = self.memo_clock;
+                self.memo_tokens += tokens;
+                return;
+            }
+        }
+        while !self.memo.is_empty()
+            && (self.memo.len() >= MEMO_MAX_ENTRIES
+                || self.memo_tokens.saturating_add(tokens) > MEMO_MAX_TOKENS)
+        {
+            let oldest = self
+                .memo
+                .iter()
+                .min_by_key(|(_, entry)| entry.last_used)
+                .map(|(key, _)| key.clone());
+            let Some(key) = oldest else { break };
+            if let Some(removed) = self.memo.remove(&key) {
+                self.memo_tokens = self
+                    .memo_tokens
+                    .saturating_sub(removed.stream.tokens.len());
+            }
+        }
+        self.memo_clock = self.memo_clock.wrapping_add(1);
+        self.memo.insert(
+            hash,
+            MemoEntry {
+                stream,
+                cst,
+                revision: self.revision,
+                last_used: self.memo_clock,
+                has_recovery,
+            },
+        );
+        self.memo_tokens += tokens;
+    }
+
     /// Salsa-style invalidation: a changed grammar/classification (or other
     /// artifact revision) bumps the revision and drops every memoized query so
     /// the next request re-derives from the current artifacts.
@@ -149,21 +220,25 @@ impl IncrementalEngine {
         self.revision += 1;
         self.stats.invalidations += 1;
         self.memo.clear();
+        self.memo_tokens = 0;
         self.diagnostic_memo.clear();
         for document in self.documents.values_mut() {
             document.cst = None;
         }
     }
 
-    fn compute(&mut self, text: &str) -> Result<(Arc<TokenStream>, Option<Arc<Cst>>)> {
+    fn compute(&mut self, text: &str) -> Result<(Arc<TokenStream>, Option<Arc<Cst>>, bool)> {
         let hash = cst::text_hash(text);
         if let Some(entry) = self.memo.get_mut(&hash) {
             if entry.revision == self.revision {
                 self.stats.memo_hits += 1;
                 self.stats.queries += 1;
+                self.memo_clock = self.memo_clock.wrapping_add(1);
+                entry.last_used = self.memo_clock;
                 return Ok((
                     Arc::clone(&entry.stream),
                     entry.cst.as_ref().and_then(Weak::upgrade),
+                    entry.has_recovery,
                 ));
             }
         }
@@ -173,16 +248,15 @@ impl IncrementalEngine {
             self.lexicon
                 .tokenize(&self.language, self.entry.as_deref(), text)?,
         );
+        let has_recovery = stream_has_recovery(&stream);
         let built = self.build_cst(&stream, text).map(Arc::new);
-        self.memo.insert(
+        self.memo_insert(
             hash,
-            MemoEntry {
-                stream: Arc::clone(&stream),
-                cst: built.as_ref().map(Arc::downgrade),
-                revision: self.revision,
-            },
+            Arc::clone(&stream),
+            built.as_ref().map(Arc::downgrade),
+            has_recovery,
         );
-        Ok((stream, built))
+        Ok((stream, built, has_recovery))
     }
 
     fn build_cst(&self, stream: &TokenStream, text: &str) -> Option<Cst> {
@@ -223,7 +297,7 @@ impl IncrementalEngine {
     }
 
     pub fn open(&mut self, uri: &str, version: i64, text: &str) -> Result<DocumentSnapshot> {
-        let (stream, built) = self.compute(text)?;
+        let (stream, built, has_recovery) = self.compute(text)?;
         let snapshot = DocumentSnapshot {
             uri: uri.to_string(),
             language: self.language.clone(),
@@ -234,6 +308,7 @@ impl IncrementalEngine {
             stream,
             last_update: "full".to_string(),
             cst: built,
+            has_recovery,
         };
         self.documents.insert(uri.to_string(), snapshot.clone());
         Ok(snapshot)
@@ -285,11 +360,16 @@ impl IncrementalEngine {
             return Ok(snapshot);
         }
 
-        if let Some(entry) = self.memo.get(&new_hash) {
+        if let Some(entry) = self.memo.get_mut(&new_hash) {
             if entry.revision == self.revision {
                 self.stats.memo_hits += 1;
                 self.stats.queries += 1;
                 self.stats.memo_reuse_updates += 1;
+                let stream = Arc::clone(&entry.stream);
+                let cst = entry.cst.as_ref().and_then(Weak::upgrade);
+                let has_recovery = entry.has_recovery;
+                self.memo_clock = self.memo_clock.wrapping_add(1);
+                entry.last_used = self.memo_clock;
                 let snapshot = DocumentSnapshot {
                     uri: uri.to_string(),
                     language: self.language.clone(),
@@ -297,9 +377,10 @@ impl IncrementalEngine {
                     text: new_text,
                     text_hash: new_hash,
                     revision: self.revision,
-                    stream: Arc::clone(&entry.stream),
+                    stream,
                     last_update: "memo-hit".to_string(),
-                    cst: entry.cst.as_ref().and_then(Weak::upgrade),
+                    cst,
+                    has_recovery,
                 };
                 self.documents.insert(uri.to_string(), snapshot.clone());
                 return Ok(snapshot);
@@ -315,9 +396,15 @@ impl IncrementalEngine {
             changed_old_end,
             changed_new_end,
         );
-        let (stream, cst, last_update) = match outcome {
+        let (stream, cst, last_update, has_recovery) = match outcome {
             Some((stream, splice)) => {
                 self.stats.incremental_updates += 1;
+                // Reusing the retained CST mutates it in place; drop any memo
+                // weak reference to the previous text so a later revert to
+                // that text cannot observe the mutated tree.
+                if let Some(entry) = self.memo.get_mut(&previous.text_hash) {
+                    entry.cst = None;
+                }
                 let reused = if self.lexicon.semantic_lint(&self.language).is_none() {
                     previous.cst.take().and_then(|previous_cst| {
                         let classification = self.lexicon.classification(&self.language);
@@ -352,28 +439,27 @@ impl IncrementalEngine {
                     Arc::new(stream),
                     reused.map(Arc::new),
                     "incremental".to_string(),
+                    false,
                 )
             }
             None => {
                 self.stats.full_fallbacks += 1;
-                let (stream, built) = match self.compute(&new_text) {
+                let (stream, built, has_recovery) = match self.compute(&new_text) {
                     Ok(value) => value,
                     Err(error) => {
                         self.documents.insert(uri.to_string(), previous);
                         return Err(error);
                     }
                 };
-                (stream, built, "full-fallback".to_string())
+                (stream, built, "full-fallback".to_string(), has_recovery)
             }
         };
         if last_update != "full-fallback" {
-            self.memo.insert(
+            self.memo_insert(
                 new_hash.clone(),
-                MemoEntry {
-                    stream: Arc::clone(&stream),
-                    cst: cst.as_ref().map(Arc::downgrade),
-                    revision: self.revision,
-                },
+                Arc::clone(&stream),
+                cst.as_ref().map(Arc::downgrade),
+                has_recovery,
             );
         }
         let snapshot = DocumentSnapshot {
@@ -386,6 +472,7 @@ impl IncrementalEngine {
             stream,
             last_update,
             cst,
+            has_recovery,
         };
         self.documents.insert(uri.to_string(), snapshot.clone());
         Ok(snapshot)
@@ -672,19 +759,7 @@ impl IncrementalEngine {
         // When the previous document was clean, an edit that introduces
         // recovery tokens can make the full-document parse fail outside the
         // window too (recovery spans are context-sensitive): fall back.
-        let previous_had_recovery = previous.stream.tokens.iter().any(|token| {
-            matches!(&*token.role, "invalid" | "unparsed")
-                || token.modifiers.iter().any(|modifier| modifier == "recovered")
-        }) || previous.stream.diagnostics.iter().any(|diagnostic| {
-            matches!(diagnostic.code.as_str(), "parse-recovery" | "parse-failed")
-        });
-        let new_has_recovery = new_tokens.tokens.iter().any(|token| {
-            matches!(&*token.role, "invalid" | "unparsed")
-                || token.modifiers.iter().any(|modifier| modifier == "recovered")
-        }) || new_tokens.diagnostics.iter().any(|diagnostic| {
-            matches!(diagnostic.code.as_str(), "parse-recovery" | "parse-failed")
-        });
-        if previous_had_recovery || new_has_recovery {
+        if previous.has_recovery || stream_has_recovery(&new_tokens) {
             return None;
         }
         // Splice: unchanged prefix tokens, re-tokenized window, shifted suffix.
