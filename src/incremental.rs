@@ -33,6 +33,11 @@ struct SpliceInfo {
     delta: isize,
 }
 
+struct WindowSplice {
+    info: SpliceInfo,
+    new_tokens: TokenStream,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct EngineStats {
     pub queries: u64,
@@ -61,6 +66,10 @@ struct MemoEntry {
 
 const MEMO_MAX_ENTRIES: usize = 16;
 const MEMO_MAX_TOKENS: usize = 128 * 1024;
+/// Streams above this token count are not retained in the content-addressed
+/// memo cache; keeps memory bounded for large documents and lets their
+/// incremental edit paths reuse the sole token-stream allocation in place.
+const MEMO_MAX_ENTRY_TOKENS: usize = 16 * 1024;
 
 #[derive(Debug, Clone)]
 struct PendingCst {
@@ -105,6 +114,7 @@ pub struct IncrementalEngine {
     documents: HashMap<String, DocumentSnapshot>,
     memo: HashMap<String, MemoEntry>,
     pending_cst: HashMap<String, PendingCst>,
+    hash_checkpoints: HashMap<String, cst::HashCheckpoints>,
     memo_clock: u64,
     memo_tokens: usize,
     diagnostic_memo: HashMap<String, Vec<Diagnostic>>,
@@ -122,6 +132,7 @@ impl IncrementalEngine {
             documents: HashMap::new(),
             memo: HashMap::new(),
             pending_cst: HashMap::new(),
+            hash_checkpoints: HashMap::new(),
             memo_clock: 0,
             memo_tokens: 0,
             diagnostic_memo: HashMap::new(),
@@ -166,11 +177,13 @@ impl IncrementalEngine {
     /// Restores a previously captured snapshot (used by SMP transactions).
     pub fn restore_document(&mut self, snapshot: DocumentSnapshot) {
         self.pending_cst.remove(&snapshot.uri);
+        self.hash_checkpoints.remove(&snapshot.uri);
         self.documents.insert(snapshot.uri.clone(), snapshot);
     }
 
     pub fn drop_document(&mut self, uri: &str) -> Option<DocumentSnapshot> {
         self.pending_cst.remove(uri);
+        self.hash_checkpoints.remove(uri);
         self.documents.remove(uri)
     }
 
@@ -197,6 +210,9 @@ impl IncrementalEngine {
         has_recovery: bool,
     ) {
         let tokens = stream.tokens.len();
+        if tokens > MEMO_MAX_ENTRY_TOKENS {
+            return;
+        }
         if let Some(existing) = self.memo.get_mut(&hash) {
             if existing.revision == self.revision {
                 self.memo_tokens = self
@@ -249,6 +265,7 @@ impl IncrementalEngine {
         self.stats.invalidations += 1;
         self.memo.clear();
         self.pending_cst.clear();
+        self.hash_checkpoints.clear();
         self.memo_tokens = 0;
         self.diagnostic_memo.clear();
         for document in self.documents.values_mut() {
@@ -331,12 +348,13 @@ impl IncrementalEngine {
 
     pub fn open(&mut self, uri: &str, version: i64, text: &str) -> Result<DocumentSnapshot> {
         let (stream, built, has_recovery) = self.compute(text)?;
+        let (text_hash, checkpoints) = cst::text_hash_with_checkpoints(text);
         let snapshot = DocumentSnapshot {
             uri: uri.to_string(),
             language: self.language.clone(),
             version,
             text: text.to_string(),
-            text_hash: cst::text_hash(text),
+            text_hash,
             revision: self.revision,
             stream,
             last_update: "full".to_string(),
@@ -344,12 +362,14 @@ impl IncrementalEngine {
             has_recovery,
         };
         self.pending_cst.remove(uri);
+        self.hash_checkpoints.insert(uri.to_string(), checkpoints);
         self.documents.insert(uri.to_string(), snapshot.clone());
         Ok(snapshot)
     }
 
     pub fn close(&mut self, uri: &str) -> bool {
         self.pending_cst.remove(uri);
+        self.hash_checkpoints.remove(uri);
         self.documents.remove(uri).is_some()
     }
 
@@ -387,17 +407,25 @@ impl IncrementalEngine {
             new_text.replace_range(change.start..change.end, &change.text);
             self.stats.edits_applied += 1;
         }
-        let new_hash = cst::text_hash(&new_text);
         if new_text == previous.text {
             let mut snapshot = previous;
             snapshot.version = version;
             self.documents.insert(uri.to_string(), snapshot.clone());
             return Ok(snapshot);
         }
+        let (changed_start, changed_old_end, changed_new_end) =
+            diff_span(&previous.text, &new_text);
+        let (new_hash, new_checkpoints) = match self.hash_checkpoints.get(uri) {
+            Some(checkpoints) => {
+                cst::text_hash_reusing_checkpoints(&new_text, checkpoints, changed_start)
+            }
+            None => cst::text_hash_with_checkpoints(&new_text),
+        };
 
         if let Some(entry) = self.memo.get_mut(&new_hash) {
             if entry.revision == self.revision {
                 self.pending_cst.remove(uri);
+                self.hash_checkpoints.insert(uri.to_string(), new_checkpoints);
                 self.stats.memo_hits += 1;
                 self.stats.queries += 1;
                 self.stats.memo_reuse_updates += 1;
@@ -423,8 +451,6 @@ impl IncrementalEngine {
             }
         }
 
-        let (changed_start, changed_old_end, changed_new_end) =
-            diff_span(&previous.text, &new_text);
         let outcome = self.try_incremental(
             &previous,
             &new_text,
@@ -435,7 +461,7 @@ impl IncrementalEngine {
         let mut pending_to_store: Option<PendingCst> = None;
         self.pending_cst.remove(uri);
         let (stream, cst, last_update, has_recovery) = match outcome {
-            Some((stream, splice)) => {
+            Some(WindowSplice { info: splice, new_tokens }) => {
                 self.stats.incremental_updates += 1;
                 // Reusing the retained CST mutates it in place; drop any memo
                 // weak reference to the previous text so a later revert to
@@ -443,6 +469,25 @@ impl IncrementalEngine {
                 if let Some(entry) = self.memo.get_mut(&previous.text_hash) {
                     entry.cst = None;
                 }
+                let stream = if Arc::strong_count(&previous.stream) == 1 {
+                    let stream_mut = Arc::get_mut(&mut previous.stream).expect("sole reference");
+                    splice_stream_in_place(
+                        stream_mut,
+                        &previous.text,
+                        &new_text,
+                        splice,
+                        new_tokens,
+                    );
+                    Arc::clone(&previous.stream)
+                } else {
+                    Arc::new(build_spliced_stream_shared(
+                        &previous.stream,
+                        &previous.text,
+                        &new_text,
+                        splice,
+                        new_tokens,
+                    ))
+                };
                 // The retained-CST splice is deferred until the CST is
                 // requested, so an edit that only consumes tokens pays for
                 // windowed re-tokenization and the token-stream splice only.
@@ -459,7 +504,7 @@ impl IncrementalEngine {
                     }
                 }
                 (
-                    Arc::new(stream),
+                    stream,
                     None,
                     "incremental".to_string(),
                     false,
@@ -480,6 +525,8 @@ impl IncrementalEngine {
         if let Some(pending) = pending_to_store {
             self.pending_cst.insert(uri.to_string(), pending);
         }
+        self.hash_checkpoints
+            .insert(uri.to_string(), new_checkpoints);
         if last_update != "full-fallback" {
             self.memo_insert(
                 new_hash.clone(),
@@ -676,7 +723,7 @@ impl IncrementalEngine {
         changed_start: usize,
         changed_old_end: usize,
         _changed_new_end: usize,
-    ) -> Option<(TokenStream, SpliceInfo)> {
+    ) -> Option<WindowSplice> {
         let old_text = &previous.text;
         if old_text.is_empty() || new_text.is_empty() {
             return None;
@@ -759,7 +806,7 @@ impl IncrementalEngine {
                 continue;
             }
             tried.push((window_start, window_old_end));
-            if let Some(result) = self.splice_window(
+            if let Some(result) = self.prove_window(
                 previous,
                 new_text,
                 window_start,
@@ -772,14 +819,14 @@ impl IncrementalEngine {
         None
     }
 
-    fn splice_window(
+    fn prove_window(
         &mut self,
         previous: &DocumentSnapshot,
         new_text: &str,
         window_start: usize,
         window_old_end: usize,
         delta: isize,
-    ) -> Option<(TokenStream, SpliceInfo)> {
+    ) -> Option<WindowSplice> {
         let old_text = &previous.text;
         let window_new_end =
             (window_old_end as isize + delta).clamp(0, new_text.len() as isize) as usize;
@@ -840,119 +887,14 @@ impl IncrementalEngine {
         if !new_tokens.reconstructs(new_window) {
             return None;
         }
-        // Splice: unchanged prefix tokens, re-tokenized window, shifted suffix.
-        let prefix_end = previous
-            .stream
-            .tokens
-            .partition_point(|token| token.offset + token.length <= window_start);
-        let suffix_start = previous
-            .stream
-            .tokens
-            .partition_point(|token| token.offset < window_old_end);
-        // Position at the window start: derive from the last prefix token (or
-        // scan the prefix when the window begins the document), then advance
-        // across the old and new windows once.
-        let mut start_line = 0usize;
-        let mut start_column = 0usize;
-        if prefix_end > 0 {
-            let last = &previous.stream.tokens[prefix_end - 1];
-            start_line = last.line.saturating_sub(1);
-            start_column = last.column.saturating_sub(1);
-            let cursor = last.offset.min(window_start);
-            advance_position(&old_text[cursor..window_start], &mut start_line, &mut start_column);
-        } else if window_start > 0 {
-            advance_position(&old_text[..window_start], &mut start_line, &mut start_column);
-        }
-        let (mut old_end_line, mut old_end_column) = (start_line, start_column);
-        advance_position(old_window, &mut old_end_line, &mut old_end_column);
-        let (mut new_end_line, mut new_end_column) = (start_line, start_column);
-
-        let mut tokens: Vec<Token> = Vec::with_capacity(
-            prefix_end + new_tokens.tokens.len() + previous.stream.tokens.len() - suffix_start,
-        );
-        tokens.extend_from_slice(&previous.stream.tokens[..prefix_end]);
-        let mut cursor = 0usize;
-        for token in &new_tokens.tokens {
-            let local_offset = token.offset.min(new_window.len());
-            if local_offset >= cursor {
-                advance_position(
-                    &new_window[cursor..local_offset],
-                    &mut new_end_line,
-                    &mut new_end_column,
-                );
-                cursor = local_offset;
-            }
-            let mut shifted = token.clone();
-            shifted.offset += window_start;
-            shifted.line = new_end_line + 1;
-            shifted.column = new_end_column + 1;
-            tokens.push(shifted);
-        }
-        advance_position(
-            &new_window[cursor..],
-            &mut new_end_line,
-            &mut new_end_column,
-        );
-        let line_delta = new_end_line as isize - old_end_line as isize;
-        for token in &previous.stream.tokens[suffix_start..] {
-            let mut shifted = token.clone();
-            let token_line = token.line.saturating_sub(1);
-            let token_column = token.column.saturating_sub(1);
-            if token_line == old_end_line {
-                let adjusted =
-                    new_end_column as isize + (token_column as isize - old_end_column as isize);
-                shifted.line = new_end_line + 1;
-                shifted.column = adjusted.max(0) as usize + 1;
-            } else {
-                shifted.line = (token_line as isize + line_delta).max(0) as usize + 1;
-                shifted.column = token_column + 1;
-            }
-            shifted.offset = (shifted.offset as isize + delta) as usize;
-            tokens.push(shifted);
-        }
-        // Diagnostics: prefix + window + suffix, offsets shifted.
-        let mut diagnostics: Vec<Diagnostic> = Vec::with_capacity(
-            previous.stream.diagnostics.len() + new_tokens.diagnostics.len(),
-        );
-        for diagnostic in &previous.stream.diagnostics {
-            if let Some(offset) = diagnostic.offset {
-                if offset < window_start {
-                    diagnostics.push(diagnostic.clone());
-                }
-            } else {
-                diagnostics.push(diagnostic.clone());
-            }
-        }
-        for diagnostic in &new_tokens.diagnostics {
-            let mut copy = diagnostic.clone();
-            if let Some(offset) = copy.offset {
-                copy.offset = Some(offset + window_start);
-            }
-            diagnostics.push(copy);
-        }
-        for diagnostic in &previous.stream.diagnostics {
-            if let Some(offset) = diagnostic.offset {
-                if offset >= window_old_end {
-                    let mut copy = diagnostic.clone();
-                    copy.offset = Some((offset as isize + delta) as usize);
-                    diagnostics.push(copy);
-                }
-            }
-        }
-        let stream = TokenStream {
-            language: previous.language.clone(),
-            entry: previous.stream.entry.clone(),
-            tokens,
-            diagnostics,
-        };
-        Some((
-            stream,
-            SpliceInfo {
+        Some(WindowSplice {
+            info: SpliceInfo {
                 window_start,
                 window_old_end,
                 delta,
             },
-        ))
+            new_tokens,
+        })
     }
 
     pub fn memo_json(&self) -> Value {
@@ -963,6 +905,207 @@ impl IncrementalEngine {
             "stats": self.stats,
         })
     }
+}
+
+struct SpliceGeometry {
+    prefix_end: usize,
+    suffix_start: usize,
+    old_end_line: usize,
+    old_end_column: usize,
+    new_end_line: usize,
+    new_end_column: usize,
+    line_delta: isize,
+    window_tokens: Vec<Token>,
+}
+
+fn splice_geometry(
+    previous_tokens: &[Token],
+    old_text: &str,
+    new_text: &str,
+    splice: SpliceInfo,
+    new_tokens: &[Token],
+) -> SpliceGeometry {
+    let window_new_end =
+        (splice.window_old_end as isize + splice.delta).clamp(0, new_text.len() as isize) as usize;
+    let old_window = &old_text[splice.window_start..splice.window_old_end];
+    let new_window = &new_text[splice.window_start..window_new_end];
+    let prefix_end = previous_tokens
+        .partition_point(|token| token.offset + token.length <= splice.window_start);
+    let suffix_start =
+        previous_tokens.partition_point(|token| token.offset < splice.window_old_end);
+    let mut start_line = 0usize;
+    let mut start_column = 0usize;
+    if prefix_end > 0 {
+        let last = &previous_tokens[prefix_end - 1];
+        start_line = last.line.saturating_sub(1);
+        start_column = last.column.saturating_sub(1);
+        let cursor = last.offset.min(splice.window_start);
+        advance_position(
+            &old_text[cursor..splice.window_start],
+            &mut start_line,
+            &mut start_column,
+        );
+    } else if splice.window_start > 0 {
+        advance_position(
+            &old_text[..splice.window_start],
+            &mut start_line,
+            &mut start_column,
+        );
+    }
+    let (mut old_end_line, mut old_end_column) = (start_line, start_column);
+    advance_position(old_window, &mut old_end_line, &mut old_end_column);
+    let (mut new_end_line, mut new_end_column) = (start_line, start_column);
+    let mut window_tokens: Vec<Token> = Vec::with_capacity(new_tokens.len());
+    let mut cursor = 0usize;
+    for token in new_tokens {
+        let local_offset = token.offset.min(new_window.len());
+        if local_offset >= cursor {
+            advance_position(
+                &new_window[cursor..local_offset],
+                &mut new_end_line,
+                &mut new_end_column,
+            );
+            cursor = local_offset;
+        }
+        let mut shifted = token.clone();
+        shifted.offset += splice.window_start;
+        shifted.line = new_end_line + 1;
+        shifted.column = new_end_column + 1;
+        window_tokens.push(shifted);
+    }
+    advance_position(
+        &new_window[cursor..],
+        &mut new_end_line,
+        &mut new_end_column,
+    );
+    SpliceGeometry {
+        prefix_end,
+        suffix_start,
+        old_end_line,
+        old_end_column,
+        new_end_line,
+        new_end_column,
+        line_delta: new_end_line as isize - old_end_line as isize,
+        window_tokens,
+    }
+}
+
+#[inline]
+fn shift_suffix_token(token: &mut Token, geometry: &SpliceGeometry, delta: isize) {
+    let token_line = token.line.saturating_sub(1);
+    let token_column = token.column.saturating_sub(1);
+    if token_line == geometry.old_end_line {
+        let adjusted = geometry.new_end_column as isize
+            + (token_column as isize - geometry.old_end_column as isize);
+        token.line = geometry.new_end_line + 1;
+        token.column = adjusted.max(0) as usize + 1;
+    } else {
+        token.line = (token_line as isize + geometry.line_delta).max(0) as usize + 1;
+        token.column = token_column + 1;
+    }
+    token.offset = (token.offset as isize + delta) as usize;
+}
+
+fn splice_diagnostics(
+    previous: &[Diagnostic],
+    new_diagnostics: &[Diagnostic],
+    splice: SpliceInfo,
+) -> Vec<Diagnostic> {
+    let mut diagnostics = Vec::with_capacity(previous.len() + new_diagnostics.len());
+    for diagnostic in previous {
+        match diagnostic.offset {
+            Some(offset) if offset < splice.window_start => diagnostics.push(diagnostic.clone()),
+            None => diagnostics.push(diagnostic.clone()),
+            _ => {}
+        }
+    }
+    for diagnostic in new_diagnostics {
+        let mut copy = diagnostic.clone();
+        if let Some(offset) = copy.offset {
+            copy.offset = Some(offset + splice.window_start);
+        }
+        diagnostics.push(copy);
+    }
+    for diagnostic in previous {
+        if let Some(offset) = diagnostic.offset {
+            if offset >= splice.window_old_end {
+                let mut copy = diagnostic.clone();
+                copy.offset = Some((offset as isize + splice.delta).max(0) as usize);
+                diagnostics.push(copy);
+            }
+        }
+    }
+    diagnostics
+}
+
+fn build_spliced_stream_shared(
+    previous: &TokenStream,
+    old_text: &str,
+    new_text: &str,
+    splice: SpliceInfo,
+    new_tokens: TokenStream,
+) -> TokenStream {
+    let TokenStream {
+        tokens: new_tokens_vec,
+        diagnostics: new_diagnostics,
+        ..
+    } = new_tokens;
+    let mut geometry = splice_geometry(
+        &previous.tokens,
+        old_text,
+        new_text,
+        splice,
+        &new_tokens_vec,
+    );
+    let window_tokens = std::mem::take(&mut geometry.window_tokens);
+    let mut tokens: Vec<Token> = Vec::with_capacity(
+        geometry.prefix_end + window_tokens.len() + previous.tokens.len() - geometry.suffix_start,
+    );
+    tokens.extend_from_slice(&previous.tokens[..geometry.prefix_end]);
+    tokens.extend(window_tokens);
+    for token in &previous.tokens[geometry.suffix_start..] {
+        let mut shifted = token.clone();
+        shift_suffix_token(&mut shifted, &geometry, splice.delta);
+        tokens.push(shifted);
+    }
+    let diagnostics = splice_diagnostics(&previous.diagnostics, &new_diagnostics, splice);
+    TokenStream {
+        language: previous.language.clone(),
+        entry: previous.entry.clone(),
+        tokens,
+        diagnostics,
+    }
+}
+
+fn splice_stream_in_place(
+    stream: &mut TokenStream,
+    old_text: &str,
+    new_text: &str,
+    splice: SpliceInfo,
+    new_tokens: TokenStream,
+) {
+    let TokenStream {
+        tokens: new_tokens_vec,
+        diagnostics: new_diagnostics,
+        ..
+    } = new_tokens;
+    let geometry = splice_geometry(
+        &stream.tokens,
+        old_text,
+        new_text,
+        splice,
+        &new_tokens_vec,
+    );
+    let diagnostics = splice_diagnostics(&stream.diagnostics, &new_diagnostics, splice);
+    for token in &mut stream.tokens[geometry.suffix_start..] {
+        shift_suffix_token(token, &geometry, splice.delta);
+    }
+    let prefix_end = geometry.prefix_end;
+    let suffix_start = geometry.suffix_start;
+    stream
+        .tokens
+        .splice(prefix_end..suffix_start, geometry.window_tokens);
+    stream.diagnostics = diagnostics;
 }
 
 /// Common prefix/suffix diff: returns (start, old_end, new_end) where the

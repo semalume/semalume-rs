@@ -47,14 +47,85 @@ pub struct Cst {
     sorted_ids: Vec<u64>,
 }
 
+pub(crate) const HASH_CHECKPOINT_STRIDE: usize = 4096;
+pub(crate) type HashCheckpoints = Vec<(usize, Sha256)>;
+
+fn digest_hex(digest: impl AsRef<[u8]>) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let bytes = digest.as_ref();
+    let mut hex = String::with_capacity(7 + bytes.len() * 2);
+    hex.push_str("sha256:");
+    for &byte in bytes {
+        hex.push(HEX[(byte >> 4) as usize] as char);
+        hex.push(HEX[(byte & 0x0f) as usize] as char);
+    }
+    hex
+}
+
 pub fn text_hash(input: &str) -> String {
     let digest = Sha256::digest(input.as_bytes());
-    let mut hex = String::with_capacity(digest.len() * 2);
-    for byte in digest {
-        use std::fmt::Write;
-        let _ = write!(hex, "{byte:02x}");
+    digest_hex(digest)
+}
+
+/// Computes the SHA-256 text hash while retaining hasher states at fixed byte
+/// checkpoints so an edited document can reuse the unchanged prefix state.
+pub(crate) fn text_hash_with_checkpoints(input: &str) -> (String, HashCheckpoints) {
+    let bytes = input.as_bytes();
+    let mut hasher = Sha256::new();
+    let mut checkpoints = Vec::with_capacity(bytes.len() / HASH_CHECKPOINT_STRIDE + 2);
+    checkpoints.push((0usize, hasher.clone()));
+    let mut offset = 0usize;
+    while offset < bytes.len() {
+        let end = (offset + HASH_CHECKPOINT_STRIDE).min(bytes.len());
+        hasher.update(&bytes[offset..end]);
+        offset = end;
+        if offset % HASH_CHECKPOINT_STRIDE == 0 || offset == bytes.len() {
+            checkpoints.push((offset, hasher.clone()));
+        }
     }
-    format!("sha256:{hex}")
+    let digest = hasher.finalize();
+    (digest_hex(digest), checkpoints)
+}
+
+/// Recomputes the SHA-256 text hash reusing the checkpoint state preceding
+/// `reuse_until` (the common prefix length of the edited and new text).
+pub(crate) fn text_hash_reusing_checkpoints(
+    input: &str,
+    checkpoints: &[(usize, Sha256)],
+    reuse_until: usize,
+) -> (String, HashCheckpoints) {
+    let bytes = input.as_bytes();
+    let limit = reuse_until.min(bytes.len());
+    let chosen = if checkpoints.is_empty() {
+        0
+    } else {
+        checkpoints
+            .partition_point(|(offset, _)| *offset <= limit)
+            .saturating_sub(1)
+    };
+    let (mut offset, mut hasher) = match checkpoints.get(chosen) {
+        Some((offset, hasher)) => (*offset, hasher.clone()),
+        None => (0, Sha256::new()),
+    };
+    let mut next = Vec::with_capacity(bytes.len() / HASH_CHECKPOINT_STRIDE + 2);
+    if !checkpoints.is_empty() {
+        for (checkpoint_offset, state) in &checkpoints[..=chosen] {
+            next.push((*checkpoint_offset, state.clone()));
+        }
+    } else {
+        next.push((0, hasher.clone()));
+    }
+    while offset < bytes.len() {
+        let end = (((offset / HASH_CHECKPOINT_STRIDE) + 1) * HASH_CHECKPOINT_STRIDE)
+            .min(bytes.len());
+        hasher.update(&bytes[offset..end]);
+        offset = end;
+        if offset % HASH_CHECKPOINT_STRIDE == 0 || offset == bytes.len() {
+            next.push((offset, hasher.clone()));
+        }
+    }
+    let digest = hasher.finalize();
+    (digest_hex(digest), next)
 }
 
 struct LeafRef {
