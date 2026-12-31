@@ -16,6 +16,7 @@ pub mod incremental;
 pub mod lsp;
 pub mod lsp_bridge;
 pub mod mcp;
+pub mod memory;
 mod path;
 pub mod position;
 pub mod present;
@@ -46,6 +47,11 @@ pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChan
 pub use position::{LineIndex, Position, PositionEncoding, Range};
 pub use semantic_index::{
     IndexStats, Location, ScopePair, SemanticIndex, SemanticOverlay, TextEdit, LSIF_SCHEMA_VERSION,
+};
+pub use memory::{
+    check_cli_json_budget, snapshot, BudgetReport, CountingAllocator, MemoryStats,
+    ARTIFACT_BUNDLE_BUDGET_BYTES, CLI_JSON_50KB_PEAK_RSS_BUDGET_BYTES,
+    IN_PROCESS_PER_LANGUAGE_BUDGET_BYTES, WASM_LINEAR_MEMORY_BUDGET_BYTES,
 };
 pub use lsp_bridge::{
     legend_metadata, map_role, map_role_with_vocabulary, unmapped_modifiers, LegendMapping,

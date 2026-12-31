@@ -558,6 +558,10 @@ fn cmd_tailor(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(feature = "memory-stats")]
+#[global_allocator]
+static MEMORY_ALLOCATOR: semalume::CountingAllocator = semalume::CountingAllocator;
+
 fn main() {
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() {
@@ -598,6 +602,15 @@ fn main() {
             usage();
         }
     };
+    #[cfg(feature = "memory-stats")]
+    if std::env::var_os("SEMALUME_MEMORY_STATS").is_some() {
+        let mut stats = semalume::memory::snapshot().to_value();
+        if let Some(object) = stats.as_object_mut() {
+            object.insert("kind".to_string(), serde_json::Value::String("semalume.memory-stats".to_string()));
+            object.insert("schema_version".to_string(), serde_json::Value::String("1.0.0".to_string()));
+        }
+        eprintln!("{stats}");
+    }
     if let Err(error) = result {
         eprintln!("error: {error}");
         std::process::exit(1);

@@ -79,6 +79,14 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   standard type/modifier lists. SCIP/LSIF export contracts live in
   `tests/fixtures/{scip,lsif}-contract.json`; compatibility matrix in
   `docs/LSP-COMPATIBILITY.md`.
+- `memory` — explicit runtime memory ceilings
+  (`CLI_JSON_50KB_PEAK_RSS_BUDGET_BYTES` 20 MiB, per-language in-process and
+  WASM linear-memory 32 MiB, artifact bundle 48 MiB), opt-in
+  `CountingAllocator` allocation statistics (`memory-stats` cargo feature,
+  `SEMALUME_MEMORY_STATS=1`, `memory::snapshot`), `check_cli_json_budget`, and
+  the CI gate `scripts/check_memory_budget.sh` (receipt
+  `benchmarks/receipts/memory-budget.json`; measured 12.38 MiB peak RSS for
+  the ~57.6 KB JSON CLI workload on 0.1.42).
 - `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
   semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
   highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,

@@ -113,3 +113,8 @@ jobs:
       - name: Release build
         working-directory: semalume-rs
         run: cargo build --release
+
+      - name: Memory budget gate (50 KB JSON CLI peak RSS < 20 MiB)
+        working-directory: semalume-rs
+        run: |
+          scripts/check_memory_budget.sh             "$PWD/target/release/semalume-rs"             "$WORKSPACE/build/artifacts"
