@@ -1,0 +1,26 @@
+{
+  "kind": "semalume.memory-budget",
+  "schema_version": "1.0.0",
+  "measured_at": "2026-12-31",
+  "engine": "semalume-rs 0.1.42 (release aarch64-apple-darwin)",
+  "host": "Apple M1 Max (arm64), macOS 14.1.1 (Darwin 23.1.0)",
+  "workload": {
+    "name": "cli-json-50kb",
+    "description": "generated JSON object with 700 keys (nested objects, arrays, booleans, strings)",
+    "input_bytes": 57642
+  },
+  "peak_rss_bytes": 12976128,
+  "peak_memory_footprint_bytes": 10667008,
+  "observed_mib": 12.38,
+  "budget_bytes": 20971520,
+  "within_budget": true,
+  "budgets": {
+    "cli_json_50kb_peak_rss_bytes": 20971520,
+    "in_process_per_language_bytes": 33554432,
+    "wasm_linear_memory_bytes": 33554432,
+    "artifact_bundle_bytes": 50331648
+  },
+  "gate": "scripts/check_memory_budget.sh",
+  "command": "/usr/bin/time -l semalume-rs tokenize --grammar json.parg.json --classification json.smls.json --input /tmp/json50k.json",
+  "method": "macOS /usr/bin/time -l maximum resident set size; Linux /usr/bin/time -f %M (KiB) in CI"
+}
