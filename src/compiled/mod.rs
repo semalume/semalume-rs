@@ -111,6 +111,11 @@ pub fn tokenize_plan(
     tokenize_plan_checked(plan, language_id, entry, input).ok()
 }
 
+/// Returns the embedded compiled plan covering `language_id`, when present.
+pub fn embedded_plan(language_id: &str) -> Option<&'static CompiledPlan> {
+    embedded_plan_for(language_id)
+}
+
 /// Runs the compiled fast path when an embedded top-language plan covers the
 /// request. Returns `None` for unsupported/uncovered requests so the caller can
 /// fall back to the interpreter.

@@ -340,3 +340,65 @@ fn run() {
         "compiled plan parity summary: {languages_checked} languages, {total_checked} vectors, {total_compiled} compiled"
     );
 }
+
+#[test]
+fn embedded_plan_is_not_used_when_loaded_artifacts_differ() {
+    let artifacts = std::env::var_os("SEMALUME_ARTIFACTS_DIR")
+        .map(PathBuf::from)
+        .unwrap_or_else(|| root().join("build/artifacts"));
+    let source = artifacts.join("languages/json");
+    if !source.join("json.parg.json").is_file() || !source.join("json.smls.json").is_file() {
+        eprintln!("skipping compiled plan artifact mismatch test: json artifacts missing");
+        return;
+    }
+    let temp = std::env::temp_dir().join(format!(
+        "semalume-plan-mismatch-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&temp).unwrap();
+    let grammar = temp.join("json.parg.json");
+    let classification_path = temp.join("json.smls.json");
+    std::fs::copy(source.join("json.parg.json"), &grammar).unwrap();
+    let mut classification: Value =
+        serde_json::from_str(&std::fs::read_to_string(source.join("json.smls.json")).unwrap())
+            .unwrap();
+    for binding in classification["bindings"].as_array_mut().unwrap() {
+        binding["role"] = Value::String("text".to_string());
+    }
+    let checksum = semalume::canonical::checksum(&classification, &["checksum"]);
+    classification["checksum"] = Value::String(checksum);
+    std::fs::write(
+        &classification_path,
+        serde_json::to_string_pretty(&classification).unwrap(),
+    )
+    .unwrap();
+
+    let mut lexicon = Lexicon::new();
+    lexicon
+        .load_language("json", &grammar, &classification_path)
+        .unwrap();
+    let input = "{\"a\": 1}";
+    let auto = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Auto)
+        .unwrap();
+    let interpreter = lexicon
+        .tokenize_with_backend("json", None, input, TokenizeBackend::Interpreter)
+        .unwrap();
+    assert_eq!(auto.canonical_json(), interpreter.canonical_json());
+    let brace = auto
+        .tokens
+        .iter()
+        .find(|token| input.get(token.offset..token.offset + token.length) == Some("{"))
+        .expect("opening brace token");
+    assert_eq!(brace.role.as_ref(), "text", "embedded plan shadowed loaded classification");
+    let compiled = lexicon.tokenize_with_backend("json", None, input, TokenizeBackend::Compiled);
+    assert!(
+        matches!(compiled, Err(semalume::SemalumeError::InvalidManifest { .. })),
+        "expected clear plan mismatch error, got {compiled:?}"
+    );
+    let _ = std::fs::remove_dir_all(&temp);
+}

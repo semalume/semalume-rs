@@ -633,6 +633,33 @@ impl Lexicon {
         Ok(())
     }
 
+    fn compiled_plan_mismatch(
+        &self,
+        plan: &crate::compiled::CompiledPlan,
+        language_id: &str,
+    ) -> Option<String> {
+        let loaded = self.languages.get(language_id)?;
+        plan.validate_for_language(
+            language_id,
+            Some(&loaded.grammar.checksum),
+            &loaded.classification.checksum,
+            Some(&loaded.grammar.source_hash),
+        )
+        .err()
+    }
+
+    /// A plan is only valid when it covers the requested language and, if the
+    /// language artifacts were explicitly loaded, they match the plan's
+    /// grammar/semantics checksums and source hash.
+    fn plan_matches_loaded_artifacts(
+        &self,
+        plan: &crate::compiled::CompiledPlan,
+        language_id: &str,
+    ) -> bool {
+        plan.language(language_id).is_some()
+            && self.compiled_plan_mismatch(plan, language_id).is_none()
+    }
+
     fn registered_compiled_plan(
         &self,
         language_id: &str,
@@ -640,8 +667,38 @@ impl Lexicon {
         self.compiled_plans
             .iter()
             .rev()
-            .find(|plan| plan.language(language_id).is_some())
+            .find(|plan| self.plan_matches_loaded_artifacts(plan, language_id))
             .map(|plan| plan.as_ref())
+    }
+
+    fn compiled_backend_mismatch(&self, language_id: &str) -> Option<String> {
+        if self.languages.get(language_id).is_none() {
+            return None;
+        }
+        if let Some(detail) = self
+            .compiled_plans
+            .iter()
+            .rev()
+            .filter(|plan| plan.language(language_id).is_some())
+            .find_map(|plan| self.compiled_plan_mismatch(plan, language_id))
+        {
+            return Some(detail);
+        }
+        #[cfg(feature = "compiled")]
+        if let Some(plan) = crate::compiled::embedded_plan(language_id) {
+            return self.compiled_plan_mismatch(plan, language_id);
+        }
+        None
+    }
+
+    #[cfg(feature = "compiled")]
+    fn embedded_plan_if_matching(
+        &self,
+        language_id: &str,
+    ) -> Option<&'static crate::compiled::CompiledPlan> {
+        let plan = crate::compiled::embedded_plan(language_id)?;
+        self.plan_matches_loaded_artifacts(plan, language_id)
+            .then_some(plan)
     }
 
     pub fn language(&self, language_id: &str) -> Option<&LoadedLanguage> {
@@ -690,8 +747,12 @@ impl Lexicon {
                     }
                 }
                 #[cfg(feature = "compiled")]
-                if let Some(stream) = crate::compiled::try_tokenize(language_id, entry, input) {
-                    return Ok(stream);
+                if let Some(plan) = self.embedded_plan_if_matching(language_id) {
+                    if let Some(stream) =
+                        crate::compiled::tokenize_plan(plan, language_id, entry, input)
+                    {
+                        return Ok(stream);
+                    }
                 }
                 self.tokenize_composed(language_id, entry, input, 0)
             }
@@ -705,8 +766,18 @@ impl Lexicon {
                     }
                 }
                 #[cfg(feature = "compiled")]
-                if let Some(stream) = crate::compiled::try_tokenize(language_id, entry, input) {
-                    return Ok(stream);
+                if let Some(plan) = self.embedded_plan_if_matching(language_id) {
+                    if let Some(stream) =
+                        crate::compiled::tokenize_plan(plan, language_id, entry, input)
+                    {
+                        return Ok(stream);
+                    }
+                }
+                if let Some(detail) = self.compiled_backend_mismatch(language_id) {
+                    return Err(SemalumeError::InvalidManifest {
+                        kind: "semalume.compiled-plan".to_string(),
+                        detail,
+                    });
                 }
                 Err(SemalumeError::UnknownLanguage {
                     language: format!("{language_id} (compiled backend unavailable)"),
