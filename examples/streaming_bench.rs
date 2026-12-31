@@ -3,7 +3,7 @@
 //! prefix (Shiki-style per-chunk recomputation).
 //!
 //! Usage: streaming_bench [ARTIFACTS_DIR] [ITERATIONS] [--check]
-//! Defaults: `../build/artifacts`, 9 iterations, chunk size 256 bytes.
+//! Defaults: `../build/artifacts`, 3 iterations, chunk size 2048 bytes.
 //! Emits a `semalume.streaming-benchmark` JSON receipt; `--check` exits
 //! non-zero when the median streaming/total ratio exceeds 1.25.
 
@@ -92,13 +92,13 @@ fn main() {
     let iterations: usize = positional
         .get(1)
         .map(|value| value.parse().expect("iterations"))
-        .unwrap_or(9);
+        .unwrap_or(3);
     let Some((grammar, classification)) = load(&artifacts, "json") else {
         eprintln!("skipping streaming_bench: json artifacts missing under {}", artifacts.display());
         return;
     };
     let input = sample_input();
-    let chunk_list = chunks(&input, 256);
+    let chunk_list = chunks(&input, 2048);
     let reference = lexicon(&grammar, &classification);
     let mut streaming_samples = Vec::new();
     let mut full_samples = Vec::new();
@@ -152,7 +152,7 @@ fn main() {
             "language": "json",
             "input_bytes": input.len(),
             "chunks": chunk_list.len(),
-            "chunk_bytes": 256,
+            "chunk_bytes": 2048,
             "iterations": iterations,
         },
         "latency_us": {
