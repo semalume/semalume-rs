@@ -48,7 +48,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   encoding. Exposed through CLI `stream --input FILE [--chunk-size N]`, MCP
   `stream` tool (`chunks`), SMP `smp/stream`, and LSP `semalume/stream`
   (capability under `experimental.semalume.streamingSemanticTokens`); example:
-  `examples/streaming_fences.rs` for LLM fences and editor edits.
+  `examples/streaming_fences.rs` for LLM fences and editor edits, and
+  `examples/stream_bench.rs` for the streaming chunk benchmark used by
+  `grammars/tools/benchmark_competitive.rb` (stateful `append` vs
+  restart-per-chunk latency, TTFT and token parity).
 - `semantic_lint` — declarative semantic-lint profiles (`*.smll.json`, kind
   `semalume.semantic-lint`): data-driven rules over CST capture/path selectors with generic
   analysis kinds (`duplicate-declaration`, `unresolved-reference`, `cycle`, `label-pattern`,
