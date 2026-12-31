@@ -38,6 +38,10 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   node-id reuse (`cst::splice`), memoized diagnostics, semantic-token full/range/delta.
   `examples/incremental_bench.rs` measures full vs incremental edit/CST/diagnostics/delta
   latency with a tree-sitter-json baseline (receipt: `grammars/receipts/incremental-benchmark.json`).
+- `streaming_bench` — streaming latency benchmark (`examples/streaming_bench.rs`,
+  `benchmarks/receipts/streaming-benchmark.json`) comparing incremental chunk
+  replay against from-scratch prefix tokenization with a blocking CI `--check`
+  ratio threshold (<= 1.25).
 - `streaming` — chunk-oriented streaming semantic-token sessions
   (`StreamingTokenizer`): `append`, `replace`, and editor-style `replace_range`
   updates reuse the windowed incremental engine and are token-identical to

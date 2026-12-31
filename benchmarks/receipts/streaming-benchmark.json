@@ -1,0 +1,6 @@
+{
+  "kind": "semalume.streaming-benchmark",
+  "schema_version": "1.0.0",
+  "status": "pending-measurement",
+  "reproduce": "cargo run --release --example streaming_bench -- ../build/artifacts 9 --check"
+}

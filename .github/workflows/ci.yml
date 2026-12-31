@@ -127,3 +127,8 @@ jobs:
         working-directory: semalume-rs
         run: |
           cargo run --release --quiet --example agent_bench -- "$WORKSPACE/build/artifacts" 5
+
+      - name: Streaming latency budget
+        working-directory: semalume-rs
+        run: |
+          cargo run --release --quiet --example streaming_bench -- "$WORKSPACE/build/artifacts" 3 --check
