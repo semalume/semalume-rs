@@ -20,6 +20,15 @@ concurrency:
   group: release
   cancel-in-progress: false
 
+# Reproducible release builds: a pinned Rust toolchain, locked dependencies,
+# path remapping (absolute workspace/registry paths are removed from the
+# binary), a zero source date epoch, and deterministic archive metadata
+# written by scripts/package_release.py.
+env:
+  SOURCE_DATE_EPOCH: "0"
+  CARGO_INCREMENTAL: "0"
+  RUST_TOOLCHAIN: "1.100.1"
+
 jobs:
   # Precompiled binaries for every supported platform. Native runners execute
   # and version-check each artifact on its own host; the macOS arm64 binary is
@@ -41,9 +50,26 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
         with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned toolchain
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
           targets: ${{ matrix.target }}
+
+      - name: Configure reproducible build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          flags="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${cargo_home}=/cargo --remap-path-prefix=${RUNNER_TEMP}=/tmp"
+          {
+            echo "RUSTFLAGS=${flags}"
+            echo "CARGO_INCREMENTAL=0"
+            echo "SOURCE_DATE_EPOCH=0"
+          } >> "$GITHUB_ENV"
 
       - name: Stamp the release version
         shell: bash
@@ -51,10 +77,11 @@ jobs:
           VERSION: ${{ inputs.version }}
         run: |
           perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
+          perl -0777 -pi -e 's/(name = "semalume"\nversion = ")[^"]+"/$1$ENV{VERSION}"/' Cargo.lock
           grep -q "^version = \"${VERSION}\"" Cargo.toml
 
       - name: Build release binary
-        run: cargo build --release --target ${{ matrix.target }}
+        run: cargo build --release --locked --target ${{ matrix.target }}
 
       - name: Smoke the binary
         if: ${{ !matrix.cross }}
@@ -90,18 +117,16 @@ jobs:
         run: |
           set -euo pipefail
           NAME="semalume-${VERSION}-${TARGET}"
-          STAGE="out/${NAME}"
-          mkdir -p "$STAGE" dist
           BIN="target/${TARGET}/release/semalume-rs"
-          if [ -f "${BIN}.exe" ]; then cp "${BIN}.exe" "$STAGE/"; else cp "$BIN" "$STAGE/"; fi
-          cp README.md "$STAGE/"
-          ls -la "$STAGE"
-          if [ "$ARCHIVE" = "zip" ]; then
-            (cd out && 7z a -tzip "${NAME}.zip" "$NAME")
-            mv "out/${NAME}.zip" dist/
-          else
-            tar -czf "dist/${NAME}.tar.gz" -C out "$NAME"
-          fi
+          if [ -f "${BIN}.exe" ]; then BIN="${BIN}.exe"; fi
+          mkdir -p dist
+          python scripts/package_release.py \
+            --name "$NAME" \
+            --binary "$BIN" \
+            --readme README.md \
+            --archive "$ARCHIVE" \
+            --out "dist/${NAME}.${ARCHIVE}" \
+            --source-date-epoch 0
           ls -la dist
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
@@ -112,9 +137,114 @@ jobs:
             dist/semalume-*.zip
           if-no-files-found: error
 
+  # Rebuild the x86_64 archives in a fresh job with the same pinned toolchain
+  # and environment and fail unless the bytes match the build matrix output.
+  reproduce:
+    name: Reproduce (${{ matrix.target }})
+    needs: build
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, archive: tar.gz }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, archive: tar.gz }
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5
+        with:
+          python-version: "3.12"
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned toolchain
+        with:
+          toolchain: ${{ env.RUST_TOOLCHAIN }}
+          targets: ${{ matrix.target }}
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: semalume-${{ matrix.target }}
+          path: original
+
+      - name: Configure reproducible build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          flags="--remap-path-prefix=${GITHUB_WORKSPACE}=/src --remap-path-prefix=${cargo_home}=/cargo --remap-path-prefix=${RUNNER_TEMP}=/tmp"
+          {
+            echo "RUSTFLAGS=${flags}"
+            echo "CARGO_INCREMENTAL=0"
+            echo "SOURCE_DATE_EPOCH=0"
+          } >> "$GITHUB_ENV"
+
+      - name: Stamp the release version
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
+          perl -0777 -pi -e 's/(name = "semalume"\nversion = ")[^"]+"/$1$ENV{VERSION}"/' Cargo.lock
+          grep -q "^version = \"${VERSION}\"" Cargo.toml
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Package
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          NAME="semalume-${VERSION}-${TARGET}"
+          BIN="target/${TARGET}/release/semalume-rs"
+          mkdir -p rebuild
+          python scripts/package_release.py \
+            --name "$NAME" \
+            --binary "$BIN" \
+            --readme README.md \
+            --archive "$ARCHIVE" \
+            --out "rebuild/${NAME}.${ARCHIVE}" \
+            --source-date-epoch 0
+
+      - name: Compare rebuilt archive with the build artifact
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          TARGET: ${{ matrix.target }}
+          ARCHIVE: ${{ matrix.archive }}
+        run: |
+          set -euo pipefail
+          NAME="semalume-${VERSION}-${TARGET}"
+          ORIGINAL="$(find original -type f -name "${NAME}.${ARCHIVE}" -print -quit)"
+          REBUILT="rebuild/${NAME}.${ARCHIVE}"
+          test -n "$ORIGINAL"
+          python - "$ORIGINAL" "$REBUILT" <<'PY'
+          import hashlib
+          import sys
+
+
+          def digest(path):
+              value = hashlib.sha256()
+              with open(path, "rb") as handle:
+                  for chunk in iter(lambda: handle.read(1 << 20), b""):
+                      value.update(chunk)
+              return value.hexdigest()
+
+
+          original, rebuilt = sys.argv[1], sys.argv[2]
+          first, second = digest(original), digest(rebuilt)
+          print(f"build artifact: sha256:{first}")
+          print(f"rebuilt:        sha256:{second}")
+          if first != second:
+              sys.exit("reproducibility check failed: rebuilt archive differs from the build artifact")
+          PY
+
   release:
     name: Create GitHub release
-    needs: build
+    needs: [build, reproduce]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -157,7 +287,7 @@ jobs:
       - name: Generate release checksums
         run: |
           set -euo pipefail
-          (cd dist && sha256sum * > SHA256SUMS)
+          (cd dist && sha256sum -- * > SHA256SUMS)
           cat dist/SHA256SUMS
       - name: Attest release artifacts
         uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
@@ -165,6 +295,12 @@ jobs:
           subject-path: |
             dist/*.tar.gz
             dist/*.zip
+            dist/SHA256SUMS
+      - name: Attest the SBOM
+        if: ${{ hashFiles('dist/*.spdx.json') != '' }}
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: dist/*.spdx.json
       - name: Create GitHub release
         env:
           GH_TOKEN: ${{ github.token }}

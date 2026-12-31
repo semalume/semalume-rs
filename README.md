@@ -243,6 +243,50 @@ normalized name (for example shadowed definitions) are disambiguated as
 `semalume:<name>#N` in document/range order, and the symbol table aggregates
 definitions and reference counts per symbol identity.
 
+## Release verification and reproducible builds
+
+Every GitHub release publishes the precompiled archives, `SHA256SUMS`, and an
+SPDX SBOM when the dependency graph is available. Each release asset is
+attested with a GitHub artifact attestation (Sigstore bundle, SLSA build
+provenance predicate `https://slsa.dev/provenance/v1`) by the release workflow;
+the packaged `.crate` is attested by `publish.yml` before it is pushed to
+crates.io. Verify a download before installing:
+
+```sh
+sha256sum -c SHA256SUMS --ignore-missing
+gh attestation verify semalume-<version>-x86_64-unknown-linux-gnu.tar.gz --repo semalume/semalume-rs
+gh attestation verify SHA256SUMS --repo semalume/semalume-rs
+gh attestation verify semalume-<version>.crate --repo semalume/semalume-rs
+```
+
+Release builds are reproducible on the pinned toolchain: Rust 1.100.1,
+`--locked`, `SOURCE_DATE_EPOCH=0`, `CARGO_INCREMENTAL=0`, absolute
+workspace/registry paths remapped with `--remap-path-prefix`, and archives
+written by `scripts/package_release.py` with sorted entries, fixed mtimes,
+uid/gid 0 and normalized metadata (both `tar.gz` and `zip`). The release
+workflow's `reproduce` job rebuilds the `x86_64-unknown-linux-gnu` and
+`x86_64-apple-darwin` archives in fresh jobs and fails the release unless the
+rebuilt archive is byte-identical. Rebuild locally from the release tag:
+
+```sh
+git checkout v<version>
+rustup toolchain install 1.100.1 --profile minimal --target x86_64-unknown-linux-gnu
+export SOURCE_DATE_EPOCH=0 CARGO_INCREMENTAL=0
+export RUSTFLAGS="--remap-path-prefix=$PWD=/src --remap-path-prefix=${CARGO_HOME:-$HOME/.cargo}=/cargo --remap-path-prefix=${RUNNER_TEMP:-/tmp}=/tmp"
+cargo build --release --locked --target x86_64-unknown-linux-gnu
+python3 scripts/package_release.py \
+  --name "semalume-<version>-x86_64-unknown-linux-gnu" \
+  --binary target/x86_64-unknown-linux-gnu/release/semalume-rs \
+  --readme README.md --archive tar.gz \
+  --out "semalume-<version>-x86_64-unknown-linux-gnu.tar.gz" --source-date-epoch 0
+sha256sum "semalume-<version>-x86_64-unknown-linux-gnu.tar.gz"
+```
+
+Bit-for-bit reproduction is verified on the pinned GitHub-hosted runner images
+and toolchain; a different distribution or glibc version may produce a
+different binary. See `semalume/.github/PROVENANCE.md` for the organization
+policy, the release provenance gate, and the documented SLSA limitations.
+
 ## Tests and receipts
 
 ```sh

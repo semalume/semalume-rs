@@ -15,28 +15,38 @@ on:
 permissions:
   contents: read
   id-token: write
+  attestations: write
 
 jobs:
   publish:
     runs-on: ubuntu-latest
     env:
       VERSION: ${{ inputs.version }}
+      SOURCE_DATE_EPOCH: "0"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
 
-      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # pinned toolchain
+        with:
+          toolchain: "1.100.1"
 
       - name: Stamp the release version
         run: |
           perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
+          perl -0777 -pi -e 's/(name = "semalume"\nversion = ")[^"]+"/$1$ENV{VERSION}"/' Cargo.lock
           grep -q "^version = \"${VERSION}\"" Cargo.toml
 
       - name: Verify the package builds
-        run: cargo package --allow-dirty
+        run: cargo package --locked --allow-dirty
+
+      - name: Attest the packaged crate
+        uses: actions/attest-build-provenance@96b4a1ef7235a096b17240c259729fdd70c83d45 # v2
+        with:
+          subject-path: target/package/semalume-*.crate
 
       - name: Exchange OIDC for a short-lived crates.io token
         id: auth
         uses: rust-lang/crates-io-auth-action@3268eb413133e2960fa4ae0e963ca76380c54cd9 # v1
 
       - name: Publish to crates.io (Trusted Publishing)
-        run: cargo publish --allow-dirty --token "${{ steps.auth.outputs.token }}"
+        run: cargo publish --locked --allow-dirty --token "${{ steps.auth.outputs.token }}"
