@@ -96,9 +96,19 @@ fn main() {
         full_tokenize.push(start.elapsed().as_secs_f64() * 1000.0);
     }
 
-    // Pick an edit inside the document (replace a quoted value near the middle).
-    let needle = "\"value-299\"";
-    let edit_start = text.find(needle).unwrap_or(text.len() / 2);
+    // Pick a deterministic edit inside the document (replace a quoted value).
+    // Prefer a value that the shared corpus actually contains so the edit
+    // produces a valid document instead of mutating arbitrary bytes.
+    let needle = ["\"value-299\"", "\"x\\n\"", "\"a\""]
+        .into_iter()
+        .find(|candidate| text.contains(candidate))
+        .unwrap_or("\"a\"");
+    let midpoint = text.len() / 2;
+    let edit_start = text
+        .match_indices(needle)
+        .map(|(index, _)| index)
+        .min_by_key(|&index| index.abs_diff(midpoint))
+        .unwrap_or(midpoint);
     let edit_end = edit_start + needle.len().min(text.len().saturating_sub(edit_start));
     let replacement = "\"value-EDIT\"";
     let mut edited_text = text.clone();

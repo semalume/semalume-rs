@@ -43,6 +43,8 @@ pub struct Cst {
     pub complete: bool,
     pub root: usize,
     pub nodes: Vec<CstNode>,
+    #[serde(skip)]
+    sorted_ids: Vec<u64>,
 }
 
 pub fn text_hash(input: &str) -> String {
@@ -315,6 +317,8 @@ pub fn build(
         node.id = id;
     }
 
+    let mut sorted_ids: Vec<u64> = nodes.iter().map(|node| node.id).collect();
+    sorted_ids.sort_unstable();
     Cst {
         kind: "semalume.cst",
         schema_version: "1.0.0",
@@ -322,6 +326,7 @@ pub fn build(
         complete,
         root,
         nodes,
+        sorted_ids,
     }
 }
 
@@ -332,15 +337,15 @@ fn apply_token(
     path: &str,
     capture: &str,
 ) {
-    node.role = Some(Arc::from(token.role.as_str()));
+    node.role = Some(Arc::clone(&token.role));
     node.modifiers = token.modifiers.clone();
     node.language = token.language.as_deref().map(Arc::from);
     node.recovery = token.modifiers.iter().any(|value| value == "recovered")
-        || matches!(token.role.as_str(), "invalid" | "unparsed");
+        || matches!(&*token.role, "invalid" | "unparsed");
     let whitespace_role = classification
         .map(|artifact| artifact.defaults.whitespace_role.as_str())
         .unwrap_or("whitespace");
-    node.trivia = token.role == whitespace_role;
+    node.trivia = &*token.role == whitespace_role;
     if node.role.is_none() {
         if let Some(artifact) = classification {
             let (role, modifiers) = bind_role(artifact, path, capture);
@@ -352,21 +357,21 @@ fn apply_token(
 
 fn create_token_node(nodes: &mut Vec<CstNode>, token: &Token, _input: &str) -> usize {
     let kind = if token.modifiers.iter().any(|value| value == "recovered")
-        || token.role == "invalid"
+        || &*token.role == "invalid"
     {
         "recovery"
-    } else if token.role == "whitespace" {
+    } else if &*token.role == "whitespace" {
         "trivia"
-    } else if token.role == "unparsed" {
+    } else if &*token.role == "unparsed" {
         "unparsed"
     } else {
         "token"
     };
     let index = push_node(nodes, kind, token.offset, token.offset + token.length);
-    nodes[index].role = Some(Arc::from(token.role.as_str()));
+    nodes[index].role = Some(Arc::clone(&token.role));
     nodes[index].modifiers = token.modifiers.clone();
     nodes[index].language = token.language.as_deref().map(Arc::from);
-    nodes[index].trivia = token.role == "whitespace";
+    nodes[index].trivia = &*token.role == "whitespace";
     nodes[index].recovery = kind == "recovery";
     index
 }
@@ -415,7 +420,6 @@ pub fn splice(
 
     let mut nodes: Vec<CstNode> = Vec::with_capacity(previous.nodes.len() + 32);
     let mut old_to_new = vec![u32::MAX; previous.nodes.len()];
-    let mut used_ids: Vec<u64> = Vec::with_capacity(previous.nodes.len() + 32);
     for (index, node) in previous.nodes.iter().enumerate() {
         if !is_kept(index) {
             continue;
@@ -429,7 +433,6 @@ pub fn splice(
             (node.start, node.end)
         };
         old_to_new[index] = nodes.len() as u32;
-        used_ids.push(node.id);
         nodes.push(CstNode {
             id: node.id,
             kind: Arc::clone(&node.kind),
@@ -445,7 +448,6 @@ pub fn splice(
             children: Vec::new(),
         });
     }
-    used_ids.sort_unstable();
     for (old_index, node) in previous.nodes.iter().enumerate() {
         let mapped = old_to_new[old_index];
         if mapped == u32::MAX || node.children.is_empty() {
@@ -471,6 +473,7 @@ pub fn splice(
     }
 
     let mut window_leaves: Vec<usize> = Vec::new();
+    let mut new_ids: Vec<u64> = Vec::new();
     let first_token = stream
         .tokens
         .partition_point(|token| token.offset + token.length <= window_start);
@@ -501,16 +504,11 @@ pub fn splice(
         let base_id = fnv1a(material.as_bytes());
         let mut id = base_id;
         let mut salt = 0u32;
-        let position = loop {
-            match used_ids.binary_search(&id) {
-                Ok(_) => {
-                    salt += 1;
-                    id = base_id.wrapping_add(fnv1a(&salt.to_le_bytes()));
-                }
-                Err(position) => break position,
-            }
-        };
-        used_ids.insert(position, id);
+        while previous.sorted_ids.binary_search(&id).is_ok() || new_ids.contains(&id) {
+            salt += 1;
+            id = base_id.wrapping_add(fnv1a(&salt.to_le_bytes()));
+        }
+        new_ids.push(id);
         nodes[leaf_index].id = id;
         window_leaves.push(leaf_index);
     }
@@ -528,17 +526,25 @@ pub fn splice(
         }
     }
     root_children.extend(window_leaves.iter().copied());
-    root_children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
+    let root_children_sorted = root_children.windows(2).all(|pair| {
+        let left = &nodes[pair[0]];
+        let right = &nodes[pair[1]];
+        (left.start, left.end) <= (right.start, right.end)
+    });
+    if !root_children_sorted {
+        root_children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
+    }
 
     let root_index = nodes.len();
     let root_base = fnv1a_bytes(0xcbf2_9ce4_8422_2325, b"document||||");
     let root_base = fnv1a_bytes(root_base, input.as_bytes());
     let mut root_id = root_base;
     let mut root_salt = 0u32;
-    while used_ids.binary_search(&root_id).is_ok() {
+    while previous.sorted_ids.binary_search(&root_id).is_ok() || new_ids.contains(&root_id) {
         root_salt += 1;
         root_id = root_base.wrapping_add(fnv1a(&root_salt.to_le_bytes()));
     }
+    new_ids.push(root_id);
     nodes.push(CstNode {
         id: root_id,
         kind: Arc::from("document"),
@@ -554,6 +560,41 @@ pub fn splice(
         children: root_children,
     });
 
+    let mut dropped_ids: Vec<u64> = Vec::new();
+    for (index, node) in previous.nodes.iter().enumerate() {
+        if old_to_new[index] == u32::MAX {
+            dropped_ids.push(node.id);
+        }
+    }
+    dropped_ids.sort_unstable();
+    let mut kept_sorted: Vec<u64> =
+        Vec::with_capacity(previous.sorted_ids.len().saturating_sub(dropped_ids.len()));
+    let mut dropped_cursor = 0usize;
+    for &id in &previous.sorted_ids {
+        while dropped_cursor < dropped_ids.len() && dropped_ids[dropped_cursor] < id {
+            dropped_cursor += 1;
+        }
+        if dropped_cursor < dropped_ids.len() && dropped_ids[dropped_cursor] == id {
+            dropped_cursor += 1;
+            continue;
+        }
+        kept_sorted.push(id);
+    }
+    new_ids.sort_unstable();
+    let mut sorted_ids: Vec<u64> = Vec::with_capacity(kept_sorted.len() + new_ids.len());
+    let (mut left, mut right) = (0usize, 0usize);
+    while left < kept_sorted.len() && right < new_ids.len() {
+        if kept_sorted[left] < new_ids[right] {
+            sorted_ids.push(kept_sorted[left]);
+            left += 1;
+        } else {
+            sorted_ids.push(new_ids[right]);
+            right += 1;
+        }
+    }
+    sorted_ids.extend_from_slice(&kept_sorted[left..]);
+    sorted_ids.extend_from_slice(&new_ids[right..]);
+
     Some(Cst {
         kind: "semalume.cst",
         schema_version: "1.0.0",
@@ -561,6 +602,7 @@ pub fn splice(
         complete: false,
         root: root_index,
         nodes,
+        sorted_ids,
     })
 }
 

@@ -41,7 +41,7 @@ pub fn semantic_stream_value(
             map.insert("length".into(), Value::from(token.length as u64));
             map.insert("line".into(), Value::from(token.line as u64));
             map.insert("column".into(), Value::from(token.column as u64));
-            map.insert("role".into(), Value::String(token.role.clone()));
+            map.insert("role".into(), Value::String(token.role.to_string()));
             map.insert(
                 "modifiers".into(),
                 Value::Array(

@@ -609,7 +609,7 @@ impl<'a> SemanticIndex<'a> {
                 language: language.to_string(),
                 name: span.name.clone(),
                 kind: kind.to_string(),
-                syntax_kind: token.role.clone(),
+                syntax_kind: token.role.to_string(),
                 range,
                 enclosing_range: full_range,
                 is_definition,

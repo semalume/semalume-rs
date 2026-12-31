@@ -395,7 +395,7 @@ impl LspState {
                     .map(|slice| {
                         identifier_runs(slice)
                             .into_iter()
-                            .map(|word| (word, token.role.clone()))
+                            .map(|word| (word, token.role.to_string()))
                             .collect::<Vec<_>>()
                     })
                     .unwrap_or_default()
@@ -414,7 +414,7 @@ impl LspState {
                         cursor >= token.offset && cursor < token.offset + token.length
                     })
                 });
-        let context_role = context_token.map(|token| token.role.as_str());
+        let context_role = context_token.map(|token| &*token.role);
         let word_start = word_start_offset(&text, cursor);
         let member_access = word_start > 0 && text[..word_start].ends_with('.');
         let candidates: Vec<(usize, usize, String)> =
@@ -602,7 +602,7 @@ impl LspState {
                     Some((
                         token.offset,
                         token.offset + token.length,
-                        token.role.clone(),
+                        token.role.to_string(),
                         token.modifiers.clone(),
                     ))
                 } else {
@@ -1221,7 +1221,7 @@ impl LspState {
                                     .map(|character| character.is_alphabetic())
                                     .unwrap_or(false)
                             {
-                                Some((text.to_string(), token.role.clone()))
+                                Some((text.to_string(), token.role.to_string()))
                             } else {
                                 None
                             }

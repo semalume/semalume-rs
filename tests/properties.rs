@@ -182,10 +182,10 @@ fn tokenize_and_format_properties_hold_for_generated_documents() {
                 stream
                     .tokens
                     .iter()
-                    .filter(|token| token.role != "whitespace")
+                    .filter(|token| &*token.role != "whitespace")
                     .map(|token| {
                         (
-                            token.role.clone(),
+                            token.role.to_string(),
                             text[token.offset..token.offset + token.length].to_string(),
                         )
                     })
