@@ -242,37 +242,7 @@ pub fn build(
         }
         let start = token.offset;
         let end = token.offset + token.length;
-        let mut container: Option<usize> = None;
-        for (index, node) in nodes.iter().enumerate() {
-            if index == root {
-                continue;
-            }
-            if node.start <= start && end <= node.end && node.children.is_empty() {
-                // Prefer the tightest non-leaf container (a leaf that cannot
-                // match a token exactly is a delegated/embedded region).
-                match container {
-                    Some(current) => {
-                        let span = node.end - node.start;
-                        let current_span = nodes[current].end - nodes[current].start;
-                        if span < current_span {
-                            container = Some(index);
-                        }
-                    }
-                    None => container = Some(index),
-                }
-            } else if node.start <= start && end <= node.end && !node.children.is_empty() {
-                match container {
-                    Some(current) => {
-                        let span = node.end - node.start;
-                        let current_span = nodes[current].end - nodes[current].start;
-                        if span < current_span {
-                            container = Some(index);
-                        }
-                    }
-                    None => container = Some(index),
-                }
-            }
-        }
+        let container = tightest_container(&nodes, root, start, end);
         let parent = container.unwrap_or(root);
         let leaf = create_token_node(&mut nodes, token, input);
         if nodes[parent].children.is_empty() && nodes[parent].role.is_some() && nodes[parent].kind.as_ref() != "document" {
@@ -290,25 +260,34 @@ pub fn build(
 
     // Children in source order.
     for index in 0..nodes.len() {
-        let mut children = nodes[index].children.clone();
-        children.sort_by_key(|child| (nodes[*child].start, nodes[*child].end));
+        if nodes[index].children.len() < 2 {
+            continue;
+        }
+        let mut children = std::mem::take(&mut nodes[index].children);
+        {
+            let nodes_ref = &nodes;
+            children.sort_by_key(|child| (nodes_ref[*child].start, nodes_ref[*child].end));
+        }
         children.dedup();
         nodes[index].children = children;
     }
 
     // Stable-content ids: hash of kind/field/path/role/text (position independent).
-    let mut used_ids: HashMap<u64, u32> = HashMap::new();
+    const FNV_OFFSET: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut used_ids: HashMap<u64, u32> = HashMap::with_capacity(nodes.len());
     for node in &mut nodes {
         let text = input.get(node.start..node.end).unwrap_or("");
-        let material = format!(
-            "{}|{}|{}|{}|{}",
-            node.kind.as_ref(),
-            node.field.as_deref().unwrap_or(""),
-            node.path.as_deref().unwrap_or(""),
-            node.role.as_deref().unwrap_or(""),
-            text
-        );
-        let mut id = fnv1a(material.as_bytes());
+        let mut hash = FNV_OFFSET;
+        hash = fnv1a_bytes(hash, node.kind.as_bytes());
+        hash = fnv1a_bytes(hash, b"|");
+        hash = fnv1a_bytes(hash, node.field.as_deref().unwrap_or("").as_bytes());
+        hash = fnv1a_bytes(hash, b"|");
+        hash = fnv1a_bytes(hash, node.path.as_deref().unwrap_or("").as_bytes());
+        hash = fnv1a_bytes(hash, b"|");
+        hash = fnv1a_bytes(hash, node.role.as_deref().unwrap_or("").as_bytes());
+        hash = fnv1a_bytes(hash, b"|");
+        hash = fnv1a_bytes(hash, text.as_bytes());
+        let mut id = hash;
         let count = used_ids.entry(id).or_insert(0);
         if *count > 0 {
             id = id.wrapping_add(fnv1a(&count.to_le_bytes()));
@@ -328,6 +307,27 @@ pub fn build(
         nodes,
         sorted_ids,
     }
+}
+
+/// Tightest non-root node containing `[start, end)`; ties prefer the smaller
+/// node index. Walks the CST containment hierarchy instead of scanning every
+/// node for every unmatched token.
+fn tightest_container(nodes: &[CstNode], root: usize, start: usize, end: usize) -> Option<usize> {
+    let mut stack: Vec<usize> = nodes[root].children.clone();
+    let mut best: Option<(usize, usize)> = None;
+    while let Some(index) = stack.pop() {
+        let node = &nodes[index];
+        if node.start <= start && end <= node.end {
+            let span = node.end - node.start;
+            match best {
+                Some((best_span, best_index))
+                    if span > best_span || (span == best_span && index > best_index) => {}
+                _ => best = Some((span, index)),
+            }
+            stack.extend(node.children.iter().copied());
+        }
+    }
+    best.map(|(_, index)| index)
 }
 
 fn apply_token(
@@ -419,6 +419,21 @@ pub fn splice(
     };
 
     let mut nodes: Vec<CstNode> = Vec::with_capacity(previous.nodes.len() + 32);
+    let root_index = 0usize;
+    nodes.push(CstNode {
+        id: 0,
+        kind: Arc::from("document"),
+        field: None,
+        path: None,
+        start: 0,
+        end: input.len(),
+        role: None,
+        modifiers: Vec::new(),
+        language: None,
+        recovery: false,
+        trivia: false,
+        children: Vec::new(),
+    });
     let mut old_to_new = vec![u32::MAX; previous.nodes.len()];
     for (index, node) in previous.nodes.iter().enumerate() {
         if !is_kept(index) {
@@ -535,7 +550,6 @@ pub fn splice(
         root_children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
     }
 
-    let root_index = nodes.len();
     let root_base = fnv1a_bytes(0xcbf2_9ce4_8422_2325, b"document||||");
     let root_base = fnv1a_bytes(root_base, input.as_bytes());
     let mut root_id = root_base;
@@ -545,7 +559,7 @@ pub fn splice(
         root_id = root_base.wrapping_add(fnv1a(&root_salt.to_le_bytes()));
     }
     new_ids.push(root_id);
-    nodes.push(CstNode {
+    nodes[root_index] = CstNode {
         id: root_id,
         kind: Arc::from("document"),
         field: None,
@@ -558,7 +572,7 @@ pub fn splice(
         recovery: false,
         trivia: false,
         children: root_children,
-    });
+    };
 
     let mut dropped_ids: Vec<u64> = Vec::new();
     for (index, node) in previous.nodes.iter().enumerate() {
@@ -617,7 +631,7 @@ pub fn splice_owned(
     delta: isize,
     classification: Option<&ClassificationArtifact>,
 ) -> Option<Cst> {
-    if previous.nodes.is_empty() || previous.root >= previous.nodes.len() {
+    if previous.nodes.is_empty() || previous.root != 0 || previous.root >= previous.nodes.len() {
         return None;
     }
     let window_new_end = (window_old_end as isize + delta).clamp(0, input.len() as isize) as usize;
@@ -628,32 +642,56 @@ pub fn splice_owned(
         ..
     } = previous;
     let node_count = nodes.len();
-    let mut parent_of = vec![u32::MAX; node_count];
-    for (index, node) in nodes.iter().enumerate() {
-        for &child in &node.children {
-            if child < parent_of.len() {
-                parent_of[child] = index as u32;
-            }
-        }
-    }
-    let mut old_to_new = vec![u32::MAX; node_count];
+    let mut old_to_new: Vec<u32> = vec![u32::MAX; node_count];
+    old_to_new[0] = 0;
+    let mut dropped_indices: Vec<usize> = Vec::new();
     let mut dropped_ids: Vec<u64> = Vec::new();
-    let mut next_index = 0u32;
-    for (index, node) in nodes.iter().enumerate() {
-        let kept = index != prev_root && (node.end <= window_start || node.start >= window_old_end);
+    dropped_ids.push(nodes[0].id);
+    let mut next_index = 1u32;
+    for index in 1..node_count {
+        let node = &nodes[index];
+        let kept = node.end <= window_start || node.start >= window_old_end;
         if kept {
             old_to_new[index] = next_index;
             next_index += 1;
         } else {
+            dropped_indices.push(index);
             dropped_ids.push(node.id);
         }
     }
+    // Nodes promoted to root children are the kept children of the previous
+    // root and of dropped nodes; keep their original index order.
+    let mut promoted_old: Vec<usize> = Vec::new();
+    for &child in &nodes[prev_root].children {
+        if old_to_new.get(child).copied().unwrap_or(u32::MAX) != u32::MAX {
+            promoted_old.push(child);
+        }
+    }
+    for &dropped in &dropped_indices {
+        for &child in &nodes[dropped].children {
+            if old_to_new.get(child).copied().unwrap_or(u32::MAX) != u32::MAX {
+                promoted_old.push(child);
+            }
+        }
+    }
+    promoted_old.sort_unstable();
+    promoted_old.dedup();
+    let mut root_children: Vec<usize> = promoted_old
+        .into_iter()
+        .filter_map(|old| {
+            let mapped = old_to_new.get(old).copied().unwrap_or(u32::MAX);
+            (mapped != u32::MAX).then_some(mapped as usize)
+        })
+        .collect();
+
     let mut old_index = 0usize;
     nodes.retain_mut(|node| {
         let index = old_index;
         old_index += 1;
-        let mapped = old_to_new[index];
-        if mapped == u32::MAX {
+        if index == prev_root {
+            return true;
+        }
+        if old_to_new[index] == u32::MAX {
             return false;
         }
         if node.start >= window_old_end {
@@ -665,11 +703,10 @@ pub fn splice_owned(
             let mut write = 0usize;
             for read in 0..child_count {
                 let child = node.children[read];
-                if let Some(&mapped_child) = old_to_new.get(child) {
-                    if mapped_child != u32::MAX {
-                        node.children[write] = mapped_child as usize;
-                        write += 1;
-                    }
+                let mapped_child = old_to_new.get(child).copied().unwrap_or(u32::MAX);
+                if mapped_child != u32::MAX {
+                    node.children[write] = mapped_child as usize;
+                    write += 1;
                 }
             }
             node.children.truncate(write);
@@ -718,18 +755,6 @@ pub fn splice_owned(
         window_leaves.push(leaf_index);
     }
 
-    let mut root_children: Vec<usize> = Vec::new();
-    for (old_index, mapped) in old_to_new.iter().enumerate() {
-        if *mapped == u32::MAX {
-            continue;
-        }
-        let new_index = *mapped as usize;
-        let parent = parent_of[old_index];
-        let parent_kept = parent != u32::MAX && old_to_new[parent as usize] != u32::MAX;
-        if !parent_kept {
-            root_children.push(new_index);
-        }
-    }
     root_children.extend(window_leaves.iter().copied());
     let root_children_sorted = root_children.windows(2).all(|pair| {
         let left = &nodes[pair[0]];
@@ -740,7 +765,6 @@ pub fn splice_owned(
         root_children.sort_by_key(|&child| (nodes[child].start, nodes[child].end));
     }
 
-    let root_index = nodes.len();
     let root_base = fnv1a_bytes(0xcbf2_9ce4_8422_2325, b"document||||");
     let root_base = fnv1a_bytes(root_base, input.as_bytes());
     let mut root_id = root_base;
@@ -750,7 +774,7 @@ pub fn splice_owned(
         root_id = root_base.wrapping_add(fnv1a(&root_salt.to_le_bytes()));
     }
     new_ids.push(root_id);
-    nodes.push(CstNode {
+    nodes[prev_root] = CstNode {
         id: root_id,
         kind: Arc::from("document"),
         field: None,
@@ -763,12 +787,18 @@ pub fn splice_owned(
         recovery: false,
         trivia: false,
         children: root_children,
-    });
+    };
 
     dropped_ids.sort_unstable();
-    let mut kept_sorted: Vec<u64> =
-        Vec::with_capacity(previous_sorted.len().saturating_sub(dropped_ids.len()));
+    new_ids.sort_unstable();
+    let mut sorted_ids: Vec<u64> = Vec::with_capacity(
+        previous_sorted
+            .len()
+            .saturating_sub(dropped_ids.len())
+            + new_ids.len(),
+    );
     let mut dropped_cursor = 0usize;
+    let mut new_cursor = 0usize;
     for &id in &previous_sorted {
         while dropped_cursor < dropped_ids.len() && dropped_ids[dropped_cursor] < id {
             dropped_cursor += 1;
@@ -777,29 +807,20 @@ pub fn splice_owned(
             dropped_cursor += 1;
             continue;
         }
-        kept_sorted.push(id);
-    }
-    new_ids.sort_unstable();
-    let mut sorted_ids: Vec<u64> = Vec::with_capacity(kept_sorted.len() + new_ids.len());
-    let (mut left, mut right) = (0usize, 0usize);
-    while left < kept_sorted.len() && right < new_ids.len() {
-        if kept_sorted[left] < new_ids[right] {
-            sorted_ids.push(kept_sorted[left]);
-            left += 1;
-        } else {
-            sorted_ids.push(new_ids[right]);
-            right += 1;
+        while new_cursor < new_ids.len() && new_ids[new_cursor] < id {
+            sorted_ids.push(new_ids[new_cursor]);
+            new_cursor += 1;
         }
+        sorted_ids.push(id);
     }
-    sorted_ids.extend_from_slice(&kept_sorted[left..]);
-    sorted_ids.extend_from_slice(&new_ids[right..]);
+    sorted_ids.extend_from_slice(&new_ids[new_cursor..]);
 
     Some(Cst {
         kind: "semalume.cst",
         schema_version: "1.0.0",
         text_hash: text_hash(input),
         complete: false,
-        root: root_index,
+        root: prev_root,
         nodes,
         sorted_ids,
     })
