@@ -261,7 +261,8 @@ fn incremental_cst_reuses_unchanged_nodes() {
     }];
     let changed = engine.change("file:///doc.json", 2, &changes).expect("change");
     assert_eq!(changed.last_update, "incremental");
-    let spliced = changed.cst.clone().expect("incremental cst retained");
+    assert!(changed.cst.is_none(), "incremental CST splice is deferred until requested");
+    let spliced = engine.ensure_cst("file:///doc.json").expect("incremental cst retained");
     assert!(spliced.reconstructs(&changed.text));
     assert!(engine.stats().cst_incremental_updates >= 1);
     let mut ids: Vec<u64> = spliced.nodes.iter().map(|node| node.id).collect();

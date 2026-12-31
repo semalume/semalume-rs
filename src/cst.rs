@@ -298,6 +298,7 @@ pub fn build(
 
     let mut sorted_ids: Vec<u64> = nodes.iter().map(|node| node.id).collect();
     sorted_ids.sort_unstable();
+    nodes.reserve(64);
     Cst {
         kind: "semalume.cst",
         schema_version: "1.0.0",
@@ -399,6 +400,7 @@ pub fn splice(
     window_old_end: usize,
     delta: isize,
     classification: Option<&ClassificationArtifact>,
+    text_hash: String,
 ) -> Option<Cst> {
     if previous.nodes.is_empty() || previous.root >= previous.nodes.len() {
         return None;
@@ -612,7 +614,7 @@ pub fn splice(
     Some(Cst {
         kind: "semalume.cst",
         schema_version: "1.0.0",
-        text_hash: text_hash(input),
+        text_hash,
         complete: false,
         root: root_index,
         nodes,
@@ -630,6 +632,7 @@ pub fn splice_owned(
     window_old_end: usize,
     delta: isize,
     classification: Option<&ClassificationArtifact>,
+    text_hash: String,
 ) -> Option<Cst> {
     if previous.nodes.is_empty() || previous.root != 0 || previous.root >= previous.nodes.len() {
         return None;
@@ -754,6 +757,7 @@ pub fn splice_owned(
         nodes[leaf_index].id = id;
         window_leaves.push(leaf_index);
     }
+    nodes.reserve(64);
 
     root_children.extend(window_leaves.iter().copied());
     let root_children_sorted = root_children.windows(2).all(|pair| {
@@ -818,7 +822,7 @@ pub fn splice_owned(
     Some(Cst {
         kind: "semalume.cst",
         schema_version: "1.0.0",
-        text_hash: text_hash(input),
+        text_hash,
         complete: false,
         root: prev_root,
         nodes,
