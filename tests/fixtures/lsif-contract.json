@@ -1,0 +1,46 @@
+{
+  "kind": "semalume.export-contract",
+  "schema_version": "1.0.0",
+  "export": "lsif",
+  "required": [
+    "kind",
+    "schema_version",
+    "lsif_version",
+    "metadata",
+    "vertices",
+    "edges"
+  ],
+  "kind_value": "semalume.lsif",
+  "schema_version_value": "1.0.0",
+  "lsif_version_value": "0.4.0",
+  "metadata_required": [
+    "tool",
+    "version",
+    "lsif_version",
+    "position_encoding",
+    "languages",
+    "documents",
+    "symbols"
+  ],
+  "vertex_types": [
+    "project",
+    "document",
+    "range",
+    "resultSet",
+    "definitionResult",
+    "referenceResult"
+  ],
+  "edge_types": [
+    "contains",
+    "next",
+    "definition",
+    "references",
+    "item"
+  ],
+  "edge_signature": [
+    "id",
+    "type",
+    "outV",
+    "inVs"
+  ]
+}

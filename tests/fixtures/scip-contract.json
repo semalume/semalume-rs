@@ -1,0 +1,13 @@
+{
+  "kind": "semalume.export-contract",
+  "schema_version": "1.0.0",
+  "export": "scip",
+  "required": ["kind", "schema_version", "metadata", "documents", "symbols"],
+  "kind_value": "semalume.scip",
+  "schema_version_value": "1.0.0",
+  "metadata_required": ["tool", "version", "schema_version", "position_encoding", "languages", "documents", "symbols"],
+  "document_required": ["uri", "language", "occurrences"],
+  "occurrence_required": ["symbol", "range", "role", "enclosing_range", "syntax_kind", "scope_depth"],
+  "symbol_required": ["symbol", "name", "kind", "language", "definitions", "references"],
+  "occurrence_roles": ["definition", "reference"]
+}
