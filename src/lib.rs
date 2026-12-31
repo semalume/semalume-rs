@@ -14,6 +14,7 @@ pub mod fastparse;
 pub mod format;
 pub mod incremental;
 pub mod lsp;
+pub mod lsp_bridge;
 pub mod mcp;
 mod path;
 pub mod position;
@@ -44,6 +45,10 @@ pub use incremental::{DocumentSnapshot, EngineStats, IncrementalEngine, TextChan
 pub use position::{LineIndex, Position, PositionEncoding, Range};
 pub use semantic_index::{
     IndexStats, Location, ScopePair, SemanticIndex, SemanticOverlay, TextEdit, LSIF_SCHEMA_VERSION,
+};
+pub use lsp_bridge::{
+    legend_metadata, map_role, map_role_with_vocabulary, unmapped_modifiers, LegendMapping,
+    LSP_STANDARD_TOKEN_MODIFIERS, LSP_STANDARD_TOKEN_TYPES,
 };
 pub use semantic_lint::{LintDiagnostic, SemanticLintArtifact};
 pub use tokenize::{Diagnostic, Lexicon, LoadedLanguage, Token, TokenStream, TokenizeBackend};

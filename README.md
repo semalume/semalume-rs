@@ -60,6 +60,14 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   definitions, scope-aware `definition`/`references`/`rename`/`rename_edits`, workspace
   `symbols`, SCIP-style JSON export (distinct ids for shadowed symbols) and LSIF 0.4 producer
   graph export (`export_lsif`; CLI `index --format scip|lsif`).
+- `lsp_bridge` — deterministic SMLS-role/modifier -> LSP semantic-token legend
+  bridge (`LegendMapping`, `map_role`, `map_role_with_vocabulary`,
+  `legend_metadata`, `unmapped_modifiers`): maps every SML/6 role to the
+  advertised legend with documented `text` fallbacks, resolves custom roles
+  through vocabulary `lsp_type` metadata, and publishes the LSP 3.18/3.19
+  standard type/modifier lists. SCIP/LSIF export contracts live in
+  `tests/fixtures/{scip,lsif}-contract.json`; compatibility matrix in
+  `docs/LSP-COMPATIBILITY.md`.
 - `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
   semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
   highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,
