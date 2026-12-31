@@ -6,6 +6,8 @@
 
 mod runtime;
 
+pub mod fast_json;
+
 pub use runtime::CompiledPlan;
 
 #[cfg(feature = "compiled")]
@@ -114,6 +116,19 @@ pub fn tokenize_plan(
 /// Returns the embedded compiled plan covering `language_id`, when present.
 pub fn embedded_plan(language_id: &str) -> Option<&'static CompiledPlan> {
     embedded_plan_for(language_id)
+}
+
+/// True when `plan` is the canonical embedded JSON plan. The specialized JSON
+/// lexer is only valid for that exact grammar/classification pairing.
+#[cfg(feature = "compiled")]
+pub(crate) fn is_canonical_json_plan(plan: &CompiledPlan) -> bool {
+    static CHECKSUM: OnceLock<Option<String>> = OnceLock::new();
+    let expected = CHECKSUM.get_or_init(|| {
+        serde_json::from_str::<serde_json::Value>(include_str!("plans/json.json"))
+            .ok()
+            .and_then(|value| value.get("checksum").and_then(|v| v.as_str()).map(str::to_string))
+    });
+    expected.as_deref() == Some(plan.checksum.as_str())
 }
 
 /// Runs the compiled fast path when an embedded top-language plan covers the
