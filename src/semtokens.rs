@@ -164,11 +164,7 @@ pub fn segments(
                 let (start_line_number, start_character) =
                     cursor.position_at(&index, text, segment_start, encoding);
                 let slice = text.get(segment_start..segment_end).unwrap_or("");
-                let length = match encoding {
-                    PositionEncoding::Utf8 => slice.len() as u32,
-                    PositionEncoding::Utf16 => slice.encode_utf16().count() as u32,
-                    PositionEncoding::Utf32 => slice.chars().count() as u32,
-                };
+                let length = encoded_length(slice, encoding);
                 if length > 0 {
                     out.push(SemanticTokenSegment {
                         line: start_line_number,
@@ -188,30 +184,80 @@ pub fn segments(
     out
 }
 
-fn encode_segments(segments: &[SemanticTokenSegment]) -> Vec<u32> {
-    let mut data = Vec::with_capacity(segments.len() * 5);
+fn encoded_length(text: &str, encoding: PositionEncoding) -> u32 {
+    if text.is_ascii() {
+        return text.len() as u32;
+    }
+    match encoding {
+        PositionEncoding::Utf8 => text.len() as u32,
+        PositionEncoding::Utf16 => text.encode_utf16().count() as u32,
+        PositionEncoding::Utf32 => text.chars().count() as u32,
+    }
+}
+
+fn encode_filtered(
+    tokens: &[Token],
+    text: &str,
+    encoding: PositionEncoding,
+    range: Option<(usize, usize)>,
+) -> Vec<u32> {
+    let index = LineIndex::new(text);
+    let mut cursor = PositionCursor::new();
+    let mut data = Vec::with_capacity(tokens.len() * 5);
     let mut prev_line = 0u32;
     let mut prev_start = 0u32;
-    for segment in segments {
-        let delta_line = segment.line - prev_line;
-        let delta_start = if delta_line == 0 {
-            segment.start_character.saturating_sub(prev_start)
-        } else {
-            segment.start_character
-        };
-        data.push(delta_line);
-        data.push(delta_start);
-        data.push(segment.length);
-        data.push(token_type_index(&segment.token_type));
-        data.push(modifier_mask(&segment.modifiers));
-        prev_line = segment.line;
-        prev_start = segment.start_character;
+    for token in tokens {
+        if let Some((start_offset, end_offset)) = range {
+            if token.offset + token.length <= start_offset || token.offset >= end_offset {
+                continue;
+            }
+        }
+        let start = token.offset.min(text.len());
+        let end = (token.offset + token.length).min(text.len());
+        if end <= start {
+            continue;
+        }
+        let start_line = index.line_of_offset(start);
+        let end_line = index.line_of_offset(end.saturating_sub(1));
+        for line in start_line..=end_line {
+            let line_start = index.line_start(line).unwrap_or(0);
+            let mut content_end = index.line_end(text, line);
+            if content_end > line_start && text.as_bytes()[content_end - 1] == b'\n' {
+                content_end -= 1;
+            }
+            if content_end > line_start && text.as_bytes()[content_end - 1] == b'\r' {
+                content_end -= 1;
+            }
+            let segment_start = start.max(line_start);
+            let segment_end = end.min(content_end);
+            if segment_end > segment_start {
+                let (line_number, start_character) =
+                    cursor.position_at(&index, text, segment_start, encoding);
+                let slice = text.get(segment_start..segment_end).unwrap_or("");
+                let length = encoded_length(slice, encoding);
+                if length > 0 {
+                    let delta_line = line_number - prev_line;
+                    let delta_start = if delta_line == 0 {
+                        start_character.saturating_sub(prev_start)
+                    } else {
+                        start_character
+                    };
+                    data.push(delta_line);
+                    data.push(delta_start);
+                    data.push(length);
+                    data.push(token_type_index(&token.role));
+                    data.push(modifier_mask(&token.modifiers));
+                    prev_line = line_number;
+                    prev_start = start_character;
+                }
+            }
+        }
     }
     data
 }
 
 pub fn encode_full(tokens: &[Token], text: &str, encoding: PositionEncoding) -> Vec<u32> {
-    encode_segments(&segments(tokens, text, encoding))
+    encode_filtered(tokens, text, encoding, None)
 }
 
 pub fn encode_range(
@@ -221,12 +267,7 @@ pub fn encode_range(
     start_offset: usize,
     end_offset: usize,
 ) -> Vec<u32> {
-    let filtered: Vec<Token> = tokens
-        .iter()
-        .filter(|token| token.offset + token.length > start_offset && token.offset < end_offset)
-        .cloned()
-        .collect();
-    encode_segments(&segments(&filtered, text, encoding))
+    encode_filtered(tokens, text, encoding, Some((start_offset, end_offset)))
 }
 
 /// LSP `SemanticTokensEdit` over the relative-encoded data array.
@@ -369,6 +410,44 @@ mod tests {
                 assert_eq!(segment.line, expected.line);
                 assert_eq!(segment.start_character, expected.character);
             }
+        }
+    }
+
+    #[test]
+    fn direct_encode_matches_segment_encode() {
+        let text = "a😀b c\nnext";
+        let tokens = vec![
+            token(0, 1, "keyword.declaration", &["declaration"]),
+            token(1, 4, "string", &[]),
+            token(5, 3, "property", &["readonly"]),
+            token(9, 4, "comment.line", &["documentation"]),
+        ];
+        for encoding in [
+            PositionEncoding::Utf8,
+            PositionEncoding::Utf16,
+            PositionEncoding::Utf32,
+        ] {
+            let mut baseline = Vec::new();
+            let mut prev_line = 0u32;
+            let mut prev_start = 0u32;
+            for segment in segments(&tokens, text, encoding) {
+                let delta_line = segment.line - prev_line;
+                let delta_start = if delta_line == 0 {
+                    segment.start_character.saturating_sub(prev_start)
+                } else {
+                    segment.start_character
+                };
+                baseline.extend([
+                    delta_line,
+                    delta_start,
+                    segment.length,
+                    token_type_index(&segment.token_type),
+                    modifier_mask(&segment.modifiers),
+                ]);
+                prev_line = segment.line;
+                prev_start = segment.start_character;
+            }
+            assert_eq!(encode_full(&tokens, text, encoding), baseline);
         }
     }
 }
