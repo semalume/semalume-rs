@@ -101,6 +101,11 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   the CI gate `scripts/check_memory_budget.sh` (receipt
   `benchmarks/receipts/memory-budget.json`; measured 12.38 MiB peak RSS for
   the ~57.6 KB JSON CLI workload on 0.1.42).
+- `agent integrations` — MCP/LSP/SMP recipes for Claude Code, Cursor, VS Code,
+  and other harnesses plus token-budget context recipes in
+  `docs/agent-integrations.md`, example configs in `examples/agent-configs/`,
+  and the reproducible `semalume.agent-benchmark` harness
+  (`examples/agent_bench.rs`, `scripts/reproduce_agent_bench.sh`).
 - `lsp` — LSP 3.18 stdio adapter (capability negotiation, incremental sync, push/pull diagnostics,
   semantic tokens full/delta/range, hover/completion/definition/declaration/references/rename/
   highlight/symbols/folding/selection/inlay hints/code actions/links/lenses,
