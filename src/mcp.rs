@@ -249,6 +249,17 @@ fn tool_definitions() -> Vec<Value> {
             ),
         }),
         json!({
+            "name": "stream",
+            "description": "Replay chunks through a streaming semantic-token session and return updates, state, checkpoint, and the final token stream.",
+            "inputSchema": schema_with(
+                vec![
+                    ("chunks", json!({"type": "array", "items": {"type": "string"}, "description": "Chunks appended in order to the streaming session."})),
+                    ("uri", json!({"type": "string", "description": "Document URI for the session; defaults to file:///stream.<language>."})),
+                ],
+                &["chunks"],
+            ),
+        }),
+        json!({
             "name": "hover",
             "description": "Describe the token at a byte offset or line/character position (role, modifiers, embedded language).",
             "inputSchema": schema_with(
@@ -269,6 +280,51 @@ fn tool_content(value: Value) -> Value {
         "content": [{"type": "text", "text": text}],
         "structuredContent": value,
     })
+}
+
+fn run_stream_session(
+    lexicon: Lexicon,
+    language: &str,
+    entry: Option<&str>,
+    uri: &str,
+    chunks: &[String],
+    encoding: PositionEncoding,
+) -> (ToolResult, Lexicon) {
+    let mut session = crate::StreamingTokenizer::with_uri(lexicon, language, entry, uri);
+    let outcome = (|| -> ToolResult {
+        let mut updates = Vec::new();
+        for chunk in chunks {
+            let update = session
+                .append(chunk)
+                .map_err(|error| (-32000, error.to_string()))?;
+            updates.push(update.to_value());
+        }
+        let tokens = session
+            .tokens()
+            .map(|stream| stream.to_value())
+            .unwrap_or(Value::Null);
+        let semantic_tokens = session
+            .semantic_tokens(encoding)
+            .map_err(|error| (-32000, error.to_string()))?;
+        Ok(json!({
+            "kind": "semalume.stream-result",
+            "schema_version": "1.0.0",
+            "language": language,
+            "entry": entry,
+            "uri": uri,
+            "chunks": chunks.len(),
+            "updates": updates,
+            "state": session.state_value(),
+            "checkpoint": session.checkpoint(),
+            "tokens": tokens,
+            "semanticTokens": {
+                "encoding": encoding.name(),
+                "data": semantic_tokens,
+            },
+        }))
+    })();
+    let lexicon = session.into_engine().into_lexicon();
+    (outcome, lexicon)
 }
 
 impl McpServer {
@@ -348,6 +404,82 @@ impl McpServer {
                 .map(str::to_string)
                 .or_else(|| self.entry.clone());
             run(&self.lexicon, &language, entry.as_deref())
+        }
+    }
+
+    fn tool_stream(&mut self, args: &Value) -> ToolResult {
+        let chunks: Vec<String> = args
+            .get("chunks")
+            .and_then(Value::as_array)
+            .ok_or_else(|| (-32602, "missing required argument: `chunks`".to_string()))?
+            .iter()
+            .map(|value| {
+                value
+                    .as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| (-32602, "`chunks` entries must be strings".to_string()))
+            })
+            .collect::<Result<_, _>>()?;
+        let encoding = parse_encoding(args)?;
+        let override_grammar = params_str(args, "grammar");
+        let override_classification = params_str(args, "classification");
+        if override_grammar.is_some() || override_classification.is_some() {
+            let grammar = override_grammar.ok_or_else(|| {
+                (-32602, "argument `grammar` is required with `classification`".to_string())
+            })?;
+            let classification = override_classification.ok_or_else(|| {
+                (-32602, "argument `classification` is required with `grammar`".to_string())
+            })?;
+            let language = match params_str(args, "language") {
+                Some(value) => value.to_string(),
+                None => derive_language(classification),
+            };
+            let mut lexicon = Lexicon::new();
+            lexicon
+                .load_language_with_embedded(
+                    &language,
+                    Path::new(grammar),
+                    Path::new(classification),
+                )
+                .map_err(|error| (-32000, error.to_string()))?;
+            if let Some(compiled_plan) = params_str(args, "compiled_plan") {
+                lexicon
+                    .load_compiled_plan(Path::new(compiled_plan))
+                    .map_err(|error| (-32602, error.to_string()))?;
+            }
+            if let Some(lint) = params_str(args, "lint") {
+                lexicon
+                    .load_semantic_lint(&language, Path::new(lint))
+                    .map_err(|error| (-32602, error.to_string()))?;
+            }
+            let entry = params_str(args, "entry").map(str::to_string);
+            let uri = params_str(args, "uri")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("file:///stream.{language}"));
+            let (result, _lexicon) = run_stream_session(
+                lexicon,
+                &language,
+                entry.as_deref(),
+                &uri,
+                &chunks,
+                encoding,
+            );
+            result
+        } else {
+            let language = params_str(args, "language")
+                .unwrap_or(&self.language)
+                .to_string();
+            let entry = params_str(args, "entry")
+                .map(str::to_string)
+                .or_else(|| self.entry.clone());
+            let uri = params_str(args, "uri")
+                .map(str::to_string)
+                .unwrap_or_else(|| format!("file:///stream.{language}"));
+            let lexicon = std::mem::take(&mut self.lexicon);
+            let (result, lexicon) =
+                run_stream_session(lexicon, &language, entry.as_deref(), &uri, &chunks, encoding);
+            self.lexicon = lexicon;
+            result
         }
     }
 
@@ -671,7 +803,7 @@ impl McpServer {
         })
     }
 
-    fn call_tool(&self, params: &Value) -> ToolResult {
+    fn call_tool(&mut self, params: &Value) -> ToolResult {
         let name = params
             .get("name")
             .and_then(Value::as_str)
@@ -688,6 +820,7 @@ impl McpServer {
             "format" => self.tool_format(args)?,
             "cst" => self.tool_cst(args)?,
             "hover" => self.tool_hover(args)?,
+            "stream" => self.tool_stream(args)?,
             other => return Err((-32602, format!("unknown tool: {other}"))),
         };
         Ok(tool_content(value))
