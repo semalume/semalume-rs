@@ -336,3 +336,27 @@ fn incremental_diagnostics_tokens_and_formatting_match_full_recompute() {
     }
     assert!(engine.stats().incremental_updates > 0);
 }
+
+#[test]
+fn memo_revert_after_incremental_splice_rebuilds_original_cst() {
+    let mut engine = IncrementalEngine::new(lexicon_for("json"), "json", None);
+    engine.open("file:///doc.json", 1, DOC).expect("open");
+    let start = DOC.find("true").unwrap();
+    let edit = vec![TextChange {
+        start,
+        end: start + 4,
+        text: "false".into(),
+    }];
+    let changed = engine.change("file:///doc.json", 2, &edit).expect("change");
+    assert_eq!(changed.last_update, "incremental");
+    assert!(engine.ensure_cst("file:///doc.json").unwrap().reconstructs(&changed.text));
+    let revert = vec![TextChange {
+        start,
+        end: start + 5,
+        text: "true".into(),
+    }];
+    let reverted = engine.change("file:///doc.json", 3, &revert).expect("revert");
+    assert_eq!(reverted.last_update, "memo-hit");
+    assert!(reverted.cst.as_ref().map(|cst| cst.reconstructs(DOC)).unwrap_or(true));
+    assert!(engine.ensure_cst("file:///doc.json").unwrap().reconstructs(DOC));
+}
