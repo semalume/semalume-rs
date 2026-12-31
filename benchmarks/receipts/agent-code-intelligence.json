@@ -1,0 +1,130 @@
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5303695Z {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5304104Z   "kind": "semalume.agent-benchmark",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5304494Z   "schema_version": "1.0.0",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5304738Z   "engine_version": "0.1.20",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5305055Z   "corpus": [
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5305307Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5305513Z       "name": "a.json",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5305816Z       "path": "benchmarks/agent-corpus/a.json"
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5306162Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5306383Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5306613Z       "name": "b.json",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5306945Z       "path": "benchmarks/agent-corpus/b.json"
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5307271Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5307473Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5307686Z       "name": "util.js",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5307982Z       "path": "benchmarks/agent-corpus/util.js"
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5308306Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5308655Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5308875Z       "name": "app.js",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5309180Z       "path": "benchmarks/agent-corpus/app.js"
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5309465Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5309644Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5309796Z       "name": "notes.js",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5310010Z       "path": "benchmarks/agent-corpus/notes.js"
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5310244Z     }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5310396Z   ],
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5310547Z   "methodology": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5310717Z     "iterations": 5,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5310911Z     "token_proxy": "ceil(context_bytes / 4)",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5311240Z     "baseline": "grep-style line search plus full-file read (no structural index)",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5311668Z     "accuracy": "task-specific expected answer checked against corpus ground truth",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5312090Z     "reproduce": "cargo run --example agent_bench -- <artifacts_dir> <iterations>"
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5312378Z   },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5312525Z   "tasks": [
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5312675Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5312836Z       "name": "json_alpha_definitions",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5313112Z       "question": "Which documents define the JSON key `alpha`?",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5313374Z       "semalume": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5313546Z         "correct": true,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5313727Z         "tool_calls": 1,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5313939Z         "context_bytes": 384,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5314486Z         "estimated_tokens": 96
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5314671Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5314820Z       "baseline": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5314983Z         "correct": true,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5315155Z         "tool_calls": 5,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5315329Z         "context_bytes": 397,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5315513Z         "estimated_tokens": 100
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5315698Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5315842Z       "median_us": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5316013Z         "semalume": 0.49,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5316192Z         "baseline": 0.47
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5316368Z       }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5316585Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5316782Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5317183Z       "name": "js_helper_definition",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5317673Z       "question": "Where is the JavaScript function `helper` defined and what is its symbol kind?",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5318187Z       "semalume": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5318538Z         "correct": true,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5318804Z         "tool_calls": 1,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5319077Z         "context_bytes": 132,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5319357Z         "estimated_tokens": 33
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5319622Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5319842Z       "baseline": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5320075Z         "correct": false,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5320382Z         "tool_calls": 10,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5320826Z         "context_bytes": 636,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5321097Z         "estimated_tokens": 159
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5321358Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5321577Z       "median_us": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5321771Z         "semalume": 0.33,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5322040Z         "baseline": 0.78
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5322260Z       }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5322456Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5322661Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5322875Z       "name": "js_helper_references",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5323402Z       "question": "List exact references to `helper` across the workspace, excluding comments and strings.",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5323926Z       "semalume": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5324158Z         "correct": true,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5324404Z         "tool_calls": 2,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5324657Z         "context_bytes": 377,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5324934Z         "estimated_tokens": 95
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5325178Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5325388Z       "baseline": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5325618Z         "correct": false,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5325868Z         "tool_calls": 6,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5326110Z         "context_bytes": 239,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5326381Z         "estimated_tokens": 60
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5326621Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5326820Z       "median_us": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5327049Z         "semalume": 0.23,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5327310Z         "baseline": 0.69
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5327495Z       }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5327638Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5327785Z     {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5327947Z       "name": "json_document_symbols",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5328263Z       "question": "List the structured symbols of a.json with their kinds and ranges.",
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5328807Z       "semalume": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5328977Z         "correct": true,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5329156Z         "tool_calls": 1,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5329333Z         "context_bytes": 345,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5329521Z         "estimated_tokens": 87
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5329701Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5329853Z       "baseline": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5330024Z         "correct": false,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5330199Z         "tool_calls": 5,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5330372Z         "context_bytes": 397,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5330560Z         "estimated_tokens": 100
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5330752Z       },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5330914Z       "median_us": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5331084Z         "semalume": 0.25,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5331261Z         "baseline": 0.03
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5331428Z       }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5331577Z     }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5331719Z   ],
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5331869Z   "totals": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5332040Z     "semalume": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5332200Z       "correct": 4,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5332551Z       "tool_calls": 5,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5332731Z       "context_bytes": 1238,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5332925Z       "estimated_tokens": 311
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5333106Z     },
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5333253Z     "baseline": {
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5333408Z       "correct": 1,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5333572Z       "tool_calls": 26,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5333752Z       "context_bytes": 1669,
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5333941Z       "estimated_tokens": 419
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5334120Z     }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5334267Z   }
+test	Agent code-intelligence benchmark	2026-12-31T14:49:08.5334484Z }
