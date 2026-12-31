@@ -76,9 +76,29 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
-          perl -0777 -pi -e 's/(name = "semalume"\nversion = ")[^"]+"/$1$ENV{VERSION}"/' Cargo.lock
           grep -q "^version = \"${VERSION}\"" Cargo.toml
+          # Python writes LF on every platform, so --locked works on Windows
+          # too (Perl's text mode on Windows would not match or would rewrite
+          # the line endings).
+          python - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          lock = pathlib.Path("Cargo.lock")
+          updated, count = re.subn(
+              r'(name = "semalume"\nversion = ")[^"]+"',
+              lambda match: f'{match.group(1)}{version}"',
+              lock.read_text(encoding="utf-8"),
+          )
+          if count != 1:
+              raise SystemExit(f"expected one semalume entry in Cargo.lock, found {count}")
+          lock.write_text(updated, encoding="utf-8", newline="\n")
+          PY
+          grep -q "^version = \"${VERSION}\"" Cargo.lock
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
@@ -183,9 +203,29 @@ jobs:
         env:
           VERSION: ${{ inputs.version }}
         run: |
+          set -euo pipefail
           perl -pi -e 's/^version = "[^"]+"/version = "$ENV{VERSION}"/' Cargo.toml
-          perl -0777 -pi -e 's/(name = "semalume"\nversion = ")[^"]+"/$1$ENV{VERSION}"/' Cargo.lock
           grep -q "^version = \"${VERSION}\"" Cargo.toml
+          # Python writes LF on every platform, so --locked works on Windows
+          # too (Perl's text mode on Windows would not match or would rewrite
+          # the line endings).
+          python - <<'PY'
+          import os
+          import pathlib
+          import re
+
+          version = os.environ["VERSION"]
+          lock = pathlib.Path("Cargo.lock")
+          updated, count = re.subn(
+              r'(name = "semalume"\nversion = ")[^"]+"',
+              lambda match: f'{match.group(1)}{version}"',
+              lock.read_text(encoding="utf-8"),
+          )
+          if count != 1:
+              raise SystemExit(f"expected one semalume entry in Cargo.lock, found {count}")
+          lock.write_text(updated, encoding="utf-8", newline="\n")
+          PY
+          grep -q "^version = \"${VERSION}\"" Cargo.lock
 
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
