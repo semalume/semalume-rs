@@ -1408,10 +1408,10 @@ fn semantic_overlay_artifact_round_trip_pairing_and_auto_discovery() {
 #[test]
 fn semantic_overlay_selectors_roles_and_kinds_shape_index() {
     const JSON_O: &str = "{\"alpha\": \"beta\", \"flag\": true}\n";
-    let Some(mut lexicon) = lexicon("json") else {
+    let Some(mut selector_lexicon) = lexicon("json") else {
         return;
     };
-    let language = lexicon.language("json").expect("json loaded");
+    let language = selector_lexicon.language("json").expect("json loaded");
     let grammar_checksum = language.classification.grammar.checksum.clone();
     let semantics_checksum = language.classification.checksum.clone();
     let overlay = semalume::SemanticOverlay::from_json(&json!({
@@ -1444,7 +1444,7 @@ fn semantic_overlay_selectors_roles_and_kinds_shape_index() {
         ("json".to_string(), JSON_O.to_string()),
     );
     // SemanticIndex::new inherits overlays attached to the lexicon.
-    let mut index = SemanticIndex::new(&lexicon);
+    let mut index = SemanticIndex::new(&selector_lexicon);
     index.rebuild(&docs).expect("rebuild index");
     let symbols = index.document_symbols("file:///overlay-selector.json");
     assert!(
