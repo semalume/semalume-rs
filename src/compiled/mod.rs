@@ -7,6 +7,7 @@
 mod runtime;
 
 pub mod fast_json;
+pub mod fast_markdown;
 
 pub use runtime::CompiledPlan;
 
@@ -118,17 +119,38 @@ pub fn embedded_plan(language_id: &str) -> Option<&'static CompiledPlan> {
     embedded_plan_for(language_id)
 }
 
+#[cfg(feature = "compiled")]
+fn plan_json_checksum(plan_json: &str) -> Option<String> {
+    let marker = "\"checksum\":\"";
+    let start = plan_json.rfind(marker)? + marker.len();
+    let end = plan_json[start..].find('"')? + start;
+    Some(plan_json[start..end].to_string())
+}
+
+#[cfg(feature = "compiled")]
+fn has_canonical_plan_checksum(
+    plan: &CompiledPlan,
+    plan_json: &str,
+    cell: &'static OnceLock<Option<String>>,
+) -> bool {
+    let expected = cell.get_or_init(|| plan_json_checksum(plan_json));
+    expected.as_deref() == Some(plan.checksum.as_str())
+}
+
 /// True when `plan` is the canonical embedded JSON plan. The specialized JSON
 /// lexer is only valid for that exact grammar/classification pairing.
 #[cfg(feature = "compiled")]
 pub(crate) fn is_canonical_json_plan(plan: &CompiledPlan) -> bool {
     static CHECKSUM: OnceLock<Option<String>> = OnceLock::new();
-    let expected = CHECKSUM.get_or_init(|| {
-        serde_json::from_str::<serde_json::Value>(include_str!("plans/json.json"))
-            .ok()
-            .and_then(|value| value.get("checksum").and_then(|v| v.as_str()).map(str::to_string))
-    });
-    expected.as_deref() == Some(plan.checksum.as_str())
+    has_canonical_plan_checksum(plan, include_str!("plans/json.json"), &CHECKSUM)
+}
+
+/// True when `plan` is the canonical embedded Markdown plan. The specialized
+/// Markdown lexer is only valid for that exact grammar/classification pairing.
+#[cfg(feature = "compiled")]
+pub(crate) fn is_canonical_markdown_plan(plan: &CompiledPlan) -> bool {
+    static CHECKSUM: OnceLock<Option<String>> = OnceLock::new();
+    has_canonical_plan_checksum(plan, include_str!("plans/markdown.json"), &CHECKSUM)
 }
 
 /// Runs the compiled fast path when an embedded top-language plan covers the
