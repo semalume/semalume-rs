@@ -117,4 +117,9 @@ jobs:
       - name: Memory budget gate (50 KB JSON CLI peak RSS < 20 MiB)
         working-directory: semalume-rs
         run: |
-          scripts/check_memory_budget.sh             "$PWD/target/release/semalume-rs"             "$WORKSPACE/build/artifacts"
+          scripts/check_memory_budget.sh "$PWD/target/release/semalume-rs" "$WORKSPACE/build/artifacts"
+
+      - name: Agent code-intelligence benchmark
+        working-directory: semalume-rs
+        run: |
+          cargo run --release --quiet --example agent_bench -- "$WORKSPACE/build/artifacts" 5
