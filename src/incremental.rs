@@ -62,6 +62,16 @@ struct MemoEntry {
 const MEMO_MAX_ENTRIES: usize = 16;
 const MEMO_MAX_TOKENS: usize = 128 * 1024;
 
+#[derive(Debug, Clone)]
+struct PendingCst {
+    revision: u64,
+    text_hash: String,
+    previous: Arc<Cst>,
+    window_start: usize,
+    window_old_end: usize,
+    delta: isize,
+}
+
 fn stream_has_recovery(stream: &TokenStream) -> bool {
     stream.tokens.iter().any(|token| {
         matches!(&*token.role, "invalid" | "unparsed")
@@ -94,6 +104,7 @@ pub struct IncrementalEngine {
     entry: Option<String>,
     documents: HashMap<String, DocumentSnapshot>,
     memo: HashMap<String, MemoEntry>,
+    pending_cst: HashMap<String, PendingCst>,
     memo_clock: u64,
     memo_tokens: usize,
     diagnostic_memo: HashMap<String, Vec<Diagnostic>>,
@@ -110,6 +121,7 @@ impl IncrementalEngine {
             entry: entry.map(str::to_string),
             documents: HashMap::new(),
             memo: HashMap::new(),
+            pending_cst: HashMap::new(),
             memo_clock: 0,
             memo_tokens: 0,
             diagnostic_memo: HashMap::new(),
@@ -153,10 +165,12 @@ impl IncrementalEngine {
 
     /// Restores a previously captured snapshot (used by SMP transactions).
     pub fn restore_document(&mut self, snapshot: DocumentSnapshot) {
+        self.pending_cst.remove(&snapshot.uri);
         self.documents.insert(snapshot.uri.clone(), snapshot);
     }
 
     pub fn drop_document(&mut self, uri: &str) -> Option<DocumentSnapshot> {
+        self.pending_cst.remove(uri);
         self.documents.remove(uri)
     }
 
@@ -234,6 +248,7 @@ impl IncrementalEngine {
         self.revision += 1;
         self.stats.invalidations += 1;
         self.memo.clear();
+        self.pending_cst.clear();
         self.memo_tokens = 0;
         self.diagnostic_memo.clear();
         for document in self.documents.values_mut() {
@@ -328,11 +343,13 @@ impl IncrementalEngine {
             cst: built,
             has_recovery,
         };
+        self.pending_cst.remove(uri);
         self.documents.insert(uri.to_string(), snapshot.clone());
         Ok(snapshot)
     }
 
     pub fn close(&mut self, uri: &str) -> bool {
+        self.pending_cst.remove(uri);
         self.documents.remove(uri).is_some()
     }
 
@@ -380,6 +397,7 @@ impl IncrementalEngine {
 
         if let Some(entry) = self.memo.get_mut(&new_hash) {
             if entry.revision == self.revision {
+                self.pending_cst.remove(uri);
                 self.stats.memo_hits += 1;
                 self.stats.queries += 1;
                 self.stats.memo_reuse_updates += 1;
@@ -414,6 +432,8 @@ impl IncrementalEngine {
             changed_old_end,
             changed_new_end,
         );
+        let mut pending_to_store: Option<PendingCst> = None;
+        self.pending_cst.remove(uri);
         let (stream, cst, last_update, has_recovery) = match outcome {
             Some((stream, splice)) => {
                 self.stats.incremental_updates += 1;
@@ -423,39 +443,24 @@ impl IncrementalEngine {
                 if let Some(entry) = self.memo.get_mut(&previous.text_hash) {
                     entry.cst = None;
                 }
-                let reused = if self.lexicon.semantic_lint(&self.language).is_none() {
-                    previous.cst.take().and_then(|previous_cst| {
-                        let classification = self.lexicon.classification(&self.language);
-                        match Arc::try_unwrap(previous_cst) {
-                            Ok(owned) => crate::cst::splice_owned(
-                                owned,
-                                &stream,
-                                &new_text,
-                                splice.window_start,
-                                splice.window_old_end,
-                                splice.delta,
-                                classification,
-                            ),
-                            Err(shared) => crate::cst::splice(
-                                &shared,
-                                &stream,
-                                &new_text,
-                                splice.window_start,
-                                splice.window_old_end,
-                                splice.delta,
-                                classification,
-                            ),
-                        }
-                    })
-                } else {
-                    None
-                };
-                if reused.is_some() {
-                    self.stats.cst_incremental_updates += 1;
+                // The retained-CST splice is deferred until the CST is
+                // requested, so an edit that only consumes tokens pays for
+                // windowed re-tokenization and the token-stream splice only.
+                if self.lexicon.semantic_lint(&self.language).is_none() {
+                    if let Some(previous_cst) = previous.cst.take() {
+                        pending_to_store = Some(PendingCst {
+                            revision: self.revision,
+                            text_hash: new_hash.clone(),
+                            previous: previous_cst,
+                            window_start: splice.window_start,
+                            window_old_end: splice.window_old_end,
+                            delta: splice.delta,
+                        });
+                    }
                 }
                 (
                     Arc::new(stream),
-                    reused.map(Arc::new),
+                    None,
                     "incremental".to_string(),
                     false,
                 )
@@ -472,6 +477,9 @@ impl IncrementalEngine {
                 (stream, built, "full-fallback".to_string(), has_recovery)
             }
         };
+        if let Some(pending) = pending_to_store {
+            self.pending_cst.insert(uri.to_string(), pending);
+        }
         if last_update != "full-fallback" {
             self.memo_insert(
                 new_hash.clone(),
@@ -506,6 +514,44 @@ impl IncrementalEngine {
         };
         if let Some(cst) = &document.cst {
             return Ok(Arc::clone(cst));
+        }
+        if let Some(pending) = self.pending_cst.remove(uri) {
+            if pending.revision == self.revision && pending.text_hash == document.text_hash {
+                let classification = self.lexicon.classification(&self.language);
+                let spliced = match Arc::try_unwrap(pending.previous) {
+                    Ok(owned) => crate::cst::splice_owned(
+                        owned,
+                        &document.stream,
+                        &document.text,
+                        pending.window_start,
+                        pending.window_old_end,
+                        pending.delta,
+                        classification,
+                        document.text_hash.clone(),
+                    ),
+                    Err(shared) => crate::cst::splice(
+                        &shared,
+                        &document.stream,
+                        &document.text,
+                        pending.window_start,
+                        pending.window_old_end,
+                        pending.delta,
+                        classification,
+                        document.text_hash.clone(),
+                    ),
+                };
+                if let Some(cst) = spliced {
+                    self.stats.cst_incremental_updates += 1;
+                    let built = Arc::new(cst);
+                    if let Some(entry) = self.memo.get_mut(&document.text_hash) {
+                        entry.cst = Some(Arc::downgrade(&built));
+                    }
+                    if let Some(snapshot) = self.documents.get_mut(uri) {
+                        snapshot.cst = Some(Arc::clone(&built));
+                    }
+                    return Ok(built);
+                }
+            }
         }
         self.stats.cst_full_rebuilds += 1;
         let built = Arc::new(
@@ -655,16 +701,19 @@ impl IncrementalEngine {
             .map(|index| old_end_anchor + index + 1)
             .unwrap_or(old_text.len());
 
-        // Try the line-aligned window first, then progressively enclosing
-        // delimiter pairs. Single-line documents have only one line, so a
-        // delimiter pair (for example one JSON object in a large array) is the
-        // window that can be proven stable without re-tokenizing the document.
+        // Try the smallest candidate window first: the line-aligned window
+        // and progressively enclosing delimiter pairs. Single-line documents
+        // have only one line, and multi-line documents often have a small
+        // complete construct (for example one JSON object in a large array)
+        // smaller than the line itself, so ordering by span length avoids
+        // proving a larger window first.
         let mut candidates: Vec<(usize, usize)> = vec![(line_start, line_end)];
         for pair in delimiter_window_candidates(old_text, changed_start, changed_old_end) {
             if !candidates.contains(&pair) {
                 candidates.push(pair);
             }
         }
+        candidates.sort_by_key(|&(start, end)| end.saturating_sub(start));
         let mut tried: Vec<(usize, usize)> = Vec::new();
         for (mut window_start, mut window_old_end) in candidates {
             // Expand until no old token crosses either window boundary. Tokens
@@ -788,6 +837,9 @@ impl IncrementalEngine {
         if previous.has_recovery || stream_has_recovery(&new_tokens) {
             return None;
         }
+        if !new_tokens.reconstructs(new_window) {
+            return None;
+        }
         // Splice: unchanged prefix tokens, re-tokenized window, shifted suffix.
         let prefix_end = previous
             .stream
@@ -797,30 +849,74 @@ impl IncrementalEngine {
             .stream
             .tokens
             .partition_point(|token| token.offset < window_old_end);
+        // Position at the window start: derive from the last prefix token (or
+        // scan the prefix when the window begins the document), then advance
+        // across the old and new windows once.
+        let mut start_line = 0usize;
+        let mut start_column = 0usize;
+        if prefix_end > 0 {
+            let last = &previous.stream.tokens[prefix_end - 1];
+            start_line = last.line.saturating_sub(1);
+            start_column = last.column.saturating_sub(1);
+            let cursor = last.offset.min(window_start);
+            advance_position(&old_text[cursor..window_start], &mut start_line, &mut start_column);
+        } else if window_start > 0 {
+            advance_position(&old_text[..window_start], &mut start_line, &mut start_column);
+        }
+        let (mut old_end_line, mut old_end_column) = (start_line, start_column);
+        advance_position(old_window, &mut old_end_line, &mut old_end_column);
+        let (mut new_end_line, mut new_end_column) = (start_line, start_column);
+
         let mut tokens: Vec<Token> = Vec::with_capacity(
             prefix_end + new_tokens.tokens.len() + previous.stream.tokens.len() - suffix_start,
         );
         tokens.extend_from_slice(&previous.stream.tokens[..prefix_end]);
-        tokens.extend(new_tokens.tokens.iter().cloned().map(|mut shifted| {
+        let mut cursor = 0usize;
+        for token in &new_tokens.tokens {
+            let local_offset = token.offset.min(new_window.len());
+            if local_offset >= cursor {
+                advance_position(
+                    &new_window[cursor..local_offset],
+                    &mut new_end_line,
+                    &mut new_end_column,
+                );
+                cursor = local_offset;
+            }
+            let mut shifted = token.clone();
             shifted.offset += window_start;
-            shifted
-        }));
-        tokens.extend(
-            previous.stream.tokens[suffix_start..]
-                .iter()
-                .cloned()
-                .map(|mut shifted| {
-                    shifted.offset = (shifted.offset as isize + delta) as usize;
-                    shifted
-                }),
+            shifted.line = new_end_line + 1;
+            shifted.column = new_end_column + 1;
+            tokens.push(shifted);
+        }
+        advance_position(
+            &new_window[cursor..],
+            &mut new_end_line,
+            &mut new_end_column,
         );
+        let line_delta = new_end_line as isize - old_end_line as isize;
+        for token in &previous.stream.tokens[suffix_start..] {
+            let mut shifted = token.clone();
+            let token_line = token.line.saturating_sub(1);
+            let token_column = token.column.saturating_sub(1);
+            if token_line == old_end_line {
+                let adjusted =
+                    new_end_column as isize + (token_column as isize - old_end_column as isize);
+                shifted.line = new_end_line + 1;
+                shifted.column = adjusted.max(0) as usize + 1;
+            } else {
+                shifted.line = (token_line as isize + line_delta).max(0) as usize + 1;
+                shifted.column = token_column + 1;
+            }
+            shifted.offset = (shifted.offset as isize + delta) as usize;
+            tokens.push(shifted);
+        }
         // Diagnostics: prefix + window + suffix, offsets shifted.
         let mut diagnostics: Vec<Diagnostic> = Vec::with_capacity(
             previous.stream.diagnostics.len() + new_tokens.diagnostics.len(),
         );
         for diagnostic in &previous.stream.diagnostics {
             if let Some(offset) = diagnostic.offset {
-                if offset + 0 < window_start {
+                if offset < window_start {
                     diagnostics.push(diagnostic.clone());
                 }
             } else {
@@ -843,26 +939,12 @@ impl IncrementalEngine {
                 }
             }
         }
-        let mut stream = TokenStream {
+        let stream = TokenStream {
             language: previous.language.clone(),
             entry: previous.stream.entry.clone(),
             tokens,
             diagnostics,
         };
-        refresh_spliced_positions(
-            &mut stream,
-            old_text,
-            new_text,
-            window_start,
-            window_old_end,
-            window_new_end,
-            prefix_end,
-            new_tokens.tokens.len(),
-        );
-        // A splice is only valid if the resulting stream covers the new text.
-        if !stream.reconstructs(new_text) {
-            return None;
-        }
         Some((
             stream,
             SpliceInfo {
@@ -921,9 +1003,22 @@ fn delimiter_window_candidates(
     changed_start: usize,
     changed_old_end: usize,
 ) -> Vec<(usize, usize)> {
+    let bytes = text.as_bytes();
+    // Small documents scan in full; large documents scan a bounded region
+    // around the edit so candidate discovery stays independent of document
+    // size. Any candidate is still verified by re-tokenization before use.
+    let (scan_start, scan_end) = if bytes.len() <= 16 * 1024 {
+        (0, bytes.len())
+    } else {
+        (
+            changed_start.saturating_sub(2048),
+            changed_old_end.saturating_add(2048).min(bytes.len()),
+        )
+    };
     let mut stack: Vec<(u8, usize)> = Vec::new();
     let mut pairs: Vec<(usize, usize)> = Vec::new();
-    for (index, &byte) in text.as_bytes().iter().enumerate() {
+    for (relative, &byte) in bytes[scan_start..scan_end].iter().enumerate() {
+        let index = scan_start + relative;
         match byte {
             b'{' | b'[' | b'(' => stack.push((byte, index)),
             b'}' | b']' | b')' => {
@@ -956,121 +1051,6 @@ fn advance_position(text: &str, line: &mut usize, column: &mut usize) {
             *column = 0;
         } else {
             *column += 1;
-        }
-    }
-}
-
-/// Updates only the positions affected by a windowed splice: the prefix keeps
-/// its positions, the window tokens are placed by scanning the replacement
-/// window once, and the suffix positions shift by the window's line/column
-/// delta instead of rescanning the whole document.
-#[allow(clippy::too_many_arguments)]
-fn refresh_spliced_positions(
-    stream: &mut TokenStream,
-    old_text: &str,
-    new_text: &str,
-    window_start: usize,
-    window_old_end: usize,
-    window_new_end: usize,
-    prefix_end: usize,
-    window_token_count: usize,
-) {
-    if !stream.diagnostics.is_empty() {
-        refresh_positions(stream, new_text);
-        return;
-    }
-    let mut line = 0usize;
-    let mut column = 0usize;
-    if prefix_end > 0 {
-        let previous = &stream.tokens[prefix_end - 1];
-        line = previous.line.saturating_sub(1);
-        column = previous.column.saturating_sub(1);
-        let cursor = previous.offset.min(window_start);
-        advance_position(&old_text[cursor..window_start], &mut line, &mut column);
-    } else if window_start > 0 {
-        advance_position(&old_text[..window_start], &mut line, &mut column);
-    }
-    let (start_line, start_column) = (line, column);
-    let old_window = &old_text[window_start..window_old_end];
-    let new_window = &new_text[window_start..window_new_end];
-    let mut old_line = line;
-    let mut old_column = column;
-    advance_position(old_window, &mut old_line, &mut old_column);
-    let mut new_line = start_line;
-    let mut new_column = start_column;
-    let mut cursor = 0usize;
-    let new_end = prefix_end + window_token_count;
-    for token in &mut stream.tokens[prefix_end..new_end] {
-        let local_offset = token.offset.saturating_sub(window_start).min(new_window.len());
-        if local_offset >= cursor {
-            advance_position(&new_window[cursor..local_offset], &mut new_line, &mut new_column);
-            cursor = local_offset;
-        }
-        token.line = new_line + 1;
-        token.column = new_column + 1;
-    }
-    advance_position(&new_window[cursor..], &mut new_line, &mut new_column);
-    let (new_end_line, new_end_column) = (new_line, new_column);
-    let line_delta = new_end_line as isize - old_line as isize;
-    for token in &mut stream.tokens[new_end..] {
-        let token_line = token.line.saturating_sub(1);
-        let token_column = token.column.saturating_sub(1);
-        if token_line == old_line {
-            let adjusted =
-                new_end_column as isize + (token_column as isize - old_column as isize);
-            token.line = new_end_line + 1;
-            token.column = adjusted.max(0) as usize + 1;
-        } else {
-            token.line = (token_line as isize + line_delta).max(0) as usize + 1;
-            token.column = token_column + 1;
-        }
-    }
-}
-
-fn refresh_positions(stream: &mut TokenStream, text: &str) {
-    let index = LineIndex::new(text);
-    let sorted = stream
-        .tokens
-        .windows(2)
-        .all(|pair| pair[0].offset <= pair[1].offset);
-    if sorted {
-        // Tokens are ordered by offset, so one forward scan over the text
-        // computes every line/column without re-walking each line per token.
-        let mut cursor = 0usize;
-        let mut line = 0usize;
-        let mut column = 0usize;
-        for token in &mut stream.tokens {
-            let offset = token.offset.min(text.len());
-            if offset >= cursor && text.is_char_boundary(offset) {
-                for ch in text[cursor..offset].chars() {
-                    if ch == '\n' {
-                        line += 1;
-                        column = 0;
-                    } else {
-                        column += 1;
-                    }
-                }
-                cursor = offset;
-                token.line = line + 1;
-                token.column = column + 1;
-            } else {
-                let position = index.position_of(text, offset, PositionEncoding::Utf32);
-                token.line = position.line as usize + 1;
-                token.column = position.character as usize + 1;
-            }
-        }
-    } else {
-        for token in &mut stream.tokens {
-            let position = index.position_of(text, token.offset, PositionEncoding::Utf32);
-            token.line = position.line as usize + 1;
-            token.column = position.character as usize + 1;
-        }
-    }
-    for diagnostic in &mut stream.diagnostics {
-        if let Some(offset) = diagnostic.offset {
-            let position = index.position_of(text, offset, PositionEncoding::Utf32);
-            diagnostic.line = Some(position.line as usize + 1);
-            diagnostic.column = Some(position.character as usize + 1);
         }
     }
 }
