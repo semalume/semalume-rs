@@ -101,6 +101,16 @@ fn canonical_json_rejects_unsafe_numbers_recursively() {
     }
 }
 
+#[test]
+fn canonical_json_invalid_large_integer_still_reparses() {
+    let value: Value =
+        serde_json::from_str("666666000000000001692314756768").expect("parse large integer");
+    assert!(validate(&value).is_err(), "out-of-safe-range number must be rejected");
+    let canonical = canonical_json(&value);
+    let _reparsed: Value = serde_json::from_str(&canonical).expect("canonical JSON must reparse");
+    assert_eq!(checksum(&value, &["checksum"]).len(), 7 + 64);
+}
+
 fn json_lexicon() -> Option<Lexicon> {
     let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
         .join("..")
