@@ -2,8 +2,9 @@
 //!
 //! Transport: newline-delimited JSON-RPC 2.0 on stdio (the same framing as
 //! the SMP adapter). Supports the MCP lifecycle (`initialize`,
-//! `notifications/initialized`, `ping`) and a small tool surface:
-//! `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, `hover`.
+//! `notifications/initialized`, `ping`) and the tool surface:
+//! `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, `stream`,
+//! `hover`, `symbols`, `context`, and `diff`.
 
 use std::io::{self, BufRead, Write};
 use std::path::Path;
@@ -101,6 +102,123 @@ fn parse_range_arg(args: &Value, input_len: usize) -> Result<Option<(usize, usiz
         ));
     }
     Ok(Some((start, end)))
+}
+
+fn parse_nonnegative_usize(
+    args: &Value,
+    key: &str,
+    default: usize,
+    max: Option<usize>,
+) -> Result<usize, (i32, String)> {
+    match args.get(key) {
+        None | Some(Value::Null) => Ok(default),
+        Some(Value::Number(number)) => {
+            let value = number.as_u64().ok_or_else(|| {
+                (-32602, format!("argument `{key}` must be a non-negative integer"))
+            })? as usize;
+            if let Some(limit) = max {
+                if value > limit {
+                    return Err((-32602, format!("argument `{key}` must be <= {limit}")));
+                }
+            }
+            Ok(value)
+        }
+        Some(_) => Err((-32602, format!("argument `{key}` must be a non-negative integer"))),
+    }
+}
+
+fn clamp_char_boundary(text: &str, mut offset: usize) -> usize {
+    offset = offset.min(text.len());
+    while offset > 0 && !text.is_char_boundary(offset) {
+        offset -= 1;
+    }
+    offset
+}
+
+fn parse_offset_arg(args: &Value, input: &str, encoding: PositionEncoding) -> Result<Option<usize>, (i32, String)> {
+    match args.get("offset") {
+        Some(Value::Number(number)) => {
+            let value = number.as_u64().ok_or_else(|| {
+                (-32602, "argument `offset` must be a non-negative integer".to_string())
+            })? as usize;
+            if value > input.len() {
+                return Err((
+                    -32602,
+                    format!("offset {value} is beyond input length {}", input.len()),
+                ));
+            }
+            Ok(Some(clamp_char_boundary(input, value)))
+        }
+        Some(Value::Null) | None => match args.get("position") {
+            Some(position) => {
+                let line = position
+                    .get("line")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        (-32602, "position requires a non-negative integer `line`".to_string())
+                    })? as u32;
+                let character = position
+                    .get("character")
+                    .and_then(Value::as_u64)
+                    .ok_or_else(|| {
+                        (
+                            -32602,
+                            "position requires a non-negative integer `character`".to_string(),
+                        )
+                    })? as u32;
+                let index = LineIndex::new(input);
+                Ok(Some(index.offset_of(
+                    input,
+                    Position { line, character },
+                    encoding,
+                )))
+            }
+            None => Ok(None),
+        },
+        Some(_) => Err((
+            -32602,
+            "argument `offset` must be a non-negative integer".to_string(),
+        )),
+    }
+}
+
+fn cst_node_summary(node: &crate::cst::CstNode) -> Value {
+    json!({
+        "id": node.id,
+        "kind": node.kind.as_ref(),
+        "field": node.field.as_deref(),
+        "path": node.path.as_deref(),
+        "start": node.start,
+        "end": node.end,
+        "role": node.role.as_deref(),
+        "modifiers": node.modifiers,
+        "language": node.language.as_deref(),
+        "trivia": node.trivia,
+        "recovery": node.recovery,
+    })
+}
+
+fn cst_context_chain(tree: &crate::Cst, offset: usize) -> Vec<Value> {
+    let mut chain = Vec::new();
+    let mut current = Some(tree.root);
+    while let Some(index) = current {
+        let Some(node) = tree.nodes.get(index) else {
+            break;
+        };
+        chain.push(cst_node_summary(node));
+        let next = node.children.iter().copied().find(|&child_index| {
+            match tree.nodes.get(child_index) {
+                Some(child) if child.start == child.end => child.start == offset,
+                Some(child) => offset >= child.start && offset < child.end,
+                None => false,
+            }
+        });
+        current = next;
+        if chain.len() >= 64 {
+            break;
+        }
+    }
+    chain
 }
 
 fn derive_language(classification: &str) -> String {
@@ -273,6 +391,49 @@ fn tool_definitions() -> Vec<Value> {
                     ("encoding", json!({"type": "string", "enum": ["utf-8", "utf-16", "utf-32"], "description": "Encoding for `position`; defaults to utf-16."})),
                 ],
                 &["input"],
+            ),
+        }),
+        json!({
+            "name": "symbols",
+            "description": "List document symbols (declarations, named entities and definitions) with exact byte, line, and character spans, roles, modifiers, and symbol kinds.",
+            "inputSchema": schema_with(
+                vec![
+                    ("query", json!({"type": "string", "description": "Optional case-insensitive substring filter on symbol names."})),
+                    ("kind", json!({"type": "string", "description": "Optional symbol kind or role filter (for example function, class, label, entity.name.function)."})),
+                    ("definitions_only", json!({"type": "boolean", "description": "Only return symbols classified as definitions/declarations; defaults to false."})),
+                    ("encoding", json!({"type": "string", "enum": ["utf-8", "utf-16", "utf-32"], "description": "Position encoding; defaults to utf-16."})),
+                    ("uri", json!({"type": "string", "description": "Document URI for the result; defaults to file:///document."})),
+                ],
+                &["input"],
+            ),
+        }),
+        json!({
+            "name": "context",
+            "description": "Return a deterministic, byte-exact context window around an offset, position, or explicit byte range with exact line bounds, CST node path, and nearby diagnostics.",
+            "inputSchema": schema_with(
+                vec![
+                    ("offset", json!({"type": "integer", "minimum": 0, "description": "Byte offset into the input; defaults to 0."})),
+                    ("position", json!({"type": "object", "properties": {"line": {"type": "integer", "minimum": 0}, "character": {"type": "integer", "minimum": 0}}, "description": "Zero-based position under `encoding`."})),
+                    ("range", json!({"description": "Explicit byte range {start,end}, [start,end], or \"start:end\"."})),
+                    ("encoding", json!({"type": "string", "enum": ["utf-8", "utf-16", "utf-32"], "description": "Encoding for `position` and window positions; defaults to utf-16."})),
+                    ("before_lines", json!({"type": "integer", "minimum": 0, "description": "Lines before the target line for an automatic window; defaults to 3."})),
+                    ("after_lines", json!({"type": "integer", "minimum": 0, "description": "Lines after the target line for an automatic window; defaults to 3."})),
+                    ("max_bytes", json!({"type": "integer", "minimum": 1, "maximum": 1048576, "description": "Maximum bytes for an automatic window; defaults to 8192."})),
+                    ("uri", json!({"type": "string", "description": "Document URI for the result; defaults to file:///document."})),
+                ],
+                &["input"],
+            ),
+        }),
+        json!({
+            "name": "diff",
+            "description": "Compare two source texts (before/after) and return the minimal changed byte span, token-stream change flag, and semantic-token delta edits.",
+            "inputSchema": schema_with(
+                vec![
+                    ("before", json!({"type": "string", "description": "Original source text."})),
+                    ("after", json!({"type": "string", "description": "Updated source text."})),
+                    ("encoding", json!({"type": "string", "enum": ["utf-8", "utf-16", "utf-32"], "description": "Position encoding for semantic-token edits; defaults to utf-16."})),
+                ],
+                &["before", "after"],
             ),
         }),
     ]
@@ -812,6 +973,245 @@ impl McpServer {
         })
     }
 
+    fn tool_symbols(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        let encoding = parse_encoding(args)?;
+        let query_raw = params_str(args, "query");
+        let query = query_raw.map(|value| value.to_ascii_lowercase());
+        let kind_filter = params_str(args, "kind");
+        let definitions_only = args
+            .get("definitions_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let uri = params_str(args, "uri").unwrap_or("file:///document");
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let index = LineIndex::new(input);
+            let mut symbols = Vec::new();
+            for token in &stream.tokens {
+                let declared = token
+                    .modifiers
+                    .iter()
+                    .any(|modifier| modifier == "declaration" || modifier == "definition");
+                if !token.role.starts_with("entity.name") && !declared {
+                    continue;
+                }
+                let Some(raw) = input.get(token.offset..token.offset + token.length) else {
+                    continue;
+                };
+                let normalized = crate::semantic_index::normalize_name(raw);
+                let name = if normalized.is_empty() {
+                    raw.to_string()
+                } else {
+                    normalized
+                };
+                if name.trim().is_empty() {
+                    continue;
+                }
+                let definition =
+                    declared || crate::semantic_index::is_definition_role(&token.role);
+                if definitions_only && !definition {
+                    continue;
+                }
+                let kind = crate::semantic_index::symbol_kind(&token.role);
+                if let Some(filter) = kind_filter {
+                    if kind != filter && token.role.as_ref() != filter {
+                        continue;
+                    }
+                }
+                if let Some(needle) = &query {
+                    if !name.to_ascii_lowercase().contains(needle) {
+                        continue;
+                    }
+                }
+                let position = index.position_of(input, token.offset, encoding);
+                let end = index.position_of(
+                    input,
+                    (token.offset + token.length).min(input.len()),
+                    encoding,
+                );
+                symbols.push(json!({
+                    "name": name,
+                    "raw": raw,
+                    "kind": kind,
+                    "definition": definition,
+                    "role": token.role,
+                    "modifiers": token.modifiers,
+                    "language": token.language,
+                    "offset": token.offset,
+                    "length": token.length,
+                    "start": token.offset,
+                    "endOffset": token.offset + token.length,
+                    "position": {"line": position.line, "character": position.character},
+                    "range": {
+                        "start": {"line": position.line, "character": position.character},
+                        "end": {"line": end.line, "character": end.character},
+                    },
+                }));
+            }
+            Ok(json!({
+                "kind": "semalume.symbols",
+                "schema_version": "1.0.0",
+                "language": language,
+                "entry": stream.entry,
+                "uri": uri,
+                "encoding": encoding.name(),
+                "query": query_raw,
+                "kindFilter": kind_filter,
+                "definitionsOnly": definitions_only,
+                "count": symbols.len(),
+                "symbols": symbols,
+            }))
+        })
+    }
+
+    fn tool_context(&self, args: &Value) -> ToolResult {
+        let input = require_input(args)?;
+        let encoding = parse_encoding(args)?;
+        let range = parse_range_arg(args, input.len())?;
+        let before_lines = parse_nonnegative_usize(args, "before_lines", 3, Some(1_000_000))?;
+        let after_lines = parse_nonnegative_usize(args, "after_lines", 3, Some(1_000_000))?;
+        let max_bytes = parse_nonnegative_usize(args, "max_bytes", 8192, Some(1_048_576))?;
+        let uri = params_str(args, "uri").unwrap_or("file:///document");
+        let index = LineIndex::new(input);
+        let (target_offset, explicit_range) = if let Some((start, end)) = range {
+            let start = clamp_char_boundary(input, start);
+            let end = clamp_char_boundary(input, end.max(start));
+            (start, Some((start, end)))
+        } else {
+            (parse_offset_arg(args, input, encoding)?.unwrap_or(0), None)
+        };
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let stream = lexicon
+                .tokenize(language, entry, input)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let (start, end, truncated_before, truncated_after) = match explicit_range {
+                Some((start, end)) => (start, end, false, false),
+                None => {
+                    let line = index.line_of_offset(target_offset);
+                    let start_line = line.saturating_sub(before_lines);
+                    let end_line = line
+                        .saturating_add(after_lines)
+                        .min(index.line_count().saturating_sub(1));
+                    let mut start = index.line_start(start_line).unwrap_or(0).min(input.len());
+                    let mut end = index.line_end(input, end_line).min(input.len());
+                    if end < start {
+                        end = start;
+                    }
+                    let mut truncated_before = false;
+                    let mut truncated_after = false;
+                    if end - start > max_bytes {
+                        let half = max_bytes / 2;
+                        let mut window_start = target_offset.saturating_sub(half);
+                        let mut window_end = (window_start + max_bytes).min(input.len());
+                        if window_end == input.len() {
+                            window_start = window_end.saturating_sub(max_bytes);
+                        }
+                        window_start = clamp_char_boundary(input, window_start);
+                        window_end = clamp_char_boundary(input, window_end);
+                        if window_end < window_start {
+                            window_end = window_start;
+                        }
+                        truncated_before = window_start > start;
+                        truncated_after = window_end < end;
+                        start = window_start;
+                        end = window_end;
+                    }
+                    (start, end, truncated_before, truncated_after)
+                }
+            };
+            let start_pos = index.position_of(input, start, encoding);
+            let end_pos = index.position_of(input, end, encoding);
+            let target_pos = index.position_of(input, target_offset, encoding);
+            let tree = build_cst(lexicon, language, &stream, input);
+            let path = tree
+                .as_ref()
+                .map(|tree| cst_context_chain(tree, target_offset))
+                .unwrap_or_default();
+            let node = path.last().cloned().unwrap_or(Value::Null);
+            let diagnostics: Vec<Value> = stream
+                .diagnostics
+                .iter()
+                .filter(|diagnostic| {
+                    diagnostic
+                        .offset
+                        .map(|offset| offset >= start && offset <= end)
+                        .unwrap_or(false)
+                })
+                .map(Diagnostic::to_value)
+                .collect();
+            Ok(json!({
+                "kind": "semalume.context",
+                "schema_version": "1.0.0",
+                "language": language,
+                "entry": stream.entry,
+                "uri": uri,
+                "encoding": encoding.name(),
+                "target": {
+                    "offset": target_offset,
+                    "line": target_pos.line,
+                    "character": target_pos.character,
+                },
+                "window": {
+                    "start": start,
+                    "end": end,
+                    "startLine": start_pos.line,
+                    "startCharacter": start_pos.character,
+                    "endLine": end_pos.line,
+                    "endCharacter": end_pos.character,
+                    "bytes": end - start,
+                    "text": input.get(start..end).unwrap_or(""),
+                    "truncatedBefore": truncated_before,
+                    "truncatedAfter": truncated_after,
+                },
+                "node": node,
+                "nodePath": path,
+                "diagnostics": diagnostics,
+            }))
+        })
+    }
+
+    fn tool_diff(&self, args: &Value) -> ToolResult {
+        let before = args.get("before").and_then(Value::as_str).ok_or_else(|| {
+            (-32602, "missing required argument: `before`".to_string())
+        })?;
+        let after = args.get("after").and_then(Value::as_str).ok_or_else(|| {
+            (-32602, "missing required argument: `after`".to_string())
+        })?;
+        let encoding = parse_encoding(args)?;
+        let uri = params_str(args, "uri").unwrap_or("file:///document");
+        self.with_lexicon(args, |lexicon, language, entry| {
+            let old_stream = lexicon
+                .tokenize(language, entry, before)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let new_stream = lexicon
+                .tokenize(language, entry, after)
+                .map_err(|error| (-32000, error.to_string()))?;
+            let (start, old_end, new_end) = crate::incremental::diff_span(before, after);
+            let old_semantic = semtokens::encode_full(&old_stream.tokens, before, encoding);
+            let new_semantic = semtokens::encode_full(&new_stream.tokens, after, encoding);
+            let semantic_delta = semtokens::delta(&old_semantic, &new_semantic);
+            Ok(json!({
+                "kind": "semalume.diff",
+                "schema_version": "1.0.0",
+                "language": language,
+                "entry": new_stream.entry,
+                "uri": uri,
+                "encoding": encoding.name(),
+                "beforeHash": crate::cst::text_hash(before),
+                "afterHash": crate::cst::text_hash(after),
+                "span": {"start": start, "oldEnd": old_end, "newEnd": new_end},
+                "textChanged": before != after,
+                "tokenStreamChanged": old_stream.canonical_json() != new_stream.canonical_json(),
+                "oldTokenCount": old_stream.tokens.len(),
+                "newTokenCount": new_stream.tokens.len(),
+                "semanticTokenEdits": semantic_delta,
+            }))
+        })
+    }
+
     fn call_tool(&mut self, params: &Value) -> ToolResult {
         let name = params
             .get("name")
@@ -829,6 +1229,9 @@ impl McpServer {
             "format" => self.tool_format(args)?,
             "cst" => self.tool_cst(args)?,
             "hover" => self.tool_hover(args)?,
+            "symbols" => self.tool_symbols(args)?,
+            "context" => self.tool_context(args)?,
+            "diff" => self.tool_diff(args)?,
             "stream" => self.tool_stream(args)?,
             other => return Err((-32602, format!("unknown tool: {other}"))),
         };

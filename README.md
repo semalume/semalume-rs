@@ -120,7 +120,9 @@ native bindings for Ruby/Python/TypeScript. Compiled packages are build outputs 
   definition/references/rename/symbols, formatting/range/ranges/on-type, cancellation,
   UTF-8/16/32, capability-gated LSP 3.19).
 - `mcp` — Model Context Protocol stdio NDJSON server: `initialize`, `ping`, `tools/list`, and
-  `tools/call` for `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, and `hover`.
+  `tools/call` for `tokenize`, `semantic_tokens`, `diagnostics`, `format`, `cst`, `stream`, `hover`,
+  `symbols`, `context` (byte-exact budgeted context windows with CST node paths), and `diff`
+  (minimal changed span plus semantic-token delta edits).
 - `smp` — Semalume Model Protocol: native stdio NDJSON JSON-RPC surface (model graph queries,
   documents, CST queries, semantic tokens, diagnostics, hover/symbols, workspace semantic-index
   queries `smp/workspaceSymbols`/`smp/definition`/`smp/references`/`smp/rename`, format, diff, subscribe
