@@ -150,6 +150,10 @@ fn mcp_initialize_tools_list_and_tool_calls() {
         "format",
         "cst",
         "hover",
+        "stream",
+        "symbols",
+        "context",
+        "diff",
     ] {
         assert!(names.contains(&expected), "missing tool {expected}");
     }
@@ -278,6 +282,75 @@ fn mcp_initialize_tools_list_and_tool_calls() {
     );
     let hover_none = client.call_tool("hover", json!({"input": "{}", "offset": 2}));
     assert!(hover_none["token"].is_null());
+
+    // symbols (definition spans, query filter)
+    let symbols = client.call_tool(
+        "symbols",
+        json!({"input": "{\"alpha\": 1, \"beta\": 2}"}),
+    );
+    assert_eq!(symbols["kind"], json!("semalume.symbols"));
+    let symbol_list = symbols["symbols"].as_array().expect("symbols array");
+    assert!(symbol_list.iter().any(|symbol| {
+        symbol["name"] == json!("alpha")
+            && symbol["kind"] == json!("label")
+            && symbol["definition"] == json!(true)
+    }));
+    let filtered_symbols = client.call_tool(
+        "symbols",
+        json!({"input": "{\"alpha\": 1, \"beta\": 2}", "query": "bet"}),
+    );
+    let filtered_list = filtered_symbols["symbols"].as_array().unwrap();
+    assert_eq!(filtered_list.len(), 1);
+    assert_eq!(filtered_list[0]["name"], json!("beta"));
+
+    // context (byte-exact window, line bounds, CST path)
+    let context_input = "{\n  \"alpha\": 1,\n  \"beta\": 2\n}";
+    let alpha_offset = context_input.find("alpha").unwrap();
+    let context = client.call_tool(
+        "context",
+        json!({
+            "input": context_input,
+            "offset": alpha_offset,
+            "before_lines": 1,
+            "after_lines": 1,
+        }),
+    );
+    assert_eq!(context["kind"], json!("semalume.context"));
+    assert!(context["window"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("alpha"));
+    assert!(context["node"].is_object());
+    assert!(!context["nodePath"].as_array().unwrap().is_empty());
+    let range_context = client.call_tool(
+        "context",
+        json!({"input": context_input, "range": {"start": 0, "end": 7}}),
+    );
+    assert_eq!(range_context["window"]["text"], json!("{\n  \"al"));
+    assert_eq!(range_context["window"]["start"], json!(0));
+    let bounded_context = client.call_tool(
+        "context",
+        json!({
+            "input": context_input,
+            "offset": alpha_offset,
+            "before_lines": 10,
+            "after_lines": 10,
+            "max_bytes": 8,
+        }),
+    );
+    assert!(bounded_context["window"]["bytes"].as_u64().unwrap() <= 8);
+    assert!(bounded_context["window"]["text"].as_str().unwrap().len() <= 8);
+
+    // diff (minimal span and semantic-token delta)
+    let diff = client.call_tool(
+        "diff",
+        json!({"before": "{\"alpha\": 1}", "after": "{\"alpha\": \"two\"}"}),
+    );
+    assert_eq!(diff["kind"], json!("semalume.diff"));
+    assert_eq!(diff["textChanged"], json!(true));
+    assert_eq!(diff["tokenStreamChanged"], json!(true));
+    assert!(diff["span"].is_object());
+    assert!(diff["semanticTokenEdits"].is_array());
 
     client.close();
 }
