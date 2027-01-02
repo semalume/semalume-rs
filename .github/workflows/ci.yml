@@ -56,7 +56,7 @@ jobs:
         working-directory: semalume-rs
         run: echo "ruby=$(python3 -c 'import json; print(json.load(open(".github/pins.json"))["ruby"])')" >> "$GITHUB_OUTPUT"
 
-      - uses: ruby/setup-ruby@d04e0ade5751d863a3a446549819cebffb0a6973 # v1
+      - uses: ruby/setup-ruby@34b365e1e32b15356c6b9ac5c747c8bcfc9ffd5b # v1
         with:
           ruby-version: ${{ steps.pins.outputs.ruby }}
 
